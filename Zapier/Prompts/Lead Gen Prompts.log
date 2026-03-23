@@ -1,0 +1,577 @@
+--------------
+Automation Name
+Finding Leads
+
+Zapier Prompt
+Build a multi-source lead discovery automation called "Finding Leads" that runs continuously to fill a sales pipeline without manual research. The automation should work as follows:
+
+TRIGGER OPTIONS (use one or combine):
+- Schedule trigger: Run every 24 hours on a recurring schedule
+- Webhook trigger: Fire when a new ICP (Ideal Customer Profile) keyword or segment is added to a Google Sheet or Airtable base
+- Form trigger: Fire when a sales rep submits a new target company or persona via Zapier Form or Typeform
+
+STEP 1 — LinkedIn Prospect Discovery:
+- Use LinkedIn (via PhantomBuster, Dux-Soup, or Zapier's LinkedIn integration) to search for people matching a defined job title, industry, company size, and location
+- Extract: full name, job title, company name, LinkedIn profile URL, location, and connection degree
+- Filter results to only include 1st and 2nd degree connections or open profiles
+- Deduplicate against an existing CRM or Google Sheet list using a lookup step
+
+STEP 2 — Business Directory Search:
+- Query Apollo.io, Hunter.io, or Clearbit via their respective Zapier integrations to find additional leads matching the same ICP criteria
+- Pull: company domain, estimated employee count, industry vertical, annual revenue range, and tech stack used
+- Cross-reference with LinkedIn results and merge duplicate entries into a single enriched record
+
+STEP 3 — Intent Data Layer (optional but recommended):
+- Connect to Bombora, G2, or Leadfeeder via Zapier or webhook to pull companies currently showing buying intent signals for your product category
+- Map intent scores or topics to each lead record where available
+- Flag high-intent leads with a priority tag (e.g. "Hot", "Warm", "Cold") based on intent score thresholds you define
+
+STEP 4 — Lead Enrichment:
+- For each new lead, use Clearbit Enrichment or Apollo.io to add: verified work email, phone number (if available), LinkedIn URL, company HQ address, funding stage, and social profiles
+- If email is not found, use Hunter.io to generate a best-guess email based on the company domain and name pattern
+- Validate email deliverability using NeverBounce or ZeroBounce before saving the record
+
+STEP 5 — Deduplication & Scoring:
+- Before saving, run a CRM lookup (HubSpot, Salesforce, or Pipedrive) to check if the lead already exists by email or LinkedIn URL
+- If the lead is new, assign a lead score (1–100) based on: job seniority (25 pts), company size match (25 pts), intent signal present (30 pts), email verified (20 pts)
+- Route leads with score ≥ 70 to a "Priority Prospects" list or pipeline stage
+
+STEP 6 — Save & Notify:
+- Add qualified leads to your CRM (HubSpot, Salesforce, Pipedrive, or Airtable) with all enriched fields populated
+- Also append a row to a Google Sheet named "Lead Pipeline" with columns: Name, Title, Company, Email, LinkedIn URL, Source, Score, Intent Tag, Date Added
+- Send a Slack notification to the #sales-leads channel with a summary: lead name, company, score, and source
+- If lead score ≥ 70, also send a direct Slack DM to the assigned sales rep
+
+ERROR HANDLING:
+- If enrichment fails (no email found), still save the lead with a "Needs Manual Review" tag and notify the team via Slack
+- If LinkedIn search returns 0 results, send an alert email to the automation owner with the search parameters used
+- Add a Zapier Filter step after each major API call to stop the Zap if the response is empty or returns an error code
+
+OUTPUT SUMMARY:
+- Every lead saved should have: source label (LinkedIn / Directory / Intent), enrichment status, lead score, and assigned owner
+- Weekly: trigger a digest email summarizing total leads added, average score, top sources, and conversion rate from lead to opportunity
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Scraping & Enrichment
+
+Zapier Prompt
+Build a lead enrichment automation called "Scraping & Enrichment" that takes a raw lead (name + company domain or LinkedIn URL) and automatically enriches it with firmographic data, tech stack intelligence, and verified contact information — outputting a fully sales-ready profile.
+
+TRIGGER OPTIONS (use one or combine all three as separate Zaps):
+- New row added to a Google Sheet named "Raw Leads" with columns: First Name, Last Name, Company Name, Domain, LinkedIn URL
+- New contact created in HubSpot, Salesforce, or Pipedrive with missing enrichment fields (email, phone, company size, tech stack)
+- Webhook trigger: fires when an external source (e.g. a web form, LinkedIn scraper, or outbound tool) POSTs a JSON payload containing at minimum a company domain or LinkedIn profile URL
+
+STEP 1 — Input normalization:
+- Use a Zapier Formatter step to clean and standardize all incoming fields:
+  - Trim whitespace from name fields
+  - Normalize the domain (strip https://, www., and trailing slashes)
+  - Capitalize first and last name using the "Capitalize" text transform
+  - If the domain is missing but a LinkedIn URL is present, extract the company name from the LinkedIn URL slug for use in later lookup steps
+- Use a Zapier Filter step: only continue if at least one of (domain OR LinkedIn URL) is present; stop and log to an "Enrichment Failed" Google Sheet if both are missing
+
+STEP 2 — Company domain scrape:
+- Use Clearbit Enrichment (Company API) via its Zapier integration, passing the normalized domain
+- Extract and map these fields: company legal name, industry vertical, SIC/NAICS code, estimated employee headcount range, annual revenue range, HQ city, HQ country, founding year, short company description, LinkedIn company page URL, Twitter handle, logo URL
+- If Clearbit returns no result, fall back to Apollo.io's Organization Search endpoint using the company name as the query parameter
+- Use a Zapier Paths step to branch: if Clearbit succeeded → proceed to Step 3; if Clearbit failed and Apollo succeeded → proceed to Step 3 with Apollo data; if both failed → write to "Enrichment Failed" sheet and stop
+
+STEP 3 — Firmographic enrichment:
+- If not already retrieved, use Apollo.io's Enrich Company endpoint to supplement any missing firmographic fields: funding stage (Seed / Series A–D / Public / Bootstrapped), total funding raised, number of open job postings (signals growth), primary business model (B2B / B2C / marketplace), and parent company name if a subsidiary
+- Use a Zapier Formatter (Numbers) step to classify company size tier based on headcount:
+  - 1–10 → "SMB"
+  - 11–200 → "Mid-Market"
+  - 201–1000 → "Commercial"
+  - 1001+ → "Enterprise"
+- Store the size tier as a separate field called "Company Tier" for use in lead scoring
+
+STEP 4 — Tech stack detection:
+- Use BuiltWith or Slintel via Zapier or webhook/HTTP step to query the company domain for installed technologies
+- Extract and categorize detected tools into these buckets: CRM (e.g. Salesforce, HubSpot), Marketing Automation (e.g. Marketo, Pardot, Klaviyo), Analytics (e.g. Google Analytics, Mixpanel, Amplitude), E-commerce platform (e.g. Shopify, Magento), Customer Support (e.g. Zendesk, Intercom), Data Warehouse (e.g. Snowflake, BigQuery), and Ad Platforms (e.g. Google Ads, Meta Ads)
+- Flag if any detected tools are direct competitors of your product — store as a boolean field "Uses Competitor Tool" (true/false)
+- Flag if any detected tools are known integration partners — store as "Uses Integration Partner" (true/false)
+- If BuiltWith/Slintel is unavailable, use an HTTP GET step to query the Wappalyzer API as a fallback
+
+STEP 5 — Contact-level enrichment:
+- Use Apollo.io's People Search or Enrich Person endpoint to find the key decision-maker at the company matching a defined job title hierarchy: first attempt VP/Director/Head of [relevant department]; fallback to Manager level; last resort to any [department] role
+- Extract: full name, verified work email, direct phone number (if available), LinkedIn profile URL, job title, seniority level, department, years at company, and recent LinkedIn activity (last post date if accessible)
+- If Apollo.io does not return a verified email, use Hunter.io's Domain Search endpoint to find all known emails at the domain, then select the best match based on job title relevance
+- If Hunter.io also fails, use Hunter.io's Email Finder (passing first name, last name, and domain) to generate a best-guess email address
+- Store email confidence score from Hunter.io as a separate field
+
+STEP 6 — Email verification:
+- Pass every email (whether found or generated) through NeverBounce or ZeroBounce via their Zapier integrations
+- Map verification result to a status field: "Valid" / "Catch-All" / "Risky" / "Invalid"
+- Use a Zapier Filter: if status is "Invalid" → do not save to CRM; instead write to "Invalid Leads" Google Sheet with reason and stop the Zap
+- If status is "Catch-All" or "Risky" → still save to CRM but add a tag "Email Unverified" and exclude from automated outreach sequences
+
+STEP 7 — Lead scoring:
+Calculate a composite enrichment score (0–100) using a Zapier Code step (JavaScript) with the following logic:
+  - Verified email found: +20 pts
+  - Direct phone number found: +10 pts
+  - Company size matches ICP tier (Mid-Market or Enterprise): +20 pts
+  - Tech stack includes integration partner tool: +15 pts
+  - Tech stack includes competitor tool: +10 pts (competitor displacement opportunity)
+  - Funding stage is Series B or later (or Public): +15 pts
+  - Open job postings > 10 (growth signal): +10 pts
+  - Total: max 100 pts
+
+Assign a tier label based on score:
+  - 80–100 → "A-Lead" (hot)
+  - 60–79 → "B-Lead" (warm)
+  - 40–59 → "C-Lead" (nurture)
+  - Below 40 → "D-Lead" (discard or long-term nurture)
+
+STEP 8 — Save enriched record and notify:
+- Update or create a contact+company record in your CRM (HubSpot / Salesforce / Pipedrive) with all enriched fields mapped to their corresponding CRM properties
+- Append a fully enriched row to a Google Sheet named "Enriched Pipeline" with columns: First Name, Last Name, Job Title, Work Email, Email Status, Phone, LinkedIn URL, Company Name, Domain, Industry, Company Tier, Headcount Range, Revenue Range, Funding Stage, Tech Stack Summary, Uses Competitor Tool, Uses Integration Partner, Lead Score, Lead Tier, Enrichment Source, Date Enriched
+- Send a Slack message to #sales-enriched with: lead name, company, job title, lead score, lead tier, and a direct CRM link
+- If lead tier is "A-Lead": send a direct Slack DM to the assigned account executive AND create a follow-up task in the CRM due within 24 hours
+- If lead tier is "D-Lead": skip Slack notification and only write to the Google Sheet
+
+ERROR HANDLING & MONITORING:
+- After every API call (Clearbit, Apollo, Hunter, NeverBounce, BuiltWith), add a Zapier Filter step checking for a non-empty or non-error response before proceeding
+- If any enrichment step fails, use a Zapier Looping or Delay step to retry once after 5 minutes
+- After the second failure, log the lead to an "Enrichment Errors" Google Sheet with: timestamp, company domain, step that failed, error code returned, and raw input data
+- Send a weekly digest email to the automation owner every Monday at 8 AM summarizing: total leads enriched, average lead score, enrichment success rate (%), breakdown by lead tier (A/B/C/D), and top 3 most common tech stack tools detected
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Verification
+
+Zapier Prompt
+Build a contact data verification automation called "Verification" that intercepts raw leads before they enter the CRM, validates and cleans all email and phone data using NeverBounce, ZeroBounce, Hunter.io, and Mailgun, then routes records based on verification outcome — protecting sender reputation and eliminating bounce risk entirely.
+
+ZAPIER APPS TO USE:
+- NeverBounce (email verification — primary)
+- ZeroBounce (email verification — fallback + spam trap detection)
+- Hunter.io (email format validation + domain-level MX check)
+- Mailgun (SMTP-level deliverability check via Email Validation endpoint)
+- Google Sheets (logging: verified leads, invalid leads, catch-all leads, errors)
+
+---
+
+TRIGGER OPTIONS (build each as a separate Zap or use Paths to handle all):
+- Option A — Google Sheets: new row added to a sheet named "Unverified Leads" with columns: First Name, Last Name, Email, Phone, Company, Source
+- Option B — Webhook (POST): external tools (form builder, scraper, ad platform) send a JSON payload containing at minimum an email address field
+- Option C — CRM trigger: new contact created in HubSpot, Salesforce, or Pipedrive where the "Verified" field is blank or false
+
+---
+
+STEP 1 — Input normalization (Zapier Formatter):
+- Trim all whitespace from First Name, Last Name, Email, and Phone fields
+- Convert email to lowercase using the "Lowercase" text transform
+- Strip all non-numeric characters from Phone using a custom regex replace: remove spaces, dashes, parentheses, and plus signs — keep digits only
+- Validate that the Email field contains an "@" symbol and at least one "." after it using a Zapier Filter step; if the email fails this basic format check, immediately write the record to a Google Sheet named "Invalid Leads" (columns: Name, Email, Phone, Company, Source, Failure Reason, Timestamp) with reason "Malformed email format" and stop the Zap
+- Validate that the cleaned Phone field contains between 7 and 15 digits; if outside this range, flag it as "Phone Format Invalid" but do not stop — continue to email verification and note the phone flag
+
+---
+
+STEP 2 — Primary email verification via NeverBounce:
+- Connect to NeverBounce's "Verify Email" action in Zapier, passing the normalized lowercase email
+- Map the result field to a variable called "NB_Result" with possible values: "valid", "invalid", "disposable", "catchall", "unknown"
+- Also capture: NB_free_email (true/false — flags Gmail, Yahoo, Hotmail etc.), NB_role_account (true/false — flags info@, support@, admin@ etc.)
+- Use a Zapier Paths step branching on NB_Result:
+  - Path A "Valid" → proceed to Step 4 (phone verification)
+  - Path B "Invalid" or "Disposable" → write to "Invalid Leads" sheet with reason, stop Zap
+  - Path C "Catchall" or "Unknown" → proceed to Step 3 (ZeroBounce fallback)
+
+---
+
+STEP 3 — Fallback email verification via ZeroBounce (only for Catchall/Unknown):
+- Connect to ZeroBounce's "Validate Email" action in Zapier, passing the same normalized email
+- Map ZeroBounce result to variable "ZB_Result" with values: "valid", "invalid", "catch-all", "unknown", "spamtrap", "abuse", "do_not_mail"
+- Also extract: ZB_score (0–10 deliverability score), ZB_did_you_mean (suggested corrected email if typo detected), ZB_smtp_provider (email host/provider name)
+- Use a Zapier Paths step on ZB_Result:
+  - "valid" → proceed to Step 4
+  - "spamtrap" or "abuse" or "do_not_mail" → write to "Blacklisted Leads" Google Sheet (columns: Email, ZB Result, ZB Score, Company, Source, Timestamp) and stop Zap
+  - "catch-all" or "unknown" → proceed to Step 3b (Hunter.io domain check)
+  - "invalid" → write to "Invalid Leads" sheet with ZeroBounce reason and stop Zap
+  - If ZB_did_you_mean is not empty → flag email as "Possible Typo" and include suggested correction in the sheet log
+
+---
+
+STEP 3b — Domain-level MX record check via Hunter.io (only for persistent Catchall/Unknown):
+- Use Hunter.io's "Domain Search" action or HTTP GET to the Hunter.io Email Verifier endpoint: https://api.hunter.io/v2/email-verifier?email={email}&api_key={key}
+- Extract: hunter_result (deliverable / risky / undeliverable), hunter_score (0–100), hunter_mx_records (true/false — confirms domain has valid mail exchange records), hunter_smtp_server (SMTP server hostname), hunter_smtp_check (true/false — SMTP handshake succeeded)
+- If hunter_mx_records is false → write to "Invalid Leads" sheet with reason "No MX records — domain cannot receive email" and stop Zap
+- If hunter_result is "deliverable" and hunter_score ≥ 70 → tag email as "Catchall-Accepted" and proceed to Step 4
+- If hunter_score < 70 → tag email as "Catchall-Risky", proceed to Step 4 but apply a "Do Not Sequence" flag that will prevent this contact from being enrolled in email sequences
+
+---
+
+STEP 3c — SMTP deliverability check via Mailgun (final fallback for Risky emails):
+- Use Mailgun's Email Validation API endpoint via a Zapier HTTP GET step: https://api.mailgun.net/v4/address/validate?address={email}
+- Pass your Mailgun API key in the Authorization header as Basic auth
+- Extract: mailgun_result (deliverable / undeliverable / unknown / catch_all), mailgun_risk (low / medium / high / very_high), mailgun_is_disposable_address (true/false), mailgun_is_role_address (true/false)
+- If mailgun_risk is "high" or "very_high" → add tag "High Risk Email" and route to "Risky Leads" Google Sheet; do not push to CRM automated sequences
+- If mailgun_is_disposable_address is true → write to "Invalid Leads" sheet and stop Zap
+- If mailgun_result is "deliverable" and risk is "low" or "medium" → proceed to Step 4
+
+---
+
+STEP 4 — Phone number verification and formatting:
+- Use a Zapier Code step (JavaScript) to validate and format the cleaned phone number:
+  const digits = input.phone; // already stripped to digits only in Step 1
+  const len = digits.length;
+  let formatted = "";
+  let valid = false;
+  let country = "unknown";
+  if (len === 10) { formatted = "+1" + digits; country = "US"; valid = true; }
+  else if (len === 11 && digits.startsWith("1")) { formatted = "+" + digits; country = "US"; valid = true; }
+  else if (len >= 7 && len <= 15) { formatted = "+" + digits; country = "international"; valid = true; }
+  else { valid = false; }
+  return { formatted_phone: formatted, phone_valid: valid, phone_country: country };
+- If phone_valid is false → set Phone_Status to "Invalid" but do not stop Zap; proceed with Email_Verified status only
+- If phone_valid is true → set Phone_Status to "Valid" and store formatted_phone (E.164 format) for CRM input
+
+---
+
+STEP 5 — Composite verification scoring (Zapier Code — JavaScript):
+Calculate a contact quality score (0–100) based on all verification signals:
+  let score = 0;
+  if (nb_result === "valid") score += 35;
+  else if (zb_result === "valid") score += 28;
+  else if (hunter_result === "deliverable" && hunter_score >= 70) score += 20;
+  else if (mailgun_result === "deliverable" && mailgun_risk === "low") score += 15;
+  if (phone_valid) score += 20;
+  if (!nb_free_email && !nb_role_account) score += 15;
+  if (hunter_mx_records) score += 10;
+  if (zb_score >= 7) score += 10;
+  if (mailgun_risk === "low") score += 10;
+  // cap at 100
+  score = Math.min(score, 100);
+
+Assign a quality tier:
+  - 85–100 → "Verified — High Quality" (green)
+  - 65–84 → "Verified — Acceptable" (yellow)
+  - 40–64 → "Catchall — Proceed with Caution" (orange)
+  - Below 40 → "Unverified — Do Not Contact" (red)
+
+---
+
+STEP 6 — Routing by verification tier (Zapier Paths):
+Path 1 — "Verified — High Quality":
+  - Push full enriched record to CRM (create or update contact)
+  - Set CRM field "Email Verified" = true, "Email Quality" = "High", "Verification Date" = today
+  - Enroll in active outreach sequence immediately
+  - Append to "Verified Leads — High Quality" Google Sheet tab
+
+Path 2 — "Verified — Acceptable":
+  - Push to CRM with "Email Verified" = true, "Email Quality" = "Acceptable"
+  - Enroll in sequence with a 24-hour delay before first touch
+  - Append to "Verified Leads — Acceptable" Google Sheet tab
+
+Path 3 — "Catchall — Proceed with Caution":
+  - Push to CRM with "Email Verified" = false, "Email Quality" = "Catchall", tag "Do Not Sequence"
+  - Do not enroll in any automated email sequence
+  - Append to "Catchall Leads" Google Sheet tab
+  - Send Slack notification to #data-quality channel: contact name, email, company, catch-all reason, and Hunter score
+
+Path 4 — "Unverified — Do Not Contact":
+  - Do not push to CRM
+  - Append to "Invalid Leads" Google Sheet with full verification audit trail: NB result, ZB result, Hunter result, Mailgun result, failure reason, timestamp
+  - If volume of invalid leads from a single source exceeds 10 in one hour, send an alert email via Gmail to the data owner with source name and count
+
+---
+
+STEP 7 — Duplicate check before CRM write:
+- Before creating a new CRM record in Paths 1 and 2, use a Zapier CRM lookup step (HubSpot "Find Contact" / Salesforce "Find Record" / Pipedrive "Find Person") to search by email address
+- If a matching record is found → update the existing record with new verification fields (do not create a duplicate)
+- If no match → create a new contact record with all fields populated
+- Log the action taken (Created / Updated) in the Google Sheet row under a column called "CRM Action"
+
+---
+
+STEP 8 — Master log and monitoring:
+- After every lead is processed (regardless of outcome), append one row to a Google Sheet named "Verification Audit Log" with these columns:
+  Timestamp | First Name | Last Name | Email | Cleaned Email | Phone | Formatted Phone | Company | Source | NB Result | ZB Result | ZB Score | Hunter Result | Hunter Score | Mailgun Result | Mailgun Risk | Phone Valid | Quality Score | Quality Tier | CRM Action | Notes
+- Every Monday at 8:00 AM, trigger a separate scheduled Zap that reads the Verification Audit Log sheet and sends a summary email via Gmail to the automation owner containing:
+  - Total contacts processed (last 7 days)
+  - Breakdown by quality tier (count + percentage)
+  - Top 3 lead sources by volume
+  - Top 3 lead sources by invalid rate (worst data quality)
+  - Average quality score across all processed leads
+  - Total contacts pushed to CRM vs. blocked
+
+ERROR HANDLING:
+- If NeverBounce API call fails (timeout or error response) → wait 2 minutes using a Zapier Delay step and retry once
+- If the retry also fails → skip to ZeroBounce directly and log "NeverBounce Unavailable" in the audit row
+- If ALL verification APIs fail for a given record → write to an "API Failure" Google Sheet tab with timestamp and raw input, and send an immediate Slack alert to #data-quality
+- Add a Zapier Filter after each API call to confirm the response is non-empty before proceeding to the next step
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Lead Scoring
+
+Zapier Prompt
+Build a lead scoring automation called "Lead Scoring" that evaluates every inbound lead against fit criteria and behavioral intent signals, calculates a composite score, grades the lead, assigns it to the right sales rep, and updates both HubSpot/Salesforce and a Google Sheet master log — so the sales team always works the hottest prospects first.
+
+ZAPIER APPS TO USE:
+- Typeform (inbound lead form trigger)
+- HubSpot (contact lookup, create/update, deal creation, task creation)
+- Salesforce (alternative CRM — contact/lead lookup and update)
+- Clearbit (firmographic enrichment via Enrichment API)
+- Google Sheets (master scoring log + rep assignment table)
+
+---
+
+TRIGGER OPTIONS (build as separate Zaps or combine with Paths):
+- Option A — Typeform: new form submission received on your ICP qualification form; map all Typeform answer fields by question ID to named variables before passing downstream
+- Option B — HubSpot: new contact is created in HubSpot where the "Lead Score" property is empty or zero
+- Option C — Salesforce: new Lead record created where Lead Score field is null
+- Option D — Webhook (POST): any upstream tool (ad platform, landing page, chatbot) sends a JSON payload with at minimum: email, first name, last name, company name or domain
+
+For all trigger types, extract and standardize these input fields before proceeding:
+  first_name, last_name, email, phone, company_name, company_domain, job_title, industry, employee_count, annual_revenue, country, lead_source, message_or_notes, utm_source, utm_medium, utm_campaign
+
+---
+
+STEP 1 — Input normalization (Zapier Formatter):
+- Lowercase the email field
+- Trim whitespace from all name and company fields
+- Capitalize first_name and last_name using the "Capitalize" text transform
+- Extract company_domain from email if company_domain field is empty: take everything after the "@" symbol using a Zapier Formatter "Split Text" step, delimiter "@", segment index 2
+- Use a Zapier Filter: if email is empty OR does not contain "@" → stop Zap and write to a Google Sheet named "Scoring Errors" (columns: Timestamp, Raw Input, Failure Reason) with reason "Missing or malformed email"
+- Store utm_source, utm_medium, utm_campaign as separate variables for use in intent scoring later
+
+---
+
+STEP 2 — CRM duplicate check:
+- Use HubSpot "Find Contact" action, searching by email address
+- If a matching HubSpot contact is found → store the existing contact ID and set a flag "existing_contact = true"; retrieve existing Lead Score value and store as "previous_score"
+- If no match in HubSpot → check Salesforce "Find Record" (object: Lead) by email
+- If found in Salesforce → store Salesforce record ID, set "existing_contact = true"
+- If not found in either CRM → set "existing_contact = false" and proceed to create new records at the end of the Zap
+- Log the duplicate check outcome in a variable "crm_action" = "Update" or "Create" for use in Step 8
+
+---
+
+STEP 3 — Firmographic enrichment via Clearbit:
+- Use Clearbit Enrichment "Enrich Person + Company" action in Zapier, passing the email address
+- From the Person object extract: clearbit_seniority (executive / director / manager / individual_contributor), clearbit_role (sales / marketing / engineering / finance / operations / founder / hr / legal), clearbit_employment_title
+- From the Company object extract: clearbit_industry, clearbit_sub_industry, clearbit_employees (integer), clearbit_estimated_annual_revenue, clearbit_funding_stage (seed / series-a / series-b / series-c / series-d / ipo / private), clearbit_tech (array of detected technologies), clearbit_country, clearbit_alexa_global_rank, clearbit_tags (array of company descriptor tags)
+- Use a Zapier Paths step: if Clearbit returns a valid response → use Clearbit data to fill any missing input fields (employee_count, industry, country) before scoring; if Clearbit returns empty or error → proceed using only the raw form input data and flag "clearbit_enriched = false"
+- Use a Zapier Formatter "Numbers" step to bucket clearbit_employees into a size tier:
+  1–10 = "VSB", 11–50 = "SMB", 51–200 = "Mid-Market-S", 201–500 = "Mid-Market-L", 501–2000 = "Commercial", 2001+ = "Enterprise"
+
+---
+
+STEP 4 — Firmographic fit scoring (Zapier Code — JavaScript):
+Use the enriched data to score how well this lead matches your Ideal Customer Profile. Each dimension is scored independently then summed.
+
+const score = {};
+
+// A. Company size fit (max 25 pts)
+const employees = parseInt(clearbit_employees) || parseInt(employee_count) || 0;
+if (employees >= 201 && employees <= 2000) score.size = 25;
+else if (employees > 2000) score.size = 20;
+else if (employees >= 51 && employees <= 200) score.size = 15;
+else if (employees >= 11 && employees <= 50) score.size = 8;
+else score.size = 2;
+
+// B. Job title / seniority fit (max 25 pts)
+const title = (clearbit_employment_title || job_title || "").toLowerCase();
+const seniority = (clearbit_seniority || "").toLowerCase();
+if (["ceo","coo","cto","cfo","chief","founder","owner","president","vp","vice president"].some(t => title.includes(t)) || seniority === "executive") score.seniority = 25;
+else if (["director","head of","principal"].some(t => title.includes(t)) || seniority === "director") score.seniority = 18;
+else if (["manager","lead","senior"].some(t => title.includes(t)) || seniority === "manager") score.seniority = 10;
+else score.seniority = 3;
+
+// C. Industry fit (max 20 pts)
+const targetIndustries = ["saas","software","technology","fintech","e-commerce","healthcare","logistics","real estate"];
+const ind = (clearbit_industry || industry || "").toLowerCase();
+if (targetIndustries.some(i => ind.includes(i))) score.industry = 20;
+else score.industry = 5;
+
+// D. Geography fit (max 10 pts)
+const targetCountries = ["united states","canada","united kingdom","australia","germany"];
+const ctry = (clearbit_country || country || "").toLowerCase();
+if (targetCountries.some(c => ctry.includes(c))) score.geo = 10;
+else score.geo = 3;
+
+// E. Funding stage fit (max 10 pts)
+const stage = (clearbit_funding_stage || "").toLowerCase();
+if (["series-b","series-c","series-d","ipo"].includes(stage)) score.funding = 10;
+else if (stage === "series-a") score.funding = 7;
+else if (stage === "seed") score.funding = 4;
+else score.funding = 2;
+
+// F. Revenue fit (max 10 pts)
+const rev = parseInt((clearbit_estimated_annual_revenue || "0").replace(/[^0-9]/g,"")) || 0;
+if (rev >= 10000000) score.revenue = 10;
+else if (rev >= 1000000) score.revenue = 7;
+else if (rev >= 100000) score.revenue = 4;
+else score.revenue = 1;
+
+const fit_score = Object.values(score).reduce((a,b) => a+b, 0); // max 100
+return { fit_score, score_breakdown_fit: JSON.stringify(score) };
+
+---
+
+STEP 5 — Behavioral intent scoring (Zapier Code — JavaScript):
+Score the lead's intent signals based on how they arrived, what they said, and their engagement context.
+
+let intent = {};
+
+// A. Lead source quality (max 20 pts)
+const src = (utm_source || lead_source || "").toLowerCase();
+if (["demo","request-demo","book-a-call","contact-sales","pricing"].some(s => src.includes(s))) intent.source = 20;
+else if (["webinar","case-study","roi-calculator","trial"].some(s => src.includes(s))) intent.source = 14;
+else if (["content","blog","seo","organic"].some(s => src.includes(s))) intent.source = 8;
+else if (["paid","cpc","ppc","google","facebook","linkedin-ad"].some(s => src.includes(s))) intent.source = 10;
+else intent.source = 3;
+
+// B. Form message / notes urgency (max 20 pts)
+const msg = (message_or_notes || "").toLowerCase();
+const urgentKeywords = ["urgent","asap","immediately","this week","this month","budget","approved","ready to buy","looking to switch","evaluating","comparing","need a solution","migrate","replace"];
+const matchCount = urgentKeywords.filter(k => msg.includes(k)).length;
+if (matchCount >= 3) intent.message = 20;
+else if (matchCount === 2) intent.message = 14;
+else if (matchCount === 1) intent.message = 8;
+else intent.message = 2;
+
+// C. UTM campaign intent signal (max 15 pts)
+const camp = (utm_campaign || "").toLowerCase();
+if (["bottom-of-funnel","bofu","competitor","vs","alternative","demo","trial"].some(c => camp.includes(c))) intent.campaign = 15;
+else if (["mofu","comparison","features","pricing"].some(c => camp.includes(c))) intent.campaign = 9;
+else if (["tofu","awareness","brand"].some(c => camp.includes(c))) intent.campaign = 4;
+else intent.campaign = 2;
+
+// D. Role alignment with buying committee (max 15 pts)
+const role = (clearbit_role || "").toLowerCase();
+if (["sales","marketing","operations","founder"].includes(role)) intent.role = 15;
+else if (["finance","engineering"].includes(role)) intent.role = 8;
+else intent.role = 3;
+
+// E. Company tech stack compatibility (max 15 pts)
+const tech = Array.isArray(clearbit_tech) ? clearbit_tech.map(t => t.toLowerCase()) : [];
+const partnerTools = ["hubspot","salesforce","pipedrive","marketo","segment","slack","zapier"];
+const competitorTools = ["competitor-a","competitor-b","competitor-c"]; // replace with your actual competitors
+const usesPartner = partnerTools.some(p => tech.includes(p));
+const usesCompetitor = competitorTools.some(c => tech.includes(c));
+if (usesCompetitor) intent.tech = 15; // displacement opportunity
+else if (usesPartner) intent.tech = 10; // integrates well
+else intent.tech = 3;
+
+// F. Alexa rank (web traffic signal — max 15 pts)
+const alexa = parseInt(clearbit_alexa_global_rank) || 9999999;
+if (alexa <= 10000) intent.traffic = 15;
+else if (alexa <= 100000) intent.traffic = 10;
+else if (alexa <= 500000) intent.traffic = 5;
+else intent.traffic = 1;
+
+const intent_score = Object.values(intent).reduce((a,b) => a+b, 0); // max 100
+return { intent_score, score_breakdown_intent: JSON.stringify(intent) };
+
+---
+
+STEP 6 — Composite score and grade assignment (Zapier Code — JavaScript):
+// Weighted composite: 55% fit, 45% intent
+const composite = Math.round((fit_score * 0.55) + (intent_score * 0.45));
+
+let grade, priority, sla_hours, sequence;
+if (composite >= 80) {
+  grade = "A"; priority = "Hot"; sla_hours = 1; sequence = "Executive Fast Track";
+} else if (composite >= 65) {
+  grade = "B"; priority = "Warm"; sla_hours = 4; sequence = "Standard Sales Sequence";
+} else if (composite >= 45) {
+  grade = "C"; priority = "Nurture"; sla_hours = 24; sequence = "Nurture Drip — 30 Day";
+} else {
+  grade = "D"; priority = "Cold"; sla_hours = 72; sequence = "Cold Nurture — 90 Day";
+}
+
+// SLA deadline timestamp
+const now = new Date();
+now.setHours(now.getHours() + sla_hours);
+const sla_due = now.toISOString();
+
+return { composite_score: composite, grade, priority, sla_hours, sla_due, sequence };
+
+---
+
+STEP 7 — Rep assignment (Google Sheets lookup):
+- Maintain a Google Sheet named "Rep Assignment Rules" with columns: Grade, Territory/Region, Industry, Assigned Rep Name, Rep Email, Rep Slack ID, Rep HubSpot Owner ID, Rep Salesforce User ID, Max Daily Leads
+- Use a Zapier Google Sheets "Lookup Row" step to find the matching rep based on: Grade (from Step 6) + country/region (from Clearbit or raw input)
+- If a matching rep row is found → extract: assigned_rep_name, rep_email, rep_slack_id, rep_hubspot_owner_id, rep_salesforce_user_id
+- If no matching row found → fall back to a default catch-all rep defined in row 1 of the sheet labelled "DEFAULT"
+- Use a Zapier Filter: if Max Daily Leads column for the matched rep shows a value above their daily cap (tracked in a separate "Rep Load" sheet), reassign to the next rep in the same grade/territory by doing a second lookup
+
+---
+
+STEP 8 — CRM update and deal/task creation (Zapier Paths by grade):
+
+PATH A — Grade A (Hot):
+- HubSpot: Create or Update Contact with all enriched fields + set properties: Lead Score = composite_score, Lead Grade = "A", Lead Priority = "Hot", Lead Source = lead_source, Assigned Owner = rep_hubspot_owner_id, Clearbit Enriched = true/false, Sequence = "Executive Fast Track"
+- HubSpot: Create a new Deal linked to the contact: Deal Name = "[Company] — Inbound [Date]", Deal Stage = "Qualified Lead", Amount = blank, Close Date = 30 days from today, Owner = rep_hubspot_owner_id
+- HubSpot: Create a Follow-Up Task on the contact: Task Title = "URGENT: Call [First Name] at [Company] within 1 hour", Due Date = sla_due, Priority = High, Assigned To = rep_hubspot_owner_id
+- Salesforce (if used): Create/Update Lead record with same fields; create a Task with Subject "Hot Lead Follow-Up — SLA 1hr"
+- Send a Slack direct message to rep_slack_id: "🔥 NEW HOT LEAD — [First Name] [Last Name], [Job Title] at [Company]. Score: [composite_score]/100. SLA: call within 1 hour. CRM link: [HubSpot/Salesforce URL]. Source: [lead_source]. Campaign: [utm_campaign]."
+- Also post to a Slack channel #sales-hot-leads with the same message for team visibility
+
+PATH B — Grade B (Warm):
+- HubSpot/Salesforce: Create or Update Contact with all enriched fields + Lead Score, Grade = "B", Priority = "Warm", Owner = rep_hubspot_owner_id
+- HubSpot: Create a Follow-Up Task: "Call [First Name] at [Company] within 4 hours", Due Date = sla_due, Priority = Medium
+- Enroll contact in HubSpot Sequence named "Standard Sales Sequence" via HubSpot "Enroll in Sequence" action (if HubSpot Sales Hub is connected)
+- Send Slack DM to rep_slack_id: "Warm lead assigned: [First Name] at [Company]. Score: [composite_score]/100. Follow up within 4 hours."
+
+PATH C — Grade C (Nurture):
+- HubSpot/Salesforce: Create or Update Contact, set Lead Grade = "C", Priority = "Nurture", Owner = rep_hubspot_owner_id
+- Enroll in HubSpot Sequence "Nurture Drip — 30 Day"
+- No immediate Slack DM — only append to Google Sheet log
+- Add contact to a HubSpot Static List named "C-Grade Nurture Queue" for batch review by SDRs weekly
+
+PATH D — Grade D (Cold):
+- HubSpot: Create Contact record but set Lead Grade = "D", Priority = "Cold", do NOT assign to a rep
+- Add to HubSpot Static List "D-Grade Cold Pool"
+- Enroll in "Cold Nurture — 90 Day" sequence
+- No Slack notifications
+- Log to Google Sheet only
+
+---
+
+STEP 9 — Master scoring log (Google Sheets — all paths):
+After every lead is processed regardless of grade, append one row to a Google Sheet named "Lead Scoring Log" with these exact columns:
+  Timestamp | First Name | Last Name | Email | Company | Job Title | Seniority | Industry | Company Size | Employees | Funding Stage | Revenue | Country | Lead Source | UTM Source | UTM Medium | UTM Campaign | Clearbit Enriched | Fit Score | Intent Score | Composite Score | Grade | Priority | SLA Due | Sequence Enrolled | Assigned Rep | CRM Action | HubSpot Contact ID | Salesforce Lead ID | Fit Score Breakdown | Intent Score Breakdown | Notes
+
+---
+
+STEP 10 — Weekly performance digest (separate scheduled Zap):
+- Trigger: Schedule — every Monday at 7:00 AM
+- Read the "Lead Scoring Log" Google Sheet for the past 7 days
+- Use a Zapier Code step to calculate:
+  - Total leads scored
+  - Count and percentage by grade (A / B / C / D)
+  - Average composite score
+  - Top 3 lead sources by volume
+  - Top 3 lead sources by average score
+  - Top performing rep by A-grade leads assigned
+  - SLA compliance rate: % of A-grade leads where CRM task was completed within 1 hour (pull from HubSpot Task completion data)
+- Send a formatted summary email via Gmail to sales leadership with all metrics above
+- Post a condensed version to Slack channel #sales-performance
+
+---
+
+ERROR HANDLING:
+- If Clearbit Enrichment returns empty → continue with raw form data only; set clearbit_enriched = false; do not stop the Zap
+- If HubSpot "Find Contact" fails → skip duplicate check, proceed to create; log "Duplicate Check Failed" in the Notes column of the scoring log
+- If Salesforce action fails → log error to a "CRM Errors" Google Sheet tab (columns: Timestamp, Email, Error Message, Step Failed) and send Slack alert to #ops-alerts
+- If rep assignment lookup returns no match → assign to DEFAULT rep and flag "Assignment Fallback Used" in the log
+- Add a Zapier Filter after each Code step to confirm composite_score is a valid integer between 0 and 100 before routing; if invalid → write to "Scoring Errors" sheet and stop
+
+n8n Prompt
+< to be filled later >
+-------------------------------------

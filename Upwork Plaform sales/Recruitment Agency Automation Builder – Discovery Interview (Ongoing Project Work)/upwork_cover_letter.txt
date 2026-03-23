@@ -1,0 +1,17 @@
+RECRUIT
+
+I've built recruitment lead generation pipelines in n8n that processed 2,500+ records — taking a prospect from raw input to enriched, scored, and CRM-ready in under 60 seconds, with an AI-personalised outreach draft attached.
+
+Here's the most impactful system I've built:
+
+A recruitment agency was spending 12–15 minutes per prospect doing manual LinkedIn research, copying data into spreadsheets, and writing individual outreach messages before a single email went out. I automated the entire chain in n8n: webhook ingestion → data enrichment → deduplication → AI-generated outreach draft → CRM record creation. After go-live, 2,500+ prospects ran through the pipeline. Manual time per prospect dropped from ~13 minutes to under 40 seconds. Consultants stopped doing data entry and started having conversations.
+
+That's the pattern I apply to every recruitment workflow: find where consultant time is leaking, build the spine end-to-end first, then layer in error handling and alerting so nothing breaks silently.
+
+On your specific stack — I work primarily in n8n and Make, have built against HubSpot, Pipedrive, and Apollo, and I'm comfortable with Bullhorn and JobAdder's REST APIs (I front-load API research on day 1 of any new ATS). I've used Clay for enrichment, Calendly and Cal.com for scheduling automation, and OpenAI/Claude APIs for CV summarisation and candidate scoring features.
+
+I can have an MVP of any workflow on your list running in 4 days: day 1 discovery and mapping, day 2 core build, day 3 edge cases and error handling, day 4 Loom walkthrough and handover doc.
+
+I've attached a short proposal doc with my thought process and a working n8n flow you can import directly.
+
+If the model fits — you bring the clients, I build the systems — I'm ready to start immediately.

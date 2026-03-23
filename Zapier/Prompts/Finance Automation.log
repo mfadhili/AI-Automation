@@ -1,0 +1,2573 @@
+
+---------------------------------------
+Automation Name
+Invoice Automation
+
+Zapier Prompt
+Build an invoice automation called "Invoice Automation" that fires the moment a billing trigger is detected — from project completion, subscription renewal, milestone approval, or manual trigger — automatically generates a formatted invoice in QuickBooks, Xero, or FreshBooks based on the client's billing platform, creates a Stripe payment link or invoice for clients on card-on-file billing, delivers the invoice and payment link to the client via a personalised Gmail, tracks payment status in real time, fires configurable reminder sequences for unpaid invoices, escalates overdue accounts to the account manager, reconciles payments back across all accounting platforms, and delivers a daily AR digest — cutting invoice-to-cash cycles by days.
+
+NOTE: This prompt is designed for both Zapier AI and n8n. Each numbered section = one Zap (Zapier) or one workflow (n8n). All JavaScript in Code steps works identically on both platforms. See the n8n implementation section at the bottom for node mapping.
+
+APPS / NODES:
+- QuickBooks Online (create invoice, send invoice, get invoice, update invoice, get customer — via QuickBooks API v3 HTTP calls or native Zapier/n8n integration)
+- Xero (create invoice, update invoice, get invoice, get contact — via Xero API v2 HTTP calls)
+- Stripe (create invoice, create payment link, get payment intent, get invoice, list charges, create coupon — via Stripe API)
+- FreshBooks (create invoice, send invoice, get invoice, get client — via FreshBooks API v3 HTTP calls)
+- Gmail (send email — personalised invoice delivery, reminders, overdue escalation, payment confirmation)
+- Google Sheets (invoice master log, client billing config, reminder schedule, AR aging report, payment reconciliation log, daily digest summary, dedup tracker)
+- Slack (post to #finance-ops, post to #ar-alerts, DM to account manager — for overdue and payment notifications)
+
+BUILD AS FIVE SEPARATE WORKFLOWS. Google Sheets is the coordination layer, client config store, and audit log. Each accounting platform (QuickBooks, Xero, FreshBooks) handles only the clients configured to use it. Stripe handles payment processing for all platforms.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY WORKFLOW:
+---
+Create a Google Sheets workbook named "Invoice Automation Engine" with these tabs:
+
+1. "Invoice Master Log" — one row per invoice, updated by all workflows
+   Columns: Invoice ID | Client ID | Client Name | Client Email | Billing Contact Name | Billing Contact Email | Amount | Currency | Tax Amount | Total Amount | Line Items (JSON) | Billing Platform (QuickBooks/Xero/FreshBooks) | Platform Invoice ID | Platform Invoice Number | Stripe Invoice ID | Stripe Payment Link | Payment Method (Card/Bank/Manual/Stripe Link) | Trigger Type (Project Completion/Milestone/Subscription/Manual) | Invoice Date | Due Date | Payment Terms (days) | Status (Draft/Sent/Viewed/Partial/Paid/Overdue/Void/Disputed) | Sent At | Viewed At | Paid At | Payment Amount | Payment Reference | Reminder 1 Sent | Reminder 2 Sent | Reminder 3 Sent (Final) | Escalated To | Escalation Date | Reconciled (Y/N) | Reconciled At | Account Manager Email | Account Manager Slack ID | Notes
+
+2. "Client Billing Config" — one row per client with all billing preferences
+   Columns: Client ID | Client Name | Billing Email | Billing Contact Name | Account Manager Email | Account Manager Slack ID | Billing Platform (QuickBooks/Xero/FreshBooks) | QuickBooks Customer ID | Xero Contact ID | FreshBooks Client ID | Stripe Customer ID | Payment Method (Stripe Auto-Charge/Stripe Link/Bank Transfer/Manual) | Payment Terms (days — e.g. 14, 30, 60) | Currency | Tax Rate % | Default Line Item Description | Invoice Prefix | PO Number Required (Y/N) | PO Number | Auto-Send (Y/N) | CC Emails (comma-separated) | Reminder Schedule (comma-separated days e.g. 7,14,21) | Escalation Day | Account Manager Name | Notes
+
+3. "Reminder Schedule Config" — defines reminder content per reminder number
+   Columns: Reminder # | Days After Due | Subject Template | Body Template | Tone (Friendly/Firm/Final) | CC Account Manager (Y/N) | Notes
+   Example rows:
+   "1 | 3 | Friendly reminder: Invoice {{invoice_number}} due soon — {{company_name}} | Hi {{billing_contact}}, Just a quick reminder that invoice {{invoice_number}} for {{amount}} is due on {{due_date}}... | Friendly | N"
+   "2 | 10 | Invoice {{invoice_number}} is now overdue — {{company_name}} | Hi {{billing_contact}}, Invoice {{invoice_number}} for {{amount}} was due on {{due_date}} and remains unpaid... | Firm | Y"
+   "3 | 21 | Final notice: Invoice {{invoice_number}} — {{company_name}} | Hi {{billing_contact}}, This is our final notice for invoice {{invoice_number}}... Account manager will be in touch. | Final | Y"
+
+4. "AR Aging Report" — one row per outstanding invoice, updated by Workflow 5
+   Columns: Invoice ID | Client Name | Amount | Due Date | Days Overdue | Status | Account Manager | Last Reminder | Next Action | Notes
+
+5. "Payment Reconciliation Log" — records every payment event
+   Columns: Timestamp | Invoice ID | Client Name | Platform Invoice ID | Stripe Payment ID | Amount Paid | Currency | Payment Method | Payment Date | Reconciled to QuickBooks (Y/N) | Reconciled to Xero (Y/N) | Reconciled to FreshBooks (Y/N) | Notes
+
+6. "Dedup Tracker" — prevents duplicate invoice generation
+   Columns: Trigger Source | Trigger Reference | Client ID | Amount | Invoice Created At | Invoice ID | Status | Notes
+
+7. "Daily Digest Summary" — updated by Workflow 5 each morning
+   Columns: Date | Total Invoiced (today) | Total Outstanding | Total Overdue | Collected Today | New Invoices | Invoices Due This Week | Overdue Count | Avg Days to Pay | Notes
+
+===============================================================
+WORKFLOW 1 — BILLING TRIGGER CAPTURE & CLIENT LOOKUP
+Trigger: billing event detected from any source
+===============================================================
+
+PURPOSE: Detect every billing trigger — from project management tools, CRM deal closures, subscription renewals, milestone approvals, or a manual request via Google Sheets — normalise all trigger data into a unified billing object, look up the client's full billing configuration, run a deduplication check, and write the initial Invoice Master Log record to trigger Workflow 2.
+
+TRIGGER OPTIONS (build separate versions — all feed into identical downstream steps):
+  Version A — Webhook (POST): any upstream system (project tool, CRM, custom app) fires a POST to a Zapier "Catch Hook" or n8n Webhook node with: client_id, client_name, trigger_type (Project Completion/Milestone/Subscription/Manual), amount (pre-tax), line_items (JSON array of {description, quantity, unit_price, tax_rate}), project_name, project_id, milestone_name, po_number (optional), notes
+  Version B — Google Sheets "New Row" in "Billing Requests" staging tab: operations team adds a row with client_name, amount, description, trigger_type, due_date_override — triggers when Status = "Approved"
+  Version C — Stripe "Customer Subscription Renewed": fires when a Stripe subscription renews. Extract: subscription_id, customer_id, amount_due, currency, invoice_id (Stripe's auto-generated invoice), period_start, period_end
+  Version D — Schedule (1st of each month, 7:00 AM): scan "Client Billing Config" for clients where payment_method = "Bank Transfer" AND billing_cycle = "Monthly" — generate recurring invoices for all matching clients
+
+WORKFLOW 1 · STEP 1 — Normalise trigger payload (Code — JavaScript):
+const source = webhook_client_id ? "Webhook" : sheets_client_name ? "Google Sheets" : stripe_subscription_id ? "Stripe Subscription" : "Schedule";
+const client_id = webhook_client_id || sheets_client_id || stripe_metadata_client_id || schedule_client_id;
+const trigger_type = webhook_trigger_type || sheets_trigger_type || "Subscription Renewal";
+const pre_tax_amount = parseFloat(webhook_amount || sheets_amount || (stripe_amount_due / 100) || 0);
+const currency = (webhook_currency || sheets_currency || stripe_currency || "USD").toUpperCase();
+const line_items = JSON.parse(webhook_line_items_json || sheets_line_items_json || "[]");
+const project_name = webhook_project_name || sheets_project_name || stripe_subscription_id || "";
+const notes = webhook_notes || sheets_notes || "";
+const trigger_reference = webhook_project_id || stripe_subscription_id || "MANUAL-" + Date.now().toString().slice(-6);
+const billing_request_id = "BRQ-" + Date.now().toString().slice(-8);
+return { source, client_id, trigger_type, pre_tax_amount, currency, line_items: JSON.stringify(line_items), project_name, notes, trigger_reference, billing_request_id };
+
+WORKFLOW 1 · STEP 2 — Deduplication check (Google Sheets "Dedup Tracker"):
+- Google Sheets "Lookup Row" in "Dedup Tracker" where Trigger Reference = trigger_reference AND Client ID = client_id AND Status NOT IN ("Void", "Error")
+- Zapier Filter / n8n IF: if match found → post to Slack #finance-ops: "Duplicate billing trigger suppressed for client [client_id] — reference [trigger_reference] already processed. Invoice ID: [existing_invoice_id]" → stop workflow
+
+WORKFLOW 1 · STEP 3 — Load client billing configuration (Google Sheets "Client Billing Config"):
+- Google Sheets "Lookup Row" in "Client Billing Config" where Client ID = client_id
+- Zapier Filter / n8n IF: if no match → post to Slack #finance-ops: "No billing config found for client [client_id]. Cannot generate invoice. Please add client to Client Billing Config sheet." → stop workflow
+- Extract all config fields: client_name, billing_email, billing_contact_name, account_manager_email, account_manager_slack_id, billing_platform, quickbooks_customer_id, xero_contact_id, freshbooks_client_id, stripe_customer_id, payment_method, payment_terms, tax_rate, default_line_item_description, invoice_prefix, po_number_required, po_number, auto_send, cc_emails, reminder_schedule, escalation_day, currency (override with config if not set in trigger)
+
+WORKFLOW 1 · STEP 4 — Calculate amounts and due date (Code — JavaScript):
+const tax_rate = parseFloat(tax_rate_pct) / 100;
+const tax_amount = parseFloat(pre_tax_amount) * tax_rate;
+const total_amount = parseFloat(pre_tax_amount) + tax_amount;
+const today = new Date();
+const due_date = new Date(today);
+due_date.setDate(due_date.getDate() + parseInt(payment_terms));
+const invoice_date_iso = today.toISOString().split("T")[0];
+const due_date_iso = due_date.toISOString().split("T")[0];
+const due_date_formatted = due_date.toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric", year:"numeric" });
+const invoice_date_formatted = today.toLocaleDateString("en-US", { month:"long", day:"numeric", year:"numeric" });
+// Generate invoice number
+const invoice_number = (invoice_prefix || "INV") + "-" + today.getFullYear() + String(today.getMonth()+1).padStart(2,"0") + String(today.getDate()).padStart(2,"0") + "-" + Math.random().toString(36).substring(2,5).toUpperCase();
+const invoice_id = "INV-" + Date.now().toString().slice(-8);
+// Build line items — use trigger line items if provided, otherwise build from default
+let resolved_line_items = JSON.parse(line_items_json || "[]");
+if (resolved_line_items.length === 0) {
+  resolved_line_items = [{
+    description: project_name || default_line_item_description || "Professional Services",
+    quantity: 1,
+    unit_price: parseFloat(pre_tax_amount),
+    tax_rate: parseFloat(tax_rate_pct)
+  }];
+}
+return { tax_amount, total_amount, invoice_date_iso, due_date_iso, due_date_formatted, invoice_date_formatted, invoice_number, invoice_id, resolved_line_items: JSON.stringify(resolved_line_items) };
+
+WORKFLOW 1 · STEP 5 — Write initial Invoice Master Log record and Dedup Tracker:
+- Google Sheets "Create Row" in "Invoice Master Log":
+  Invoice ID = invoice_id, Client ID = client_id, Client Name = client_name, Client Email = billing_email, Billing Contact Name = billing_contact_name, Billing Contact Email = billing_email, Amount = pre_tax_amount, Currency = currency, Tax Amount = tax_amount, Total Amount = total_amount, Line Items = resolved_line_items, Billing Platform = billing_platform, Payment Method = payment_method, Trigger Type = trigger_type, Invoice Date = invoice_date_iso, Due Date = due_date_iso, Payment Terms = payment_terms, Status = "Draft", Account Manager Email = account_manager_email, Account Manager Slack ID = account_manager_slack_id, Notes = notes
+- Google Sheets "Create Row" in "Dedup Tracker": Trigger Source = source, Trigger Reference = trigger_reference, Client ID = client_id, Amount = total_amount, Invoice Created At = today ISO, Invoice ID = invoice_id, Status = "Processing"
+- Post to Slack #finance-ops: "Invoice triggered: [client_name] | [invoice_number] | [total_amount] [currency] | Type: [trigger_type] | Platform: [billing_platform] | Payment: [payment_method] | Due: [due_date_iso]"
+
+===============================================================
+WORKFLOW 2 — INVOICE GENERATION ON BILLING PLATFORMS
+Trigger: Google Sheets "New Row" in "Invoice Master Log" where Status = "Draft"
+===============================================================
+
+PURPOSE: Create the invoice on the correct accounting platform (QuickBooks, Xero, or FreshBooks) using the client's billing configuration and line items, create a Stripe payment link or charge for card-on-file clients, and update the master log with all platform invoice IDs — handing off to Workflow 3.
+
+WORKFLOW 2 · STEP 1 — Load invoice data from trigger row:
+From trigger row: invoice_id, client_name, billing_email, billing_contact_name, billing_platform, quickbooks_customer_id, xero_contact_id, freshbooks_client_id, stripe_customer_id, payment_method, total_amount, pre_tax_amount, tax_amount, currency, invoice_number, invoice_date_iso, due_date_iso, payment_terms, resolved_line_items (parse JSON), auto_send, cc_emails, po_number, po_number_required, notes
+
+WORKFLOW 2 · STEP 2 — Create invoice on accounting platform (Zapier Paths / n8n Switch by billing_platform):
+
+Path A — billing_platform = "QuickBooks":
+- HTTP POST to QuickBooks Online API (OAuth 2.0):
+  https://quickbooks.api.intuit.com/v3/company/[realm_id]/invoice
+  Authorization: Bearer [QuickBooks access token]
+  Content-Type: application/json
+  Body:
+  {
+    "Line": [
+      {
+        "Amount": [line_item.unit_price * line_item.quantity for each],
+        "DetailType": "SalesItemLineDetail",
+        "SalesItemLineDetail": {
+          "ItemRef": { "value": "1", "name": "Services" },
+          "Qty": [line_item.quantity],
+          "UnitPrice": [line_item.unit_price],
+          "TaxCodeRef": { "value": [line_item.tax_rate > 0 ? "TAX" : "NON"] }
+        },
+        "Description": "[line_item.description]"
+      }
+    ],
+    "CustomerRef": { "value": "[quickbooks_customer_id]" },
+    "DueDate": "[due_date_iso]",
+    "TxnDate": "[invoice_date_iso]",
+    "DocNumber": "[invoice_number]",
+    "CustomerMemo": { "value": "[notes or po_number_required ? 'PO: ' + po_number : '']" },
+    "BillEmail": { "Address": "[billing_email]" }
+  }
+  Extract from response: Id (qb_invoice_id), DocNumber (qb_invoice_number), InvoiceLink (if available)
+
+Path B — billing_platform = "Xero":
+- HTTP POST to Xero API:
+  https://api.xero.com/api.xro/2.0/Invoices
+  Authorization: Bearer [Xero access token]
+  Xero-tenant-id: [your Xero tenant ID]
+  Content-Type: application/json
+  Body:
+  {
+    "Type": "ACCREC",
+    "Contact": { "ContactID": "[xero_contact_id]" },
+    "Date": "[invoice_date_iso]",
+    "DueDate": "[due_date_iso]",
+    "InvoiceNumber": "[invoice_number]",
+    "Reference": "[po_number or notes]",
+    "LineItems": [
+      {
+        "Description": "[line_item.description]",
+        "Quantity": [line_item.quantity],
+        "UnitAmount": [line_item.unit_price],
+        "TaxType": "[line_item.tax_rate > 0 ? 'OUTPUT' : 'NONE']",
+        "AccountCode": "200"
+      }
+    ],
+    "Status": "DRAFT"
+  }
+  Extract from response: InvoiceID (xero_invoice_id), InvoiceNumber, Url (Xero online invoice URL)
+
+Path C — billing_platform = "FreshBooks":
+- HTTP POST to FreshBooks API:
+  https://api.freshbooks.com/accounting/account/[account_id]/invoices/invoices
+  Authorization: Bearer [FreshBooks OAuth token]
+  Content-Type: application/json
+  Body:
+  {
+    "invoice": {
+      "customerid": [freshbooks_client_id as integer],
+      "create_date": "[invoice_date_iso]",
+      "due_offset_days": [payment_terms],
+      "invoice_number": "[invoice_number]",
+      "notes": "[notes or po_number_required ? 'PO Number: ' + po_number : '']",
+      "lines": [
+        {
+          "name": "[line_item.description]",
+          "qty": [line_item.quantity],
+          "unit_cost": { "amount": "[line_item.unit_price]", "code": "[currency]" },
+          "taxName1": "[line_item.tax_rate > 0 ? 'Tax' : '']",
+          "taxAmount1": "[line_item.tax_rate]"
+        }
+      ]
+    }
+  }
+  Extract from response: invoiceid (fb_invoice_id), invoice_number, links.view (FreshBooks invoice URL)
+
+WORKFLOW 2 · STEP 3 — Create Stripe payment instrument (Zapier Paths / n8n Switch by payment_method):
+
+Path A — payment_method = "Stripe Auto-Charge" (charge card on file):
+- Stripe HTTP POST to create and finalise an invoice:
+  https://api.stripe.com/v1/invoices
+  Authorization: Bearer [Stripe secret key]
+  Body (form-encoded): customer=[stripe_customer_id]&auto_advance=false&collection_method=charge_automatically&description=[project_name]&metadata[invoice_id]=[invoice_id]&metadata[platform]=[billing_platform]
+- Add line items:
+  https://api.stripe.com/v1/invoiceitems
+  Body: customer=[stripe_customer_id]&invoice=[stripe_invoice_id]&amount=[total_amount*100 as integer cents]¤cy=[currency_lowercase]&description=[invoice_number — resolved_line_items description]
+- Finalise and charge:
+  https://api.stripe.com/v1/invoices/[stripe_invoice_id]/finalize
+  Then: https://api.stripe.com/v1/invoices/[stripe_invoice_id]/pay
+- Extract: stripe_invoice_id, stripe_charge_id, stripe_hosted_invoice_url, stripe_invoice_pdf
+
+Path B — payment_method = "Stripe Link" (send payment link for manual card payment):
+- Stripe HTTP POST to create a Payment Link:
+  https://api.stripe.com/v1/payment_links
+  Body: line_items[0][price_data][currency]=[currency_lowercase]&line_items[0][price_data][product_data][name]=[invoice_number — project_name]&line_items[0][price_data][unit_amount]=[total_amount*100]&line_items[0][quantity]=1&metadata[invoice_id]=[invoice_id]&metadata[client_id]=[client_id]&after_completion[type]=redirect&after_completion[redirect][url]=https://yourcompany.com/thank-you
+- Extract: stripe_payment_link_url, stripe_payment_link_id
+
+Path C — payment_method = "Bank Transfer" or "Manual":
+  - No Stripe action needed
+  - Set stripe_payment_link = "" and stripe_invoice_id = ""
+
+WORKFLOW 2 · STEP 4 — Update Invoice Master Log with all platform IDs:
+- Google Sheets "Update Row" (find by Invoice ID):
+  Platform Invoice ID = qb_invoice_id || xero_invoice_id || fb_invoice_id, Platform Invoice Number = invoice_number, Stripe Invoice ID = stripe_invoice_id, Stripe Payment Link = stripe_payment_link_url, Status = "Generated", Notes = append "Invoice created on [billing_platform] and Stripe"
+- Post to Slack #finance-ops: "Invoice generated: [invoice_number] | [client_name] | [total_amount] [currency] | [billing_platform] ID: [platform_invoice_id] | [payment_method === 'Stripe Link' ? 'Payment link created' : payment_method === 'Stripe Auto-Charge' ? 'Card charged' : 'Manual payment — sending bank details']"
+
+===============================================================
+WORKFLOW 3 — INVOICE DELIVERY (GMAIL + PLATFORM SEND)
+Trigger: Google Sheets "Row Updated" in "Invoice Master Log" where Status changes to "Generated"
+===============================================================
+
+PURPOSE: Send the invoice to the client via a personalised Gmail with the payment link, PDF attachment or inline details, CC the billing team, trigger the accounting platform's native send function, and update all tracking fields.
+
+WORKFLOW 3 · STEP 1 — Load invoice delivery data from trigger row:
+From trigger row: invoice_id, invoice_number, client_name, billing_email, billing_contact_name, billing_platform, platform_invoice_id, stripe_invoice_id, stripe_payment_link, payment_method, total_amount, currency, invoice_date_iso, due_date_iso, due_date_formatted, payment_terms, resolved_line_items (parse JSON), auto_send, cc_emails, account_manager_email, notes, project_name, po_number
+
+WORKFLOW 3 · STEP 2 — Trigger platform native send (if auto_send = "Y"):
+
+For billing_platform = "QuickBooks":
+- HTTP POST to QuickBooks send invoice:
+  https://quickbooks.api.intuit.com/v3/company/[realm_id]/invoice/[platform_invoice_id]/send?sendTo=[billing_email]
+  This triggers QuickBooks to send their native formatted invoice email directly to the client.
+
+For billing_platform = "Xero":
+- HTTP PUT to update Xero invoice status to "SUBMITTED" (ready to send):
+  https://api.xero.com/api.xro/2.0/Invoices/[platform_invoice_id]
+  Body: { "InvoiceID": "[xero_invoice_id]", "Status": "SUBMITTED" }
+  Note: Xero sends invoice emails from within Xero's interface — for full automated email control, use Gmail (Step 3) instead and leave Xero status as AUTHORISED.
+
+For billing_platform = "FreshBooks":
+- HTTP PUT to FreshBooks to send invoice:
+  https://api.freshbooks.com/accounting/account/[account_id]/invoices/invoices/[platform_invoice_id]
+  Body: { "invoice": { "action_send": true } }
+  This triggers FreshBooks to send their native invoice email.
+
+WORKFLOW 3 · STEP 3 — Send personalised Gmail invoice delivery email:
+- Build line items summary for email:
+  const items = JSON.parse(resolved_line_items_json);
+  const line_items_text = items.map(i => "• " + i.description + " × " + i.quantity + " @ " + currency + " " + i.unit_price.toFixed(2) + " = " + currency + " " + (i.quantity * i.unit_price).toFixed(2)).join("\n");
+
+- Gmail "Send Email":
+  To: billing_email
+  CC: cc_emails (if populated), account_manager_email (optional — depends on company policy)
+  Subject: "Invoice [invoice_number] — [total_amount formatted with currency symbol] due [due_date_formatted]"
+  Body (personalised by payment_method):
+
+  For Stripe Link or Manual:
+  "Hi [billing_contact_name],
+
+  Please find your invoice below for [project_name || 'our services'].
+
+  INVOICE SUMMARY:
+  Invoice number: [invoice_number]
+  Invoice date: [invoice_date_formatted]
+  Due date: [due_date_formatted] (Net [payment_terms])
+
+  LINE ITEMS:
+  [line_items_text]
+
+  Subtotal: [currency] [pre_tax_amount]
+  [tax_amount > 0 ? 'Tax: ' + currency + ' ' + tax_amount.toFixed(2) : '']
+  Total due: [currency] [total_amount]
+
+  [payment_method === 'Stripe Link' ?
+  'PAY NOW:\nClick the secure payment link below to pay by card:\n' + stripe_payment_link + '\n\n' :
+  'PAYMENT DETAILS:\nPlease make payment to:\nBank: [your_bank_name]\nAccount name: [your_company_name]\nAccount number: [your_account_number]\nSort code: [your_sort_code]\nReference: [invoice_number]\n\n']
+
+  [po_number ? 'Your PO number: ' + po_number + '\n\n' : '']
+
+  If you have any questions about this invoice, please reply to this email or contact [account_manager_email].
+
+  Thank you for your business.
+
+  [Your Company Name] Finance Team"
+
+  For Stripe Auto-Charge:
+  "Hi [billing_contact_name],
+
+  Your payment of [currency] [total_amount] for invoice [invoice_number] has been automatically charged to your card on file.
+
+  [rest of summary]
+
+  If you have any questions, please reply to this email.
+
+  [Your Company Name] Finance Team"
+
+  Apply Gmail label: "Invoices / Sent"
+
+WORKFLOW 3 · STEP 4 — Update Invoice Master Log:
+- Google Sheets "Update Row" (find by Invoice ID):
+  Status = payment_method === "Stripe Auto-Charge" ? "Awaiting Confirmation" : "Sent", Sent At = today ISO
+- Post to Slack #finance-ops: "Invoice sent: [invoice_number] | [client_name] | [total_amount] [currency] | Due: [due_date_iso] | Method: [payment_method]"
+
+===============================================================
+WORKFLOW 4 — PAYMENT TRACKING, REMINDERS & OVERDUE ESCALATION
+Trigger: Schedule — every weekday at 8:00 AM + Stripe webhook "invoice.paid" / "payment_intent.succeeded"
+===============================================================
+
+PURPOSE: Two sub-functions running in parallel — (A) real-time payment detection from Stripe webhooks updating the master log immediately on payment, and (B) daily scan for unpaid invoices to fire the configured reminder sequence and escalate overdue accounts.
+
+BUILD TWO VERSIONS:
+Version A — Real-time payment detection (Stripe webhook trigger):
+Version B — Daily reminder and overdue scan (Schedule trigger):
+
+--- VERSION A: STRIPE PAYMENT DETECTION ---
+
+TRIGGER: Stripe webhook for "invoice.paid" OR "payment_intent.succeeded" OR "checkout.session.completed"
+Configure in Stripe Dashboard → Developers → Webhooks. Receive via Zapier "Catch Hook" or n8n Webhook node.
+Extract: type (event_type), data.object.id (stripe_object_id), data.object.metadata.invoice_id (invoice_id), data.object.amount_paid (cents), data.object.currency, data.object.customer, data.object.payment_intent, data.object.receipt_url, data.object.created
+
+WORKFLOW 4A · STEP 1 — Identify invoice from master log:
+- Google Sheets "Lookup Row" in "Invoice Master Log" where Stripe Invoice ID = stripe_object_id OR (Stripe Payment Link ID exists AND Invoice ID from metadata = invoice_id)
+- If no match → post to Slack #finance-ops: "Stripe payment received for unknown invoice [stripe_object_id] — manual reconciliation needed." → stop
+
+WORKFLOW 4A · STEP 2 — Update Invoice Master Log with payment:
+- amount_paid_dollars = amount_paid_cents / 100
+- Google Sheets "Update Row" (find by Invoice ID):
+  Status = "Paid", Paid At = today ISO, Payment Amount = amount_paid_dollars, Payment Reference = stripe_object_id, Reconciled = "Y" (Stripe is self-reconciling), Reconciled At = today ISO
+
+WORKFLOW 4A · STEP 3 — Mark paid on accounting platform:
+For billing_platform = "QuickBooks":
+  Retrieve payment and apply: HTTP POST to https://quickbooks.api.intuit.com/v3/company/[realm_id]/payment
+  Body: { "TotalAmt": [amount_paid_dollars], "CustomerRef": { "value": "[quickbooks_customer_id]" }, "Line": [{ "Amount": [amount_paid_dollars], "LinkedTxn": [{ "TxnId": "[platform_invoice_id]", "TxnType": "Invoice" }] }] }
+
+For billing_platform = "Xero":
+  HTTP PUT to Xero to create a payment against the invoice:
+  https://api.xero.com/api.xro/2.0/Payments
+  Body: { "Invoice": { "InvoiceID": "[xero_invoice_id]" }, "Account": { "Code": "200" }, "Date": "[today_iso]", "Amount": [amount_paid_dollars], "Reference": "[stripe_object_id]" }
+
+For billing_platform = "FreshBooks":
+  HTTP POST to create payment:
+  https://api.freshbooks.com/accounting/account/[account_id]/payments/payments
+  Body: { "payment": { "invoiceid": [freshbooks_invoice_id], "amount": { "amount": "[amount_paid_dollars]", "code": "[currency]" }, "date": "[today_iso]", "type": "Stripe", "note": "[stripe_object_id]" } }
+
+WORKFLOW 4A · STEP 4 — Send payment confirmation Gmail and notify team:
+- Gmail "Send Email" to billing_email:
+  Subject: "Payment confirmed — Invoice [invoice_number] ✅"
+  Body: "Hi [billing_contact_name], We have received your payment of [currency] [amount_paid_dollars] for invoice [invoice_number]. Your account is now settled. A receipt is available at: [stripe_receipt_url]. Thank you for your business. [Company Name] Finance Team"
+  Apply Gmail label: "Invoices / Paid"
+- Google Sheets "Create Row" in "Payment Reconciliation Log": all payment details
+- Post to Slack #finance-ops: "💰 PAID: [invoice_number] | [client_name] | [currency] [amount_paid_dollars] | Via Stripe | Invoice closed."
+- If account_manager_slack_id: Slack DM to account_manager_slack_id: "[client_name] paid invoice [invoice_number] ([currency] [amount_paid_dollars]). Marked as settled."
+
+--- VERSION B: DAILY REMINDER AND OVERDUE SCAN ---
+
+WORKFLOW 4B · STEP 1 — Load all unpaid invoices from master log:
+- Google Sheets "Get Many Rows" from "Invoice Master Log" where Status IN ("Sent","Viewed","Partial","Overdue")
+- For each invoice: calculate days_since_due = (today - due_date) in days, days_until_due = (due_date - today)
+
+WORKFLOW 4B · STEP 2 — Classify each invoice and determine action (Code — JavaScript):
+const today = new Date();
+const invoices = JSON.parse(invoice_log_json);
+const to_remind = [];
+const to_escalate = [];
+const newly_overdue = [];
+
+invoices.forEach(inv => {
+  const due = new Date(inv.fields["Due Date"]);
+  const days_past_due = Math.floor((today - due) / 86400000);
+  const reminder_schedule = (inv.fields["Reminder Schedule"] || "7,14,21").split(",").map(Number);
+  const escalation_day = parseInt(inv.fields["Escalation Day"] || "28");
+  const r1_sent = inv.fields["Reminder 1 Sent"] === "Y";
+  const r2_sent = inv.fields["Reminder 2 Sent"] === "Y";
+  const r3_sent = inv.fields["Reminder 3 Sent (Final)"] === "Y";
+  const escalated = !!inv.fields["Escalated To"];
+
+  if (days_past_due > 0 && inv.fields["Status"] !== "Overdue") {
+    newly_overdue.push(inv); // flag newly overdue invoices
+  }
+  if (days_past_due >= reminder_schedule[0] && !r1_sent) to_remind.push({ inv, reminder_num: 1, days_past_due });
+  else if (days_past_due >= reminder_schedule[1] && !r2_sent) to_remind.push({ inv, reminder_num: 2, days_past_due });
+  else if (days_past_due >= reminder_schedule[2] && !r3_sent) to_remind.push({ inv, reminder_num: 3, days_past_due });
+  if (days_past_due >= escalation_day && !escalated) to_escalate.push(inv);
+});
+
+return {
+  to_remind_json: JSON.stringify(to_remind),
+  to_escalate_json: JSON.stringify(to_escalate),
+  newly_overdue_json: JSON.stringify(newly_overdue)
+};
+
+WORKFLOW 4B · STEP 3 — Update newly overdue invoices:
+For each invoice in newly_overdue:
+  - Google Sheets "Update Row": Status = "Overdue"
+  - Platform status update:
+    QuickBooks: The invoice will appear overdue automatically based on due date — no API action needed
+    Xero: No automated overdue status — handled by aging report
+    FreshBooks: HTTP PUT to update invoice status to "overdue" (FreshBooks supports this)
+
+WORKFLOW 4B · STEP 4 — Send reminder emails for each due-for-reminder invoice (Zapier Looping / n8n SplitInBatches):
+For each invoice in to_remind:
+  - Load reminder template from "Reminder Schedule Config" where Reminder # = reminder_num
+  - Replace template tokens: {{invoice_number}}, {{billing_contact}}, {{amount}}, {{due_date}}, {{days_overdue}}, {{company_name}}, {{payment_link}}, {{account_manager_name}}
+  - Gmail "Send Email":
+    To: billing_email
+    CC: [reminder_num >= 2 ? account_manager_email : cc_emails] (escalate CC on reminder 2+)
+    Subject: filled_subject_template
+    Body: filled_body_template + "\n\n[payment_method === 'Stripe Link' ? 'Pay now: ' + stripe_payment_link : 'Bank details: [account_details]']"
+    Apply Gmail label: "Invoices / Reminder [reminder_num]"
+  - Google Sheets "Update Row" in Invoice Master Log: Reminder [reminder_num] Sent = "Y"
+  - Post to Slack #finance-ops: "Reminder [reminder_num] sent: [invoice_number] | [client_name] | [days_past_due] days overdue | [total_amount] [currency]"
+
+WORKFLOW 4B · STEP 5 — Escalate overdue accounts to account manager (Zapier Looping):
+For each invoice in to_escalate:
+  - Slack DM to account_manager_slack_id:
+    "🚨 *Overdue account escalation*
+    Client: *[client_name]*
+    Invoice: [invoice_number] | [currency] [total_amount]
+    Due: [due_date_iso] ([days_past_due] days overdue)
+    All [reminder_count] automated reminders sent with no payment.
+    Please contact [billing_contact_name] ([billing_email]) directly.
+    View invoice: [stripe_hosted_invoice_url || platform_invoice_url]"
+  - Gmail "Send Email" to account_manager_email:
+    Subject: "[ACTION REQUIRED] Overdue invoice escalation: [client_name] — [invoice_number]"
+    Body: full context with client contact details, invoice details, reminder history, and suggested next actions
+    Apply Gmail label: "Invoices / Escalated"
+  - Google Sheets "Update Row": Escalated To = account_manager_email, Escalation Date = today ISO, Status = "Overdue"
+  - Post to Slack #ar-alerts: "Escalation: [client_name] | [invoice_number] | [days_past_due] days overdue | [currency] [total_amount] | Account manager: [account_manager_name] alerted."
+
+===============================================================
+WORKFLOW 5 — DAILY AR DIGEST & RECONCILIATION HEALTH CHECK
+Trigger: Schedule — every weekday at 7:30 AM
+===============================================================
+
+PURPOSE: Generate a daily accounts receivable snapshot from the Invoice Master Log, calculate aging buckets, identify cash flow metrics, update the AR Aging Report, run a reconciliation check to flag any payment discrepancies between Stripe and the accounting platforms, and post a structured digest to the finance team.
+
+WORKFLOW 5 · STEP 1 — Load all invoice data from Google Sheets:
+- Google Sheets "Get Many Rows" from "Invoice Master Log" — all rows
+- Google Sheets "Get Many Rows" from "Payment Reconciliation Log" filtered to last 7 days
+
+WORKFLOW 5 · STEP 2 — Calculate AR metrics and aging buckets (Code — JavaScript):
+const invoices = JSON.parse(invoice_log_json);
+const today = new Date();
+const today_iso = today.toISOString().split("T")[0];
+const week_end = new Date(today); week_end.setDate(today.getDate() + 7);
+
+// Active invoices (not paid or void)
+const active = invoices.filter(i => !["Paid","Void","Draft"].includes(i.fields["Status"]));
+const paid_today = invoices.filter(i => i.fields["Status"] === "Paid" && i.fields["Paid At"]?.startsWith(today_iso));
+const new_today = invoices.filter(i => i.fields["Invoice Date"] === today_iso);
+const due_this_week = active.filter(i => i.fields["Due Date"] >= today_iso && i.fields["Due Date"] <= week_end.toISOString().split("T")[0]);
+
+// Aging buckets
+const current = active.filter(i => new Date(i.fields["Due Date"]) >= today);
+const overdue_1_30 = active.filter(i => { const d = Math.floor((today - new Date(i.fields["Due Date"])) / 86400000); return d > 0 && d <= 30; });
+const overdue_31_60 = active.filter(i => { const d = Math.floor((today - new Date(i.fields["Due Date"])) / 86400000); return d > 30 && d <= 60; });
+const overdue_60_plus = active.filter(i => Math.floor((today - new Date(i.fields["Due Date"])) / 86400000) > 60);
+
+const total_outstanding = active.reduce((s,i) => s + parseFloat(i.fields["Total Amount"]||0), 0);
+const total_overdue = [...overdue_1_30, ...overdue_31_60, ...overdue_60_plus].reduce((s,i) => s + parseFloat(i.fields["Total Amount"]||0), 0);
+const collected_today = paid_today.reduce((s,i) => s + parseFloat(i.fields["Payment Amount"]||0), 0);
+const invoiced_today = new_today.reduce((s,i) => s + parseFloat(i.fields["Total Amount"]||0), 0);
+
+// Avg days to pay (from paid invoices this month)
+const paid_this_month = invoices.filter(i => i.fields["Status"] === "Paid" && i.fields["Paid At"]?.startsWith(today.toISOString().substring(0,7)));
+const avg_days_to_pay = paid_this_month.length > 0
+  ? Math.round(paid_this_month.reduce((s,i) => {
+    const days = Math.floor((new Date(i.fields["Paid At"]) - new Date(i.fields["Invoice Date"])) / 86400000);
+    return s + days / paid_this_month.length;
+  }, 0))
+  : 0;
+
+// Pending approvals overdue
+const pending_escalation = active.filter(i => i.fields["Status"] === "Overdue" && !i.fields["Escalated To"]);
+
+return {
+  total_outstanding: total_outstanding.toFixed(2),
+  total_overdue: total_overdue.toFixed(2),
+  collected_today: collected_today.toFixed(2),
+  invoiced_today: invoiced_today.toFixed(2),
+  current_count: current.length,
+  overdue_1_30_count: overdue_1_30.length,
+  overdue_31_60_count: overdue_31_60.length,
+  overdue_60_plus_count: overdue_60_plus.length,
+  due_this_week_count: due_this_week.length,
+  avg_days_to_pay,
+  pending_escalation_count: pending_escalation.length,
+  overdue_1_30_amount: overdue_1_30.reduce((s,i)=>s+parseFloat(i.fields["Total Amount"]||0),0).toFixed(2),
+  overdue_31_60_amount: overdue_31_60.reduce((s,i)=>s+parseFloat(i.fields["Total Amount"]||0),0).toFixed(2),
+  overdue_60_plus_amount: overdue_60_plus.reduce((s,i)=>s+parseFloat(i.fields["Total Amount"]||0),0).toFixed(2)
+};
+
+WORKFLOW 5 · STEP 3 — Reconciliation health check (Stripe vs accounting platforms):
+For invoices marked "Paid" in the last 7 days, verify Stripe charge exists:
+- Google Sheets "Get Many Rows" from "Payment Reconciliation Log" where Paid At >= 7 days ago AND Reconciled = "N"
+- For each unreconciled payment: HTTP GET to Stripe to verify charge:
+  https://api.stripe.com/v1/charges/[stripe_charge_id]
+  If charge confirmed on Stripe but not reconciled to accounting platform → flag in Slack #finance-ops
+- Google Sheets "Update Row": set appropriate Reconciled to Platform columns to "Y" after verification
+
+WORKFLOW 5 · STEP 4 — Update AR Aging Report Google Sheet:
+- Clear existing "AR Aging Report" rows → replace with fresh snapshot from today's calculation
+- For each outstanding invoice: Google Sheets "Create Row" in "AR Aging Report" with: Invoice ID, Client Name, Amount, Due Date, Days Overdue, Status, Account Manager, Last Reminder, Next Action
+
+WORKFLOW 5 · STEP 5 — Post daily digest to Slack #finance-ops:
+- Slack post to #finance-ops:
+  "*Daily AR Digest — [today formatted as Mon 24 Mar]*
+  ─────────────────────────────
+  Invoiced today: [currency] [invoiced_today] ([new_today_count] invoice(s))
+  Collected today: [currency] [collected_today]
+  Total outstanding: [currency] [total_outstanding]
+  ─────────────────────────────
+  *Aging breakdown:*
+  Current (not yet due): [current_count] invoices
+  1–30 days overdue: [overdue_1_30_count] invoices | [currency] [overdue_1_30_amount]
+  31–60 days overdue: [overdue_31_60_count] invoices | [currency] [overdue_31_60_amount]
+  60+ days overdue: [overdue_60_plus_count] invoices | [currency] [overdue_60_plus_amount]
+  ─────────────────────────────
+  Due this week: [due_this_week_count] invoices
+  Avg days to pay (this month): [avg_days_to_pay] days
+  [pending_escalation_count > 0 ? '⚠️ ' + pending_escalation_count + ' overdue invoice(s) not yet escalated — check AR Aging Report.' : '✅ All overdue invoices escalated.']"
+- Gmail "Send Email" to finance_team_email (store as constant):
+  Subject: "Daily AR Report — [total_outstanding] outstanding — [today date]"
+  Body: full digest with aging table, collection metrics, and link to Invoice Master Log
+
+WORKFLOW 5 · STEP 6 — Update Daily Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Daily Digest Summary": Date = today, all calculated metrics
+
+===============================================================
+n8n-SPECIFIC IMPLEMENTATION NOTES:
+===============================================================
+
+TRIGGERS:
+  — Billing webhooks (project tools, CRM) → n8n Webhook node (POST; respond 200 immediately)
+  — Stripe webhooks (payment.paid, etc.) → n8n Webhook node
+  — Google Sheets billing requests → n8n Google Sheets Trigger node (poll new rows)
+  — Schedule → n8n Cron node ("0 8 * * 1-5" for 8 AM weekdays; "30 7 * * 1-5" for 7:30 AM)
+
+HTTP REQUESTS (QuickBooks, Xero, FreshBooks, Stripe):
+  — QuickBooks: n8n HTTP Request node, OAuth 2.0 (QuickBooks uses OAuth 2.0 PKCE — configure in n8n credentials)
+  — Xero: n8n HTTP Request node, OAuth 2.0 (Xero OAuth 2.0 with refresh tokens)
+  — FreshBooks: n8n HTTP Request node, OAuth 2.0 Bearer token
+  — Stripe: n8n HTTP Request node, Basic Auth (secret_key + ":") OR use n8n Stripe node for common operations
+
+CODE STEPS:
+  — All JavaScript blocks → n8n Code node (JavaScript mode)
+  — Access: const data = $input.first().json;
+  — Return: return [{ json: { your_fields } }];
+
+GOOGLE SHEETS: n8n Google Sheets node (Append Row, Update Row, Get Many Rows, Lookup Row)
+
+GMAIL: n8n Gmail node → Send Email
+
+SLACK: n8n Slack node → Post Message, Send DM
+
+CONDITIONAL ROUTING:
+  — Zapier Paths → n8n Switch node (route by billing_platform, payment_method)
+  — Zapier Filters → n8n IF node
+
+LOOPING:
+  — Zapier "Looping by Zapier" → n8n SplitInBatches node (batch size 1 for API rate limit compliance)
+
+OAUTH TOKEN REFRESH:
+  — QuickBooks and Xero tokens expire (60 minutes for QuickBooks, 30 minutes for Xero)
+  — In n8n: store tokens in n8n Credentials with auto-refresh; in Zapier: the native QuickBooks/Xero integrations handle refresh automatically
+  — If using HTTP Request nodes directly, implement a separate n8n workflow to refresh tokens and store them in n8n static data
+
+ERROR HANDLING:
+  — Enable "Continue on Fail" on non-critical nodes (Slack, platform-specific sends)
+  — Create n8n Error Trigger workflow: catch failures → log to Invoice Master Log Notes → post to Slack #finance-ops
+
+===============================================================
+GLOBAL ERROR HANDLING (all five workflows):
+===============================================================
+- After every QuickBooks, Xero, and FreshBooks API call, check HTTP status; if 401 → Slack alert to #finance-ops "Accounting platform API auth failed ([platform]) — check credentials or refresh token"; if 429 (rate limit) → Zapier Delay 60 seconds / n8n Wait node, retry once; if 400 → log full error body to Invoice Master Log Notes and stop workflow for this invoice
+- After every Stripe API call, check for a valid object ID in the response; if error → log to Invoice Master Log Notes: "Stripe error: [error.message]"; Slack alert to #finance-ops; for payment link creation failures, fall back to bank transfer email instructions rather than stopping the workflow
+- If Gmail "Send Email" fails → log to Invoice Master Log Notes; Slack DM to account manager with full email content for manual sending; do not stop the workflow — invoice is created even if email fails
+- Deduplication check in Workflow 1 Step 2 is mandatory — without it, a webhook retry or duplicate event can generate multiple invoices for the same billing event. Always check the Dedup Tracker before creating any invoice record
+- OAuth token expiry for QuickBooks (60 min) and Xero (30 min) must be handled in production — add a token refresh step at the start of Workflows 2 and 4A that checks token expiry timestamp (stored in a Google Sheets "Token Store" tab) and refreshes if within 10 minutes of expiry
+- All five workflows must have error notification emails enabled (Zapier built-in) or n8n Error Trigger workflow active, directed to the finance ops owner's email address
+- For Workflow 5 (daily digest): add a startup check confirming at least one non-paid invoice exists in the Invoice Master Log; if all invoices are paid → post brief "All invoices collected — no outstanding AR today." to #finance-ops and stop gracefully
+- Never auto-charge a Stripe card without confirming the invoice amount matches exactly what was agreed — add a Zapier Filter / n8n IF node before the Stripe Auto-Charge path confirming total_amount > 0 AND stripe_customer_id is non-empty
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Payment Reminders
+
+Zapier Prompt
+Build a payment reminders automation called "Payment Reminders" that runs every weekday morning, pulls all outstanding invoices from Stripe, QuickBooks, and Xero simultaneously, deduplicates across platforms, scores each overdue invoice by severity using days overdue, invoice amount, and client payment history, fires a configurable escalating sequence of personalised reminder emails via Gmail matched to the client's tone preference and overdue tier, escalates to Twilio SMS for high-value or critically overdue accounts, suppresses all reminders the instant a payment is received on any platform, marks invoices as resolved across all three platforms, and delivers a daily AR health digest to the finance team — reducing overdue accounts receivable without any manual chasing.
+
+NOTE: This prompt is designed for both Zapier AI and n8n. Each numbered section = one Zap (Zapier) or one workflow (n8n). All JavaScript in Code steps works identically on both platforms. See the n8n implementation section at the bottom for node mapping.
+
+APPS / NODES:
+- Stripe (list invoices, get invoice, get customer, get charge, get payment intent — via Stripe API v1 HTTP calls; also Stripe webhook trigger for payment events)
+- QuickBooks Online (query invoices, get invoice, get customer, create payment — via QuickBooks API v3 HTTP calls with OAuth 2.0)
+- Xero (get invoices, get contact, create payment — via Xero API v2 HTTP calls with OAuth 2.0)
+- Gmail (send email — tiered personalised reminder sequences with payment links)
+- Twilio (send SMS — escalation messages for high-value and critically overdue accounts)
+- Google Sheets (reminder master log, client config, reminder schedule config, suppression list, payment history tracker, AR aging report, daily digest summary)
+- Slack (post to #finance-ops, post to #ar-alerts, DM to account manager — team notifications)
+
+BUILD AS FIVE SEPARATE WORKFLOWS. Google Sheets is the coordination layer, client config store, suppression list, and audit log. All three accounting platforms feed into the same unified reminder pipeline.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY WORKFLOW:
+---
+Create a Google Sheets workbook named "Payment Reminders Engine" with these tabs:
+
+1. "Reminder Master Log" — one row per invoice per reminder cycle, append-only
+   Columns: Log ID | Invoice ID | Platform (Stripe/QuickBooks/Xero) | Platform Invoice Number | Client ID | Client Name | Billing Email | Billing Phone | Contact Name | Amount | Currency | Invoice Date | Due Date | Days Overdue | Overdue Tier (Current/Soft/Firm/Final/Critical) | Overdue Score (0–100) | Payment Link | Reminder # | Reminder Channel (Email/SMS/Both) | Reminder Sent At | Email Sent (Y/N) | SMS Sent (Y/N) | Payment Received (Y/N) | Payment Received At | Payment Amount | Suppressed (Y/N) | Suppression Reason | Account Manager Email | Account Manager Slack ID | Notes
+
+2. "Client Config" — one row per client with billing preferences and history
+   Columns: Client ID | Client Name | Billing Email | Billing Phone (E.164 format e.g. +15551234567) | Contact Name | Account Manager Email | Account Manager Slack ID | Platform (Stripe/QuickBooks/Xero) | Stripe Customer ID | QuickBooks Customer ID | Xero Contact ID | Payment Terms (days) | Preferred Tone (Friendly/Professional/Direct) | SMS Enabled (Y/N) | SMS Threshold Amount (only SMS if amount >= this) | High Value Threshold | VIP Client (Y/N) | Avg Days to Pay (historical) | Payment Reliability Score (1–5) | Language | Do Not Contact (Y/N) | Last Contacted At | Total Outstanding | Notes
+
+3. "Reminder Schedule Config" — defines each reminder's timing, tone, and channel
+   Columns: Reminder # | Overdue Tier | Days After Due | Email Subject Template | Email Body Template ID | SMS Body Template | Tone (Friendly/Professional/Direct/Final) | Include Payment Link (Y/N) | CC Account Manager (Y/N) | Slack Alert (Y/N) | Notes
+   Pre-populate:
+   "1 | Soft | 3 | Just a heads up — Invoice {{invoice_number}} due {{due_date}} | tmpl_soft_r1 | | Friendly | Y | N | N | Pre-due friendly nudge"
+   "2 | Soft | 7 | Reminder: Invoice {{invoice_number}} was due {{due_date}} | tmpl_soft_r2 | | Friendly | Y | N | N | First post-due reminder"
+   "3 | Firm | 14 | Invoice {{invoice_number}} is now 14 days overdue | tmpl_firm_r3 | Invoice {{invoice_number}} overdue 14 days. Please pay: {{payment_link}} | Professional | Y | Y | Y | Firm follow-up + CC AM"
+   "4 | Firm | 21 | Action required: Invoice {{invoice_number}} — 21 days overdue | tmpl_firm_r4 | Invoice {{invoice_number}} 21 days overdue — {{amount}}. Urgent: {{payment_link}} | Direct | Y | Y | Y | High urgency"
+   "5 | Final | 30 | Final notice: Invoice {{invoice_number}} — {{company_name}} | tmpl_final_r5 | FINAL NOTICE: Invoice {{invoice_number}} for {{amount}}. Contact us now: {{phone}} | Final | Y | Y | Y | Final notice before legal"
+   "6 | Critical | 45 | Overdue account — immediate action required | tmpl_critical_r6 | | Direct | Y | Y | Y | Critical — AM call required"
+
+4. "Suppression List" — prevents reminders being sent to already-paid or paused clients
+   Columns: Invoice ID | Platform | Client ID | Suppression Type (Paid/Dispute/Do Not Contact/Payment Plan/Manual Hold) | Added At | Expires At | Added By | Notes
+
+5. "Payment History Tracker" — rolling payment history per client for reliability scoring
+   Columns: Client ID | Client Name | Invoice ID | Amount | Due Date | Paid Date | Days Late | On Time (Y/N) | Platform | Notes
+
+6. "AR Aging Report" — refreshed daily by Workflow 5
+   Columns: Client Name | Platform | Invoice Number | Amount | Currency | Due Date | Days Overdue | Tier | Last Reminder | Next Reminder Due | Account Manager | Payment Link | Notes
+
+7. "Daily Digest Summary" — updated by Workflow 5 each morning
+   Columns: Date | Total Outstanding | Total Overdue | Collected Today | New Overdue | Reminders Sent Today | SMS Sent Today | Payments Received Today | Avg Days Overdue | Escalated Count | Notes
+
+===============================================================
+WORKFLOW 1 — INVOICE SCAN & OVERDUE DETECTION
+Trigger: Schedule — every weekday at 7:00 AM
+===============================================================
+
+PURPOSE: Pull all outstanding invoices simultaneously from Stripe, QuickBooks, and Xero, normalise them into a unified schema, deduplicate across platforms, score each overdue invoice on severity, classify into an overdue tier, check the suppression list, and write or update records in the Reminder Master Log — handing off to Workflow 2 for email reminders and Workflow 3 for SMS.
+
+WORKFLOW 1 · STEP 1 — Pull outstanding invoices from all three platforms simultaneously:
+
+From Stripe:
+- HTTP GET: https://api.stripe.com/v1/invoices?status=open&limit=100
+  Authorization: Bearer [Stripe secret key]
+  Extract from each invoice: id (stripe_invoice_id), number (invoice_number), customer (stripe_customer_id), amount_due (cents), amount_remaining (cents), currency, due_date (Unix timestamp), created (Unix timestamp), hosted_invoice_url (payment_link), customer_email, customer_name, status, attempt_count
+
+From QuickBooks Online:
+- HTTP GET with OAuth 2.0:
+  https://quickbooks.api.intuit.com/v3/company/[realm_id]/query?query=SELECT * FROM Invoice WHERE Balance > '0.0' STARTPOSITION 1 MAXRESULTS 100&minorversion=65
+  Authorization: Bearer [QuickBooks access token]
+  Extract from each invoice: Id, DocNumber (invoice_number), CustomerRef.value (customer_id), CustomerRef.name (customer_name), Balance (outstanding_amount), TotalAmt (total_amount), TxnDate (invoice_date), DueDate (due_date), BillEmail.Address (billing_email), InvoiceLink (if available)
+
+From Xero:
+- HTTP GET with OAuth 2.0:
+  https://api.xero.com/api.xro/2.0/Invoices?where=Status=="AUTHORISED"AND AmountDue>0&order=DueDate ASC
+  Authorization: Bearer [Xero access token]
+  Xero-tenant-id: [your Xero tenant ID]
+  Extract from each invoice: InvoiceID, InvoiceNumber, Contact.ContactID (xero_contact_id), Contact.Name (client_name), AmountDue, AmountPaid, Total, CurrencyCode, DateString (invoice_date), DueDateString (due_date), HasAttachments, Url (online invoice URL)
+
+WORKFLOW 1 · STEP 2 — Normalise all invoices to unified schema (Code — JavaScript):
+const today = new Date();
+const today_iso = today.toISOString().split("T")[0];
+
+// Normalise Stripe invoices
+const stripe_invoices = JSON.parse(stripe_invoices_json || "[]").map(inv => ({
+  source_platform: "Stripe",
+  platform_invoice_id: inv.id,
+  invoice_number: inv.number || inv.id,
+  client_name: inv.customer_name || "",
+  billing_email: inv.customer_email || "",
+  stripe_customer_id: inv.customer,
+  amount_due: inv.amount_remaining / 100,
+  currency: (inv.currency || "usd").toUpperCase(),
+  invoice_date_iso: new Date(inv.created * 1000).toISOString().split("T")[0],
+  due_date_iso: inv.due_date ? new Date(inv.due_date * 1000).toISOString().split("T")[0] : today_iso,
+  payment_link: inv.hosted_invoice_url || "",
+  attempt_count: inv.attempt_count || 0
+}));
+
+// Normalise QuickBooks invoices
+const qb_invoices = JSON.parse(qb_invoices_json || "[]").map(inv => ({
+  source_platform: "QuickBooks",
+  platform_invoice_id: inv.Id,
+  invoice_number: inv.DocNumber,
+  client_name: inv.CustomerRef?.name || "",
+  billing_email: inv.BillEmail?.Address || "",
+  qb_customer_id: inv.CustomerRef?.value,
+  amount_due: parseFloat(inv.Balance || 0),
+  currency: "USD",
+  invoice_date_iso: inv.TxnDate,
+  due_date_iso: inv.DueDate || today_iso,
+  payment_link: inv.InvoiceLink || ""
+}));
+
+// Normalise Xero invoices
+const xero_invoices = JSON.parse(xero_invoices_json || "[]").map(inv => ({
+  source_platform: "Xero",
+  platform_invoice_id: inv.InvoiceID,
+  invoice_number: inv.InvoiceNumber,
+  client_name: inv.Contact?.Name || "",
+  billing_email: "",  // Retrieved separately in Step 3
+  xero_contact_id: inv.Contact?.ContactID,
+  amount_due: parseFloat(inv.AmountDue || 0),
+  currency: inv.CurrencyCode || "USD",
+  invoice_date_iso: (inv.DateString || "").split("T")[0],
+  due_date_iso: (inv.DueDateString || "").split("T")[0],
+  payment_link: inv.Url || ""
+}));
+
+// Merge all
+const all_invoices = [...stripe_invoices, ...qb_invoices, ...xero_invoices];
+return { all_invoices_json: JSON.stringify(all_invoices), total_count: all_invoices.length };
+
+WORKFLOW 1 · STEP 3 — Enrich Xero invoices with contact email (Zapier Looping / n8n SplitInBatches):
+For each Xero invoice where billing_email is empty:
+- HTTP GET to Xero Contacts API:
+  https://api.xero.com/api.xro/2.0/Contacts/[xero_contact_id]
+  Extract: EmailAddress, Phones[0].PhoneNumber (mobile for SMS), FirstName + LastName (contact_name)
+- Update the invoice object with billing_email and billing_phone
+
+WORKFLOW 1 · STEP 4 — Enrich all invoices with client config (Code — JavaScript):
+For each invoice in all_invoices, lookup client config from Google Sheets "Client Config":
+- Google Sheets "Get Many Rows" from "Client Config" (load all rows once)
+- For each invoice, find matching config row (match by Stripe Customer ID, QuickBooks Customer ID, or Xero Contact ID — or fall back to matching by billing_email or client_name):
+
+const client_configs = JSON.parse(client_config_json);
+const enriched = JSON.parse(all_invoices_json).map(inv => {
+  const config = client_configs.find(c =>
+    (inv.stripe_customer_id && c.fields["Stripe Customer ID"] === inv.stripe_customer_id) ||
+    (inv.qb_customer_id && c.fields["QuickBooks Customer ID"] === inv.qb_customer_id) ||
+    (inv.xero_contact_id && c.fields["Xero Contact ID"] === inv.xero_contact_id) ||
+    c.fields["Billing Email"]?.toLowerCase() === inv.billing_email?.toLowerCase()
+  );
+  return {
+    ...inv,
+    client_id: config?.fields["Client ID"] || "UNCONFIGURED-" + inv.platform_invoice_id,
+    contact_name: config?.fields["Contact Name"] || inv.client_name,
+    billing_phone: config?.fields["Billing Phone"] || "",
+    payment_terms: parseInt(config?.fields["Payment Terms"] || 30),
+    preferred_tone: config?.fields["Preferred Tone"] || "Professional",
+    sms_enabled: config?.fields["SMS Enabled"] === "Y",
+    sms_threshold: parseFloat(config?.fields["SMS Threshold Amount"] || 500),
+    high_value_threshold: parseFloat(config?.fields["High Value Threshold"] || 1000),
+    vip_client: config?.fields["VIP Client"] === "Y",
+    avg_days_to_pay: parseInt(config?.fields["Avg Days to Pay"] || 14),
+    payment_reliability: parseInt(config?.fields["Payment Reliability Score"] || 3),
+    do_not_contact: config?.fields["Do Not Contact"] === "Y",
+    account_manager_email: config?.fields["Account Manager Email"] || "",
+    account_manager_slack_id: config?.fields["Account Manager Slack ID"] || ""
+  };
+});
+return { enriched_json: JSON.stringify(enriched) };
+
+WORKFLOW 1 · STEP 5 — Score and tier each invoice (Code — JavaScript):
+const invoices = JSON.parse(enriched_json);
+const today = new Date();
+const scored = invoices.map(inv => {
+  const due = new Date(inv.due_date_iso);
+  const days_overdue = Math.max(0, Math.floor((today - due) / 86400000));
+  const amount = parseFloat(inv.amount_due);
+
+  // Overdue tier classification
+  let overdue_tier = "Current";
+  if (days_overdue <= 0) overdue_tier = "Current";
+  else if (days_overdue <= 7) overdue_tier = "Soft";
+  else if (days_overdue <= 21) overdue_tier = "Firm";
+  else if (days_overdue <= 35) overdue_tier = "Final";
+  else overdue_tier = "Critical";
+
+  // Overdue severity score (0–100)
+  // Factors: days overdue (40pts), amount (30pts), reliability (20pts), VIP (10pts)
+  const days_score = Math.min(40, days_overdue * 0.9); // caps at ~44 days
+  const amount_score = amount >= 10000 ? 30 : amount >= 5000 ? 22 : amount >= 1000 ? 14 : amount >= 500 ? 8 : 3;
+  const reliability_score = (5 - inv.payment_reliability) * 4; // unreliable payers score higher (more urgent)
+  const vip_score = inv.vip_client ? 10 : 0; // VIP clients get higher priority
+  const overdue_score = Math.round(Math.min(100, days_score + amount_score + reliability_score + vip_score));
+
+  // Determine which reminder number this should be
+  const reminder_schedule = [3, 7, 14, 21, 30, 45]; // days after due for each reminder
+  let reminder_num = 0;
+  for (let i = reminder_schedule.length - 1; i >= 0; i--) {
+    if (days_overdue >= reminder_schedule[i]) { reminder_num = i + 1; break; }
+  }
+
+  // SMS eligible: enabled + amount >= threshold + tier is Firm or higher
+  const sms_eligible = inv.sms_enabled && amount >= inv.sms_threshold && ["Firm","Final","Critical"].includes(overdue_tier);
+
+  return { ...inv, days_overdue, overdue_tier, overdue_score, reminder_num, sms_eligible };
+}).filter(inv => inv.days_overdue >= -3 && inv.overdue_tier !== "Current"); // include pre-due (3d before) + all overdue
+
+return { scored_json: JSON.stringify(scored), scored_count: scored.length };
+
+WORKFLOW 1 · STEP 6 — Deduplication and suppression checks (Code + Google Sheets lookups):
+
+// Load suppression list and existing reminder log
+const suppression = JSON.parse(suppression_list_json); // from Google Sheets "Suppression List"
+const existing_log = JSON.parse(reminder_log_json); // from Google Sheets "Reminder Master Log"
+
+const to_process = JSON.parse(scored_json).filter(inv => {
+  // Check Do Not Contact flag
+  if (inv.do_not_contact) return false;
+
+  // Check suppression list
+  const is_suppressed = suppression.some(s =>
+    s.fields["Invoice ID"] === inv.platform_invoice_id &&
+    s.fields["Platform"] === inv.source_platform &&
+    (!s.fields["Expires At"] || new Date(s.fields["Expires At"]) >= new Date())
+  );
+  if (is_suppressed) return false;
+
+  // Check if this reminder number was already sent today (dedup)
+  const already_sent_today = existing_log.some(log =>
+    log.fields["Invoice ID"] === inv.platform_invoice_id &&
+    log.fields["Reminder #"] == inv.reminder_num &&
+    log.fields["Reminder Sent At"]?.startsWith(new Date().toISOString().split("T")[0])
+  );
+  if (already_sent_today) return false;
+
+  // Check if payment already received
+  const already_paid = existing_log.some(log =>
+    log.fields["Invoice ID"] === inv.platform_invoice_id &&
+    log.fields["Payment Received"] === "Y"
+  );
+  return !already_paid;
+});
+
+return {
+  to_process_json: JSON.stringify(to_process),
+  process_count: to_process.length,
+  suppressed_count: JSON.parse(scored_json).length - to_process.length
+};
+
+WORKFLOW 1 · STEP 7 — Write/update Reminder Master Log entries:
+For each invoice in to_process (Zapier Looping / n8n SplitInBatches):
+  - Google Sheets "Create Row" in "Reminder Master Log":
+    Log ID = "LOG-" + Date.now().toString().slice(-8), Invoice ID = platform_invoice_id, Platform = source_platform, Platform Invoice Number = invoice_number, Client ID = client_id, Client Name = client_name, Billing Email = billing_email, Billing Phone = billing_phone, Contact Name = contact_name, Amount = amount_due, Currency = currency, Invoice Date = invoice_date_iso, Due Date = due_date_iso, Days Overdue = days_overdue, Overdue Tier = overdue_tier, Overdue Score = overdue_score, Payment Link = payment_link, Reminder # = reminder_num, Status = "Queued", Account Manager Email = account_manager_email, Account Manager Slack ID = account_manager_slack_id
+
+- Post to Slack #finance-ops: "Invoice scan complete: [process_count] invoices queued for reminders | [suppressed_count] suppressed | Platforms: Stripe + QuickBooks + Xero"
+
+===============================================================
+WORKFLOW 2 — PERSONALISED EMAIL REMINDER SEQUENCES
+Trigger: Google Sheets "New Row" in "Reminder Master Log" where Status = "Queued"
+===============================================================
+
+PURPOSE: For each queued invoice, load the correct email template based on the reminder number and client's preferred tone, replace all personalisation tokens, send a precisely worded Gmail reminder with the payment link, CC the account manager on reminder 3+, and update the log.
+
+WORKFLOW 2 · STEP 1 — Load queued invoice data from trigger row:
+From trigger row: log_id, invoice_id, platform, platform_invoice_number, client_name, billing_email, contact_name, amount_due, currency, invoice_date_iso, due_date_iso, days_overdue, overdue_tier, overdue_score, payment_link, reminder_num, preferred_tone, account_manager_email, billing_phone, sms_eligible, vip_client
+
+WORKFLOW 2 · STEP 2 — Load reminder template and resolve tone (Google Sheets + Code):
+- Google Sheets "Lookup Row" in "Reminder Schedule Config" where Reminder # = reminder_num AND Overdue Tier = overdue_tier
+- If no exact match → lookup where Reminder # = reminder_num (any tier — fallback)
+- Extract: email_subject_template, email_body_template_id, sms_body_template, tone, include_payment_link, cc_account_manager, slack_alert
+
+WORKFLOW 2 · STEP 3 — Build personalised email content (Code — JavaScript):
+const today = new Date();
+const first_name = (contact_name || client_name || "").split(" ")[0] || "there";
+const due_date_formatted = new Date(due_date_iso).toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric", year:"numeric" });
+const amount_formatted = new Intl.NumberFormat("en-US", { style:"currency", currency: currency || "USD" }).format(parseFloat(amount_due));
+const company_name = "YOUR_COMPANY_NAME"; // store as constant
+const finance_email = "finance@yourcompany.com"; // store as constant
+const finance_phone = "+1 (555) 000-0000"; // store as constant
+
+// Token replacement function
+const tokens = {
+  "{{first_name}}": first_name,
+  "{{contact_name}}": contact_name,
+  "{{client_name}}": client_name,
+  "{{invoice_number}}": platform_invoice_number,
+  "{{amount}}": amount_formatted,
+  "{{due_date}}": due_date_formatted,
+  "{{days_overdue}}": days_overdue.toString(),
+  "{{payment_link}}": payment_link,
+  "{{company_name}}": company_name,
+  "{{finance_email}}": finance_email,
+  "{{phone}}": finance_phone,
+  "{{overdue_tier}}": overdue_tier,
+  "{{currency}}": currency
+};
+
+const replace_tokens = str => Object.entries(tokens).reduce((s, [k, v]) => s.replaceAll(k, v), str || "");
+const email_subject = replace_tokens(email_subject_template);
+
+// Build tone-specific email body based on reminder_num and preferred_tone
+// The tone can override the schedule's default — e.g. a VIP client always gets Friendly
+const effective_tone = vip_client && overdue_tier !== "Critical" ? "Friendly" : (preferred_tone || tone);
+
+const bodies = {
+  "Friendly": {
+    1: `Hi ${first_name},\n\nHope you're doing well! Just a quick heads up that invoice ${platform_invoice_number} for ${amount_formatted} is due on ${due_date_formatted}.\n\nYou can pay online here: ${payment_link}\n\nIf you've already sent payment, please ignore this message — and thank you!\n\n${company_name} Finance Team`,
+    2: `Hi ${first_name},\n\nFriendly reminder that invoice ${platform_invoice_number} for ${amount_formatted} was due on ${due_date_formatted}. We haven't received payment yet.\n\nPay online: ${payment_link}\n\nIf there's anything wrong with the invoice or you need a different payment arrangement, just reply and we'll sort it out.\n\n${company_name} Finance Team`,
+    3: `Hi ${first_name},\n\nWe wanted to follow up on invoice ${platform_invoice_number} (${amount_formatted}), which is now ${days_overdue} days past due. This is our third follow-up.\n\nPay now: ${payment_link}\n\nPlease get in touch if there's an issue — we want to help resolve this quickly.\n\n${company_name} Finance Team`
+  },
+  "Professional": {
+    1: `Dear ${first_name},\n\nThis is a courtesy reminder that invoice ${platform_invoice_number} for ${amount_formatted} is due on ${due_date_formatted}.\n\nPayment can be made via the following link: ${payment_link}\n\nKind regards,\n${company_name} Finance Department`,
+    2: `Dear ${first_name},\n\nWe are writing to bring to your attention that invoice ${platform_invoice_number} for ${amount_formatted}, due on ${due_date_formatted}, remains outstanding.\n\nPlease arrange payment at your earliest convenience: ${payment_link}\n\nIf payment has already been made, please disregard this notice.\n\n${company_name} Finance Department`,
+    3: `Dear ${first_name},\n\nDespite our previous correspondence, invoice ${platform_invoice_number} for ${amount_formatted} remains unpaid ${days_overdue} days after its due date of ${due_date_formatted}.\n\nWe request that payment be made immediately: ${payment_link}\n\nPlease contact us at ${finance_email} if you have any queries.\n\n${company_name} Finance Department`
+  },
+  "Direct": {
+    1: `Hi ${first_name},\n\nInvoice ${platform_invoice_number} — ${amount_formatted} — is due ${due_date_formatted}.\n\nPay here: ${payment_link}\n\n${company_name}`,
+    2: `Hi ${first_name},\n\nInvoice ${platform_invoice_number} (${amount_formatted}) was due on ${due_date_formatted} and is now overdue. Please pay today.\n\nPay: ${payment_link}\n\n${company_name}`,
+    3: `Hi ${first_name},\n\nThis is your third notice. Invoice ${platform_invoice_number} (${amount_formatted}) is ${days_overdue} days overdue. This requires immediate attention.\n\nPay now: ${payment_link}\n\nContact us at ${finance_email} immediately if there is an issue.\n\n${company_name}`
+  },
+  "Final": {
+    1: `Dear ${first_name},\n\nThis is a final notice regarding invoice ${platform_invoice_number} for ${amount_formatted}, now ${days_overdue} days overdue.\n\nFailure to pay within 7 days may result in the matter being referred to our collections team.\n\nImmediate payment required: ${payment_link}\n\nOr contact us directly at ${finance_email} or ${finance_phone} to discuss.\n\n${company_name} Finance Department`
+  }
+};
+
+// Select correct body: use tone key, then reminder_num, fallback to reminder 3
+const tone_bodies = bodies[effective_tone] || bodies["Professional"];
+const email_body = tone_bodies[Math.min(reminder_num, Object.keys(tone_bodies).length)] || tone_bodies[Object.keys(tone_bodies).length];
+
+return { email_subject, email_body, first_name, amount_formatted, due_date_formatted, effective_tone };
+
+WORKFLOW 2 · STEP 4 — Send Gmail reminder:
+- Gmail "Send Email":
+  To: billing_email
+  CC: [reminder_num >= 3 || cc_account_manager === "Y" ? account_manager_email : ""] (CC account manager on reminder 3+)
+  Reply-To: finance_email
+  Subject: email_subject
+  Body: email_body
+  Apply Gmail label: "Payment Reminders / [overdue_tier] / Reminder [reminder_num]"
+
+WORKFLOW 2 · STEP 5 — Slack alert for firm/final/critical tiers (if slack_alert = "Y"):
+- If overdue_tier IN ("Firm","Final","Critical"):
+  Slack post to #finance-ops:
+  "Payment reminder [reminder_num] sent: *[client_name]* | [platform_invoice_number] | [amount_formatted] | [days_overdue] days overdue | Tier: [overdue_tier] | Score: [overdue_score]/100"
+- If overdue_tier = "Critical" AND account_manager_slack_id:
+  Slack DM to account_manager_slack_id:
+  "⚠️ Critical overdue account: *[client_name]* — invoice [platform_invoice_number] for [amount_formatted] is [days_overdue] days overdue. Final email sent. Please contact [contact_name] at [billing_email] directly."
+
+WORKFLOW 2 · STEP 6 — Update Reminder Master Log:
+- Google Sheets "Update Row" (find by Log ID):
+  Email Sent = "Y", Reminder Sent At = today ISO, Reminder Channel = sms_eligible ? "Both" : "Email", Status = "Email Sent"
+- Post to Slack #finance-ops (summary only — not per invoice): updated via Workflow 5 digest
+
+===============================================================
+WORKFLOW 3 — SMS ESCALATION (TWILIO)
+Trigger: Google Sheets "Row Updated" in "Reminder Master Log" where Email Sent = "Y" AND SMS Eligible = "Y" AND SMS Sent = "N"
+OR: Workflow 2 can trigger this directly by setting a flag — use whichever is cleaner in your implementation
+===============================================================
+
+PURPOSE: For invoices that qualify for SMS escalation (high-value, firm/final/critical tier, SMS enabled in client config), send a short Twilio SMS immediately after the email — reinforcing the reminder on a second channel and significantly increasing response rates.
+
+WORKFLOW 3 · STEP 1 — Verify SMS eligibility (Code — JavaScript):
+const amount = parseFloat(amount_due);
+const is_sms_eligible = sms_enabled === "Y" &&
+  billing_phone !== "" &&
+  amount >= parseFloat(sms_threshold) &&
+  ["Firm","Final","Critical"].includes(overdue_tier) &&
+  sms_sent !== "Y"; // not already sent for this reminder cycle
+return { is_sms_eligible };
+- Zapier Filter / n8n IF: if !is_sms_eligible → stop workflow
+
+WORKFLOW 3 · STEP 2 — Build SMS message (Code — JavaScript):
+const sms_templates = {
+  "Firm": `Hi ${first_name}, Invoice ${platform_invoice_number} for ${amount_formatted} from ${company_name} is now ${days_overdue} days overdue. Please pay here: ${payment_link}. Reply STOP to opt out.`,
+  "Final": `FINAL NOTICE: Invoice ${platform_invoice_number} (${amount_formatted}) from ${company_name} is ${days_overdue} days overdue. Please pay now: ${payment_link} or call us: ${finance_phone}. Reply STOP to opt out.`,
+  "Critical": `URGENT: Invoice ${platform_invoice_number} (${amount_formatted}) from ${company_name} is critically overdue (${days_overdue} days). Immediate action required. Pay: ${payment_link}. Call: ${finance_phone}. Reply STOP to opt out.`
+};
+
+// Load custom template from Reminder Schedule Config if available
+const sms_body = sms_body_template_filled || sms_templates[overdue_tier] || sms_templates["Firm"];
+// Keep under 160 characters for single SMS segment — truncate payment link if needed
+const final_sms = sms_body.length > 320 ? sms_body.substring(0, 317) + "..." : sms_body;
+return { final_sms, sms_char_count: final_sms.length };
+
+WORKFLOW 3 · STEP 3 — Send SMS via Twilio:
+- Twilio "Send SMS Message":
+  To: billing_phone (must be in E.164 format e.g. +15551234567)
+  From: [your Twilio phone number — store as constant]
+  Body: final_sms
+- Confirm SID returned from Twilio; if no SID or error → log "SMS send failed: [error]" in Reminder Master Log Notes; Slack alert to #finance-ops; do not stop — email was already sent successfully
+
+WORKFLOW 3 · STEP 4 — Handle STOP replies (separate Zapier/n8n workflow — note only):
+Note: Configure a Twilio inbound webhook to catch "STOP" replies. When received:
+  - Look up billing_phone in Client Config → set SMS Enabled = "N"
+  - Add to Suppression List: Suppression Type = "Do Not Contact (SMS)", Expires At = "Never"
+  - Log to Reminder Master Log: Suppressed = "Y", Suppression Reason = "SMS opt-out received"
+  - Post to Slack #finance-ops: "SMS opt-out received from [billing_phone] — [client_name]. SMS suppressed permanently."
+
+WORKFLOW 3 · STEP 5 — Update Reminder Master Log and post final summary:
+- Google Sheets "Update Row" (find by Log ID): SMS Sent = "Y", Reminder Channel = "Both", Status = "Reminded"
+- Post to Slack #finance-ops: "SMS sent: [client_name] | [platform_invoice_number] | [amount_formatted] | [days_overdue]d overdue | Tier: [overdue_tier]"
+
+===============================================================
+WORKFLOW 4 — PAYMENT CAPTURE & SUPPRESSION
+Trigger: Stripe webhook "invoice.paid" / "payment_intent.succeeded" AND Schedule (hourly — QuickBooks + Xero payment scan)
+===============================================================
+
+PURPOSE: Detect payments in real time from Stripe webhooks, and poll QuickBooks and Xero hourly for newly paid invoices — immediately suppress all pending reminders when a payment is detected on any platform, update the master log, mark the invoice as paid on the other platforms where applicable, and send a payment confirmation to the client.
+
+BUILD TWO VERSIONS:
+Version A — Stripe real-time (webhook trigger)
+Version B — QuickBooks + Xero poll (hourly schedule)
+
+--- VERSION A: STRIPE PAYMENT WEBHOOK ---
+
+TRIGGER: Stripe webhook for "invoice.paid" OR "charge.succeeded" OR "payment_intent.succeeded"
+Configure in Stripe Dashboard → Developers → Webhooks.
+Extract: data.object.id, data.object.metadata (look for invoice_id or client_id stored as metadata), data.object.amount_paid (cents), data.object.currency, data.object.customer, data.object.receipt_url, data.object.created
+
+WORKFLOW 4A · STEP 1 — Identify invoice in master log:
+- Google Sheets "Lookup Row" in "Reminder Master Log" where Invoice ID = stripe_invoice_id AND Platform = "Stripe" AND Payment Received = "N"
+- If no match → also search by client Stripe Customer ID across all active log rows
+- If still no match → log "Unknown Stripe payment [stripe_invoice_id]" to Slack #finance-ops; stop
+
+WORKFLOW 4A · STEP 2 — Suppress all pending reminders for this invoice immediately:
+- Google Sheets "Get Many Rows" from "Reminder Master Log" where Invoice ID = invoice_id AND Payment Received = "N"
+- For each pending reminder row: Google Sheets "Update Row": Payment Received = "Y", Payment Received At = today ISO, Payment Amount = amount_paid_dollars, Suppressed = "Y", Suppression Reason = "Payment received via Stripe", Status = "Paid"
+- Google Sheets "Create Row" in "Suppression List": Invoice ID = invoice_id, Platform = "Stripe", Suppression Type = "Paid", Added At = today ISO
+- Google Sheets "Create Row" in "Payment History Tracker": Client ID = client_id, Invoice ID = invoice_id, Amount = amount_paid_dollars, Due Date = due_date_iso, Paid Date = today ISO, Days Late = days_overdue, On Time = days_overdue <= 0 ? "Y" : "N", Platform = "Stripe"
+
+WORKFLOW 4A · STEP 3 — Send payment confirmation Gmail:
+- Gmail "Send Email":
+  To: billing_email
+  Subject: "Payment received — Invoice [invoice_number] ✅ — [company_name]"
+  Body:
+  "Hi [first_name],\n\nThank you — we've received your payment of [amount_formatted] for invoice [invoice_number].\n\n[receipt_url ? 'Your receipt: ' + stripe_receipt_url : '']\n\nYour account is now settled. We appreciate your business!\n\n[company_name] Finance Team"
+  Apply Gmail label: "Payment Reminders / Paid"
+- Post to Slack #finance-ops: "💰 PAID (Stripe): [client_name] | [invoice_number] | [amount_formatted] | [days_overdue > 0 ? days_overdue + ' days late' : 'On time']"
+- Update Client Config "Avg Days to Pay" and "Payment Reliability Score": recalculate rolling average from Payment History Tracker
+
+--- VERSION B: QUICKBOOKS + XERO HOURLY POLL ---
+
+TRIGGER: Schedule — every hour on weekdays
+
+WORKFLOW 4B · STEP 1 — Scan QuickBooks for recently paid invoices:
+- HTTP GET to QuickBooks:
+  https://quickbooks.api.intuit.com/v3/company/[realm_id]/query?query=SELECT * FROM Invoice WHERE Balance = '0.0' AND LastUpdatedTime > '[1_hour_ago_ISO]' STARTPOSITION 1 MAXRESULTS 50
+  Extract: Id, DocNumber, CustomerRef.name, TotalAmt, Balance, TxnDate, DueDate, BillEmail.Address
+
+WORKFLOW 4B · STEP 2 — Scan Xero for recently paid invoices:
+- HTTP GET to Xero:
+  https://api.xero.com/api.xro/2.0/Invoices?where=Status=="PAID"&ModifiedAfter=[1_hour_ago_ISO]
+  Extract: InvoiceID, InvoiceNumber, Contact.Name, AmountDue, Total, DateString, DueDateString
+
+WORKFLOW 4B · STEP 3 — Match to Reminder Master Log and suppress:
+For each recently paid invoice from QuickBooks and Xero:
+  - Google Sheets "Lookup Row" in "Reminder Master Log" where Platform Invoice Number = invoice_number AND Payment Received = "N"
+  - If match found: suppress all pending reminders (same logic as Workflow 4A Step 2)
+  - Gmail payment confirmation to billing_email (same as Workflow 4A Step 3)
+  - Post to Slack #finance-ops: "💰 PAID ([platform]): [client_name] | [invoice_number] | [amount_formatted]"
+
+WORKFLOW 4B · STEP 4 — Update client payment history and reliability score:
+For each confirmed payment:
+  - Google Sheets "Create Row" in "Payment History Tracker": all payment details
+  - Google Sheets "Lookup Row" in "Client Config" → recalculate Avg Days to Pay and Payment Reliability Score
+  - Google Sheets "Update Row" in "Client Config": update both fields
+    // Reliability score: 5 = always on time, 1 = always late
+    // Recalculate as: count_on_time / total_payments * 4 + 1 (rounds to 1–5)
+
+===============================================================
+WORKFLOW 5 — DAILY AR DIGEST & AGING REPORT
+Trigger: Schedule — every weekday at 8:30 AM (runs after Workflow 1 at 7:00 AM has completed)
+===============================================================
+
+PURPOSE: Read the full Reminder Master Log state, calculate AR aging buckets across all three platforms, surface the most critical overdue accounts, identify clients with strong collection momentum, update the AR Aging Report Google Sheet, and post a structured daily briefing to the finance team.
+
+WORKFLOW 5 · STEP 1 — Load all active reminder log data:
+- Google Sheets "Get Many Rows" from "Reminder Master Log" — all rows where Payment Received = "N" AND Suppressed = "N"
+- Google Sheets "Get Many Rows" from "Reminder Master Log" — rows where Payment Received = "Y" AND Payment Received At >= yesterday (for "Collected Today" metric)
+
+WORKFLOW 5 · STEP 2 — Calculate AR metrics and aging buckets (Code — JavaScript):
+const active = JSON.parse(active_log_json);
+const paid_today = JSON.parse(paid_today_json);
+const today = new Date();
+
+// Dedup to unique invoices (master log has multiple rows per invoice per reminder)
+const seen = new Set();
+const unique_active = active.filter(r => {
+  const key = r.fields["Platform"] + "|" + r.fields["Invoice ID"];
+  if (seen.has(key)) return false;
+  seen.add(key);
+  return true;
+});
+
+// Aging buckets
+const current = unique_active.filter(r => parseInt(r.fields["Days Overdue"]||0) <= 0);
+const soft = unique_active.filter(r => { const d=parseInt(r.fields["Days Overdue"]||0); return d>0&&d<=7; });
+const firm = unique_active.filter(r => { const d=parseInt(r.fields["Days Overdue"]||0); return d>7&&d<=21; });
+const final_tier = unique_active.filter(r => { const d=parseInt(r.fields["Days Overdue"]||0); return d>21&&d<=35; });
+const critical = unique_active.filter(r => parseInt(r.fields["Days Overdue"]||0) > 35);
+
+const sum = arr => arr.reduce((s,r) => s + parseFloat(r.fields["Amount"]||0), 0);
+
+const total_outstanding = sum(unique_active).toFixed(2);
+const total_overdue = sum([...soft,...firm,...final_tier,...critical]).toFixed(2);
+const collected_today_amount = paid_today.reduce((s,r) => s + parseFloat(r.fields["Payment Amount"]||0), 0).toFixed(2);
+const reminders_sent_today = active.filter(r => r.fields["Reminder Sent At"]?.startsWith(today.toISOString().split("T")[0])).length;
+const sms_sent_today = active.filter(r => r.fields["SMS Sent"]==="Y" && r.fields["Reminder Sent At"]?.startsWith(today.toISOString().split("T")[0])).length;
+
+// Top overdue accounts (highest score)
+const top_overdue = [...firm,...final_tier,...critical]
+  .sort((a,b) => parseInt(b.fields["Overdue Score"]||0) - parseInt(a.fields["Overdue Score"]||0))
+  .slice(0,5)
+  .map(r => r.fields["Client Name"] + " — " + r.fields["Platform Invoice Number"] + " — $" + r.fields["Amount"] + " (" + r.fields["Days Overdue"] + "d)");
+
+// By platform
+const by_platform = { Stripe: 0, QuickBooks: 0, Xero: 0 };
+unique_active.forEach(r => { const p = r.fields["Platform"]; if(by_platform[p]!==undefined) by_platform[p]++; });
+
+return {
+  total_outstanding, total_overdue, collected_today_amount, reminders_sent_today, sms_sent_today,
+  current_count: current.length, soft_count: soft.length, firm_count: firm.length,
+  final_count: final_tier.length, critical_count: critical.length,
+  top_overdue: top_overdue.join("\n  "),
+  stripe_count: by_platform.Stripe, qb_count: by_platform.QuickBooks, xero_count: by_platform.Xero,
+  paid_today_count: paid_today.length
+};
+
+WORKFLOW 5 · STEP 3 — Update AR Aging Report Google Sheet:
+- Clear existing rows → rewrite with today's snapshot
+- For each unique active invoice: Google Sheets "Create Row" in "AR Aging Report" with all aging fields
+
+WORKFLOW 5 · STEP 4 — Post digest to Slack #finance-ops:
+- Slack post:
+  "*Daily AR Digest — [today formatted Mon 24 Mar]*
+  ─────────────────────────────
+  Total outstanding: $[total_outstanding]
+  Total overdue: $[total_overdue]
+  Collected today: $[collected_today_amount] ([paid_today_count] payment(s))
+  ─────────────────────────────
+  *Aging snapshot:*
+  Current (not yet due): [current_count]
+  Soft (1–7 days): [soft_count]
+  Firm (8–21 days): [firm_count]
+  Final (22–35 days): [final_count]
+  Critical (35+ days): [critical_count]
+  ─────────────────────────────
+  Reminders sent today: [reminders_sent_today] (SMS: [sms_sent_today])
+  By platform: Stripe [stripe_count] | QuickBooks [qb_count] | Xero [xero_count]
+  ─────────────────────────────
+  *Top overdue accounts:*
+  [top_overdue]"
+- If critical_count > 0: also post to Slack #ar-alerts: "🚨 [critical_count] CRITICAL overdue account(s) (35+ days). Immediate account manager follow-up required."
+- Gmail "Send Email" to finance_team_email:
+  Subject: "Daily Payment Reminders Report — $[total_overdue] overdue — [today date]"
+  Body: full digest + AR Aging Report link in Google Sheets
+
+WORKFLOW 5 · STEP 5 — Update Daily Digest Summary Google Sheet and refresh client reliability:
+- Google Sheets "Create Row" in "Daily Digest Summary": all calculated metrics
+- For clients with 3+ entries in Payment History Tracker: recalculate rolling Avg Days to Pay and Payment Reliability Score → update Client Config accordingly
+
+===============================================================
+n8n-SPECIFIC IMPLEMENTATION NOTES:
+===============================================================
+
+TRIGGERS:
+  — Stripe webhooks → n8n Webhook node (POST; respond 200 immediately)
+  — Schedule (7:00 AM, 8:30 AM, hourly) → n8n Cron node:
+      7:00 AM weekdays: "0 7 * * 1-5"
+      8:30 AM weekdays: "30 8 * * 1-5"
+      Hourly: "0 * * * *"
+
+HTTP REQUESTS (Stripe, QuickBooks, Xero):
+  — Stripe: n8n HTTP Request node, Basic Auth (secret_key + ":")
+    OR use n8n Stripe node for common operations (list invoices, get customer)
+  — QuickBooks: n8n HTTP Request node, OAuth 2.0 (store tokens in n8n credentials)
+    Note: QuickBooks OAuth tokens expire every 60 minutes — implement token refresh via a sub-workflow
+  — Xero: n8n HTTP Request node, OAuth 2.0 with refresh tokens
+    Note: Xero tokens expire every 30 minutes — same refresh pattern as QuickBooks
+
+CODE STEPS:
+  — All JavaScript blocks → n8n Code node (JavaScript mode)
+  — Access input: const data = $input.all().map(i => i.json);
+  — Return: return items.map(item => ({ json: item }));
+
+GOOGLE SHEETS: n8n Google Sheets node (Get Many Rows, Append Row, Update Row)
+GMAIL: n8n Gmail node → Send Email
+TWILIO: n8n Twilio node → Send SMS (or HTTP Request node to Twilio REST API)
+SLACK: n8n Slack node → Post Message, Send DM
+
+CONDITIONAL ROUTING:
+  — Zapier Paths → n8n Switch node (route by overdue_tier, platform, payment_method)
+  — Zapier Filters → n8n IF node
+
+LOOPING:
+  — Zapier "Looping by Zapier" → n8n SplitInBatches node (batch size 1)
+
+DEDUPLICATION ACROSS RUNS:
+  — n8n doesn't have native dedup — implement using a "last processed" timestamp stored in n8n static data or a Google Sheets "Run Log" tab. At the start of each scheduled run, read the last run timestamp and only process invoices modified/created after that time.
+
+OAuth token management for QuickBooks and Xero in n8n:
+  — Create a dedicated n8n workflow that runs every 25 minutes (for Xero) or 55 minutes (for QuickBooks): refresh the access token via HTTP POST to the platform's token endpoint, store the new access_token in n8n's static data (accessible across workflows), and update the expiry timestamp. All main workflows retrieve the token from static data at runtime rather than storing it in credentials.
+
+ERROR HANDLING:
+  — Enable "Continue on Fail" on non-critical nodes (Twilio, Slack DMs, individual Xero/QBO invoice fetches)
+  — Create a dedicated n8n Error Trigger workflow: on any workflow error → log error details + invoice context to Reminder Master Log Notes column + post to Slack #finance-ops
+
+===============================================================
+GLOBAL ERROR HANDLING (all five workflows):
+===============================================================
+- After every Stripe API call, check for a valid object in the response; if error.type = "authentication_error" → Slack alert to #finance-ops "Stripe API key invalid — all Stripe reminders paused"; if error.type = "rate_limit_error" → Zapier Delay / n8n Wait 2 seconds, retry once
+- After every QuickBooks API call, check status code; if 401 → trigger token refresh and retry once; if 429 (rate limit: 500 requests/minute for QBO) → wait 30 seconds and retry; if 400 → log full error body to Reminder Master Log Notes, skip this invoice, continue
+- After every Xero API call, check status code; if 401 → trigger token refresh and retry once; if 403 → "Xero tenant access denied — check tenant ID"; if 429 (Xero rate limit: 60 requests/minute) → wait 10 seconds and retry
+- After every Twilio "Send SMS", confirm a valid MessageSid in the response; if error 21614 (invalid phone number) → update Client Config: SMS Enabled = "N" for this client; log "Invalid phone number — SMS disabled"; do not stop workflow
+- If Gmail "Send Email" fails → log to Reminder Master Log Notes: "Email failed — [error]"; Slack DM to account manager with the email content for manual forwarding; do not stop workflow
+- Suppression check in Workflow 1 Step 6 is the most critical safeguard — a missing suppression check will send reminders to clients who have already paid, severely damaging client relationships. Always verify the check ran successfully before queuing any invoice for reminders
+- OAuth token expiry must be proactively managed for QuickBooks and Xero — a failed refresh causes an entire scan run to fail. Add token expiry checks at the START of Workflows 1 and 4B before any API calls are made
+- Twilio SMS opt-outs (STOP replies) must be honoured immediately — failure to honour STOP replies violates TCPA regulations in the US. Ensure the STOP handler sub-workflow is implemented before going live with SMS
+- All five workflows must have error notification emails enabled (Zapier built-in) or n8n Error Trigger workflow active, directed to the finance ops owner
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Expense Tracking
+
+Zapier Prompt
+Build an expense tracking automation called "Expense Tracking" that captures expenses the moment they are submitted — from Expensify reports, Dext-scanned receipts, and manual Google Sheets entries — extracts and normalises all receipt data, automatically categorises each expense using a configurable rules engine matching supplier names, amounts, and keywords to chart-of-accounts codes, validates every expense against company policy rules (per-category limits, receipt requirements, pre-approval thresholds), syncs approved and auto-approved expenses to QuickBooks and Xero simultaneously with correct account codes and tax rates, deduplicates across all sources to prevent double-posting, and delivers a monthly spend analysis digest — eliminating every end-of-month reconciliation headache.
+
+NOTE: This prompt is designed for both Zapier AI and n8n. Each numbered section = one Zap (Zapier) or one workflow (n8n). All JavaScript in Code steps works identically on both platforms. See the n8n implementation section at the bottom for node mapping.
+
+APPS / NODES:
+- Expensify (new report submitted trigger, get report details, update report status — via Expensify Integration Server API)
+- Dext (new document processed trigger — via Dext webhook; get document details via Dext API v1 HTTP calls)
+- QuickBooks Online (create expense/purchase, create bill, create vendor, get account, get vendor — via QuickBooks API v3 HTTP calls with OAuth 2.0)
+- Xero (create bank transaction, create bill, get account, get contact — via Xero API v2 HTTP calls with OAuth 2.0)
+- Google Sheets (expense master log, category mapping rules, policy rules, employee directory, dedup tracker, monthly digest summary, chart of accounts mapping)
+- Gmail (send email — policy violation notices, approval requests, reimbursement confirmations)
+- Slack (post to #finance-ops, post to #expense-alerts, DM to employee/manager)
+
+BUILD AS FIVE SEPARATE WORKFLOWS. Google Sheets is the coordination layer, rules engine, and audit log. QuickBooks and Xero both receive synced expenses simultaneously (or only the active platform if single-platform).
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY WORKFLOW:
+---
+Create a Google Sheets workbook named "Expense Tracking Engine" with these tabs:
+
+1. "Expense Master Log" — one row per expense, updated by all workflows
+   Columns: Expense ID | Source (Expensify/Dext/Manual) | Source Reference ID | Employee ID | Employee Name | Employee Email | Department | Manager Email | Manager Slack ID | Expense Date | Submission Date | Vendor Name | Vendor Normalized | Description | Raw Amount | Currency | Exchange Rate | Amount (Base Currency) | Tax Amount | Tax Rate % | Net Amount | Category Code | Category Name | Sub-category | Account Code (QB) | Account Code (Xero) | Receipt Attached (Y/N) | Receipt URL | Policy Status (Pass/Fail/Warning/Pending Approval) | Policy Violations (comma-separated) | Approval Status (Auto-Approved/Pending/Approved/Rejected) | Approved By | Approved At | QB Transaction ID | QB Sync Status | Xero Transaction ID | Xero Sync Status | Reimbursable (Y/N) | Billable to Client (Y/N) | Client/Project Code | Payment Method (Corporate Card/Personal/Reimbursable) | Processed By Workflow | Last Updated | Notes
+
+2. "Category Mapping Rules" — maps vendor names, keywords, and amounts to GL account codes
+   Columns: Rule ID | Priority | Match Type (vendor_name/keyword/amount_range/domain/mcc_code) | Match Value | Category Code | Category Name | Sub-category | QuickBooks Account ID | QuickBooks Account Name | Xero Account Code | Xero Account Name | Default Tax Rate % | Reimbursable Default (Y/N) | Notes
+   Example rows:
+   "CM-001 | 10 | vendor_name | uber,lyft,bolt,grab | TRAVEL-TRANSPORT | Travel — Local Transport | Ground Transport | 6550 | Travel & Entertainment | 489 | Motor Vehicle Expenses | 0 | Y | Rideshare services"
+   "CM-002 | 10 | vendor_name | airbnb,booking.com,hilton,marriott,ihg | TRAVEL-ACCOMM | Travel — Accommodation | Hotel | 6540 | Travel & Entertainment | 493 | Hotels | 0 | Y | Hotel and accommodation"
+   "CM-003 | 10 | vendor_name | amazon,staples,office depot | OFFICE-SUPPLIES | Office Supplies | General Supplies | 6200 | Office Supplies | 710 | Office Expenses | 20 | Y | Office supply vendors"
+   "CM-004 | 10 | vendor_name | united,delta,american airlines,british airways,ryanair | TRAVEL-FLIGHTS | Travel — Flights | Airfare | 6530 | Travel & Entertainment | 491 | General Expenses | 0 | Y | Airlines"
+   "CM-005 | 20 | keyword | lunch,dinner,breakfast,restaurant,cafe,coffee | MEALS-ENT | Meals & Entertainment | Meals | 6560 | Meals & Entertainment | 426 | Entertainment | 0 | Y | Food-related keywords"
+   "CM-006 | 20 | keyword | software,subscription,saas,license,renewal | SOFTWARE | Software & Subscriptions | SaaS | 6100 | Technology | 720 | Subscriptions | 20 | N | Software subscriptions"
+   "CM-007 | 30 | amount_range | 0-50 | MISC-SMALL | Miscellaneous — Small | Petty Cash | 6900 | Miscellaneous | 999 | Miscellaneous | 0 | Y | Small unmatched expenses"
+   "CM-000 | 99 | default | * | UNCATEGORISED | Uncategorised | Review Required | 6999 | Uncategorised | 998 | Suspense | 0 | Y | Default fallback"
+
+3. "Policy Rules" — configurable expense policy per category
+   Columns: Policy ID | Category Code | Category Name | Max Amount Per Transaction | Max Amount Per Day | Max Amount Per Month | Receipt Required (Y/N) | Receipt Required Above | Pre-Approval Required (Y/N) | Pre-Approval Threshold | Billable Default (Y/N) | Notes
+   Example rows:
+   "POL-001 | MEALS-ENT | Meals & Entertainment | 150 | 300 | 1000 | Y | 25 | N | | N | Receipt required above $25"
+   "POL-002 | TRAVEL-FLIGHTS | Travel — Flights | 2000 | | | Y | 0 | Y | 500 | N | Pre-approval for all flights"
+   "POL-003 | TRAVEL-ACCOMM | Travel — Accommodation | 300 | | | Y | 0 | Y | 150 | N | Hotel pre-approval above $150/night"
+   "POL-004 | OFFICE-SUPPLIES | Office Supplies | 500 | | 2000 | N | 100 | N | | N | Receipt required above $100"
+   "POL-005 | SOFTWARE | Software & Subscriptions | 1000 | | | Y | 0 | Y | 200 | Y | All software requires pre-approval above $200"
+   "POL-006 | * | All | 5000 | | | Y | 50 | Y | 1000 | N | Global fallback: receipt above $50, pre-approval above $1000"
+
+4. "Employee Directory" — maps employee to department, manager, and accounting IDs
+   Columns: Employee ID | Employee Name | Email | Department | Manager Name | Manager Email | Manager Slack ID | QuickBooks Employee ID | Xero Employee/Contact ID | Reimbursement Method | Default Client Code | Spending Limit Per Transaction | Notes
+
+5. "Chart of Accounts Mapping" — cross-reference between QuickBooks and Xero account codes
+   Columns: Category Code | QB Account ID | QB Account Name | Xero Account Code | Xero Account Name | Account Type | Notes
+
+6. "Dedup Tracker" — prevents double-posting of the same expense
+   Columns: Expense Hash | Source | Source Reference | Employee Email | Expense Date | Vendor | Amount | Currency | First Seen | Status | Expense ID | Notes
+
+7. "Monthly Digest Summary" — updated by Workflow 5 each month
+   Columns: Month | Total Spend | By Category | By Department | By Employee (Top 10) | Policy Violations | Auto-Approved | Pending Review | Rejected | Reimbursable Total | Billable Total | QB Synced | Xero Synced | Notes
+
+===============================================================
+WORKFLOW 1 — EXPENSE CAPTURE & NORMALISATION
+Trigger: new expense submitted from any source
+===============================================================
+
+PURPOSE: Detect every new expense the moment it arrives from Expensify, Dext, or a manual Google Sheets entry, extract and normalise all data fields into a unified expense schema, generate a deduplication hash to prevent double-posting, run the initial dedup check, and write the first Expense Master Log record to trigger Workflow 2.
+
+TRIGGER OPTIONS (build separate versions — all feed into identical downstream steps):
+  Version A — Expensify webhook: Expensify fires a webhook when a report is submitted. Configure in Expensify Policy Settings → Connections → Web Hooks → Add URL. Payload includes reportID, employeeEmail, reportName, total, currency, submittedDate, expenses (array of individual expense items). Receive via Zapier "Catch Hook" or n8n Webhook node.
+  Version B — Dext webhook: configure a Dext webhook for the "document.processed" event in Dext → Integrations → Webhooks. Payload contains: document_id, supplier_name, total_amount, tax_amount, currency, document_date, document_type, category, user_email, image_url (receipt scan URL). Receive via Zapier "Catch Hook" or n8n Webhook node.
+  Version C — Google Sheets "New Row" in "Expense Submissions" staging tab: employees or managers add expense rows manually. Columns: Employee Email | Expense Date | Vendor Name | Amount | Currency | Description | Receipt URL | Client Code | Notes. Trigger when Status = "New".
+
+WORKFLOW 1 · STEP 1 — Detect source and extract expense data (Code — JavaScript):
+const source = expensify_report_id ? "Expensify" : dext_document_id ? "Dext" : "Manual";
+
+let expenses = [];
+if (source === "Expensify") {
+  // Expensify sends one report with multiple expense line items
+  const report_expenses = JSON.parse(expensify_expenses_json || "[]");
+  expenses = report_expenses.map(exp => ({
+    source_ref: expensify_report_id + "_" + (exp.transactionID || exp.id),
+    employee_email: expensify_employee_email,
+    expense_date: exp.created || exp.date,
+    vendor_name: exp.merchant || exp.vendor || "Unknown",
+    raw_amount: parseFloat(exp.amount || 0) / 100, // Expensify stores in cents
+    currency: exp.currency || "USD",
+    description: exp.comment || exp.reportName || "",
+    receipt_url: exp.receipt?.url || "",
+    has_receipt: !!(exp.receipt?.url),
+    reimbursable: exp.reimbursable !== false,
+    billable: !!exp.billable,
+    client_code: exp.tag || ""
+  }));
+} else if (source === "Dext") {
+  expenses = [{
+    source_ref: dext_document_id,
+    employee_email: dext_user_email,
+    expense_date: dext_document_date,
+    vendor_name: dext_supplier_name || "Unknown",
+    raw_amount: parseFloat(dext_total_amount || 0),
+    currency: dext_currency || "USD",
+    tax_amount: parseFloat(dext_tax_amount || 0),
+    description: dext_category || dext_supplier_name || "",
+    receipt_url: dext_image_url || "",
+    has_receipt: true, // Dext always has the scanned image
+    reimbursable: true,
+    billable: false,
+    client_code: ""
+  }];
+} else {
+  // Manual Google Sheets entry
+  expenses = [{
+    source_ref: "MANUAL-" + Date.now().toString().slice(-6),
+    employee_email: manual_employee_email,
+    expense_date: manual_expense_date,
+    vendor_name: manual_vendor_name || "Unknown",
+    raw_amount: parseFloat(manual_amount || 0),
+    currency: manual_currency || "USD",
+    description: manual_description || "",
+    receipt_url: manual_receipt_url || "",
+    has_receipt: !!(manual_receipt_url),
+    reimbursable: true,
+    billable: false,
+    client_code: manual_client_code || ""
+  }];
+}
+
+return { source, expenses_json: JSON.stringify(expenses), expense_count: expenses.length };
+
+WORKFLOW 1 · STEP 2 — Generate deduplication hash per expense (Code — JavaScript):
+const expenses = JSON.parse(expenses_json);
+const hashed = expenses.map(exp => {
+  // Hash: employee + date + vendor + amount + currency
+  const hash_input = [
+    (exp.employee_email || "").toLowerCase().trim(),
+    (exp.expense_date || "").substring(0, 10),
+    (exp.vendor_name || "").toLowerCase().trim().replace(/\s+/g, "_"),
+    parseFloat(exp.raw_amount || 0).toFixed(2),
+    (exp.currency || "USD").toUpperCase()
+  ].join("|");
+  // Simple hash — use consistent string representation
+  let hash = 0;
+  for (let i = 0; i < hash_input.length; i++) {
+    hash = ((hash << 5) - hash + hash_input.charCodeAt(i)) & 0xFFFFFFFF;
+  }
+  return { ...exp, dedup_hash: "EXP-" + Math.abs(hash).toString(16).toUpperCase().padStart(8, "0") };
+});
+return { hashed_json: JSON.stringify(hashed) };
+
+WORKFLOW 1 · STEP 3 — Load dedup tracker and employee directory (Google Sheets):
+- Google Sheets "Get Many Rows" from "Dedup Tracker" (all rows from last 90 days)
+- Google Sheets "Get Many Rows" from "Employee Directory" (all rows)
+
+WORKFLOW 1 · STEP 4 — Deduplication check and employee enrichment (Code + Filter):
+const expenses = JSON.parse(hashed_json);
+const dedup_log = JSON.parse(dedup_log_json);
+const employees = JSON.parse(employee_dir_json);
+const dedup_hashes = new Set(dedup_log.map(r => r.fields["Expense Hash"]));
+
+const to_process = [];
+const duplicates = [];
+
+expenses.forEach(exp => {
+  if (dedup_hashes.has(exp.dedup_hash)) {
+    duplicates.push(exp);
+    return;
+  }
+  // Enrich with employee details
+  const emp = employees.find(e =>
+    e.fields["Email"]?.toLowerCase() === exp.employee_email?.toLowerCase()
+  );
+  to_process.push({
+    ...exp,
+    employee_id: emp?.fields["Employee ID"] || "EMP-UNKNOWN",
+    employee_name: emp?.fields["Employee Name"] || exp.employee_email,
+    department: emp?.fields["Department"] || "Unknown",
+    manager_email: emp?.fields["Manager Email"] || "",
+    manager_slack_id: emp?.fields["Manager Slack ID"] || "",
+    qb_employee_id: emp?.fields["QuickBooks Employee ID"] || "",
+    xero_contact_id: emp?.fields["Xero Employee/Contact ID"] || "",
+    spending_limit: parseFloat(emp?.fields["Spending Limit Per Transaction"] || 5000),
+    default_client_code: emp?.fields["Default Client Code"] || ""
+  });
+});
+
+return {
+  to_process_json: JSON.stringify(to_process),
+  process_count: to_process.length,
+  duplicate_count: duplicates.length,
+  duplicate_refs: duplicates.map(d => d.source_ref).join(", ")
+};
+
+WORKFLOW 1 · STEP 5 — Write initial Expense Master Log records and Dedup Tracker entries:
+For each expense in to_process (Zapier Looping / n8n SplitInBatches):
+  - Generate: expense_id = "EXP-" + today.toISOString().replace(/[-:T.Z]/g,"").slice(0,14) + "-" + Math.random().toString(36).slice(2,5).toUpperCase()
+  - Google Sheets "Create Row" in "Expense Master Log":
+    Expense ID = expense_id, Source = source, Source Reference ID = exp.source_ref, Employee ID = employee_id, Employee Name = employee_name, Employee Email = employee_email, Department = department, Manager Email = manager_email, Manager Slack ID = manager_slack_id, Expense Date = expense_date, Submission Date = today ISO, Vendor Name = vendor_name, Raw Amount = raw_amount, Currency = currency, Description = description, Receipt Attached = has_receipt ? "Y" : "N", Receipt URL = receipt_url, Reimbursable = reimbursable ? "Y" : "N", Billable to Client = billable ? "Y" : "N", Client/Project Code = client_code || default_client_code, Payment Method = "Reimbursable", Policy Status = "Pending", Approval Status = "Pending", Processed By Workflow = "Workflow 1 — Capture", Last Updated = today ISO
+  - Google Sheets "Create Row" in "Dedup Tracker":
+    Expense Hash = dedup_hash, Source = source, Source Reference = source_ref, Employee Email = employee_email, Expense Date = expense_date, Vendor = vendor_name, Amount = raw_amount, Currency = currency, First Seen = today ISO, Status = "Processing", Expense ID = expense_id
+
+- If duplicate_count > 0: Post to Slack #finance-ops: "Duplicates suppressed: [duplicate_count] expense(s) matched existing records — refs: [duplicate_refs]. Source: [source]"
+- Post to Slack #finance-ops: "Expenses captured: [process_count] new expense(s) from [source] | Employee(s): [unique employee names] | Total: [sum of raw_amounts]"
+
+===============================================================
+WORKFLOW 2 — AUTO-CATEGORISATION ENGINE
+Trigger: Google Sheets "New Row" in "Expense Master Log" where Policy Status = "Pending" AND Category Code is empty
+===============================================================
+
+PURPOSE: Apply the configurable category mapping rules to every new expense — matching vendor names, keywords in descriptions, and amount ranges against the Category Mapping Rules sheet — assign the correct GL account codes for both QuickBooks and Xero, calculate tax, and update the master log to trigger Workflow 3.
+
+WORKFLOW 2 · STEP 1 — Load expense data and all category rules (Google Sheets):
+From trigger row: expense_id, vendor_name, description, raw_amount, currency, employee_email, expense_date, source, has_receipt
+- Google Sheets "Get Many Rows" from "Category Mapping Rules" — all rows, ordered by Priority ASC
+
+WORKFLOW 2 · STEP 2 — Apply category matching rules (Code — JavaScript):
+const rules = JSON.parse(category_rules_json).sort((a,b) => parseInt(a.fields["Priority"]||99) - parseInt(b.fields["Priority"]||99));
+const vendor = (vendor_name || "").toLowerCase().trim();
+const desc = (description || "").toLowerCase().trim();
+const amount = parseFloat(raw_amount || 0);
+
+let matched_rule = null;
+
+for (const rule of rules) {
+  const match_type = (rule.fields["Match Type"] || "").toLowerCase();
+  const match_value = (rule.fields["Match Value"] || "").toLowerCase();
+
+  if (match_type === "vendor_name") {
+    const keywords = match_value.split(",").map(k => k.trim());
+    if (keywords.some(k => vendor.includes(k) || desc.includes(k))) {
+      matched_rule = rule; break;
+    }
+  } else if (match_type === "keyword") {
+    const keywords = match_value.split(",").map(k => k.trim());
+    if (keywords.some(k => vendor.includes(k) || desc.includes(k))) {
+      matched_rule = rule; break;
+    }
+  } else if (match_type === "amount_range") {
+    const [min, max] = match_value.split("-").map(Number);
+    if (amount >= min && amount <= max) {
+      matched_rule = rule; break;
+    }
+  } else if (match_type === "domain") {
+    if (vendor.includes(match_value) || desc.includes(match_value)) {
+      matched_rule = rule; break;
+    }
+  } else if (match_type === "default") {
+    matched_rule = rule; // always matches
+  }
+}
+
+if (!matched_rule) matched_rule = rules[rules.length - 1]; // absolute fallback
+
+const category_code = matched_rule.fields["Category Code"] || "UNCATEGORISED";
+const category_name = matched_rule.fields["Category Name"] || "Uncategorised";
+const sub_category = matched_rule.fields["Sub-category"] || "";
+const qb_account_id = matched_rule.fields["QuickBooks Account ID"] || "6999";
+const qb_account_name = matched_rule.fields["QuickBooks Account Name"] || "Uncategorised";
+const xero_account_code = matched_rule.fields["Xero Account Code"] || "998";
+const xero_account_name = matched_rule.fields["Xero Account Name"] || "Suspense";
+const default_tax_rate = parseFloat(matched_rule.fields["Default Tax Rate %"] || 0);
+const reimbursable_default = matched_rule.fields["Reimbursable Default"] !== "N";
+const is_uncategorised = category_code === "UNCATEGORISED";
+
+// Calculate tax and net amounts
+// If Dext provided a tax amount, use that; otherwise calculate from default rate
+const tax_amount = parseFloat(tax_amount_from_source || 0) || (amount * default_tax_rate / 100);
+const net_amount = amount - tax_amount;
+
+// Exchange rate placeholder — if currency != base_currency, would integrate FX API
+const exchange_rate = 1.0; // set to 1 for same-currency; extend with FX API call for multi-currency
+const amount_base = amount * exchange_rate;
+
+return {
+  category_code, category_name, sub_category, qb_account_id, qb_account_name,
+  xero_account_code, xero_account_name, default_tax_rate, tax_amount: tax_amount.toFixed(2),
+  net_amount: net_amount.toFixed(2), amount_base: amount_base.toFixed(2), exchange_rate,
+  reimbursable_default, is_uncategorised,
+  match_confidence: matched_rule.fields["Rule ID"] === "CM-000" ? "Low" : matched_rule.fields["Priority"] <= 10 ? "High" : "Medium"
+};
+
+WORKFLOW 2 · STEP 3 — Normalise vendor name (Code — JavaScript):
+// Normalise vendor names for consistent reporting (remove legal suffixes, capitalise properly)
+const raw = (vendor_name || "").trim();
+const normalised = raw
+  .replace(/\bLLC\b|\bLTD\b|\bINC\b|\bCORP\b|\bLLP\b/gi, "")
+  .replace(/[^\w\s&]/g, "")
+  .replace(/\s+/g, " ")
+  .trim()
+  .split(" ")
+  .map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+  .join(" ");
+return { vendor_normalised: normalised };
+
+WORKFLOW 2 · STEP 4 — Update Expense Master Log with category data:
+- Google Sheets "Update Row" (find by Expense ID):
+  Vendor Normalised = vendor_normalised, Category Code = category_code, Category Name = category_name, Sub-category = sub_category, Account Code (QB) = qb_account_id, Account Code (Xero) = xero_account_code, Tax Amount = tax_amount, Tax Rate % = default_tax_rate, Net Amount = net_amount, Amount (Base Currency) = amount_base, Exchange Rate = exchange_rate, Reimbursable = reimbursable_default ? "Y" : "N", Policy Status = "Categorised", Last Updated = today ISO, Notes = "Match confidence: " + match_confidence + " | Rule: " + rule_id
+- Google Sheets "Update Row" in "Dedup Tracker": Status = "Categorised"
+- If is_uncategorised: Post to Slack #finance-ops: "Uncategorised expense: [vendor_name] — $[raw_amount] [currency] | Employee: [employee_name] | Review required in Expense Master Log."
+- Post to Slack #finance-ops (batched summary if multiple expenses): "Categorised: [expense_id] | [vendor_normalised] → [category_name] | [category_code] | Confidence: [match_confidence]"
+
+===============================================================
+WORKFLOW 3 — POLICY VALIDATION & APPROVAL ROUTING
+Trigger: Google Sheets "Row Updated" in "Expense Master Log" where Policy Status changes to "Categorised"
+===============================================================
+
+PURPOSE: Validate every categorised expense against the full set of company policy rules — checking per-transaction limits, daily limits, receipt requirements, and pre-approval thresholds — produce pass/fail/warning results with specific violation details, auto-approve policy-compliant expenses, and route policy-breaking expenses to the manager for approval.
+
+WORKFLOW 3 · STEP 1 — Load expense and policy data:
+From trigger row: expense_id, employee_email, employee_name, manager_email, manager_slack_id, department, category_code, raw_amount, net_amount, tax_amount, currency, expense_date, has_receipt, receipt_url, vendor_normalised, description, spending_limit, qb_account_id, xero_account_code, reimbursable
+
+- Google Sheets "Lookup Row" in "Policy Rules" where Category Code = category_code
+- If no match → lookup where Category Code = "*" (global fallback policy)
+- Extract: max_per_transaction, max_per_day, max_per_month, receipt_required, receipt_required_above, pre_approval_required, pre_approval_threshold
+
+WORKFLOW 3 · STEP 2 — Check daily and monthly spend for this employee + category (Google Sheets):
+- Google Sheets "Get Many Rows" from "Expense Master Log" where Employee Email = employee_email AND Category Code = category_code AND Expense Date includes this month
+- Calculate: total_spent_today (same date as expense_date), total_spent_this_month
+
+WORKFLOW 3 · STEP 3 — Run all policy checks (Code — JavaScript):
+const amount = parseFloat(raw_amount || 0);
+const violations = [];
+const warnings = [];
+
+// 1. Per-transaction limit
+const max_txn = parseFloat(max_per_transaction || 99999);
+if (amount > max_txn) {
+  violations.push("EXCEEDS_TRANSACTION_LIMIT: " + currency + " " + amount.toFixed(2) + " exceeds per-transaction limit of " + currency + " " + max_txn.toFixed(2) + " for " + category_name);
+}
+
+// 2. Employee personal spending limit
+const emp_limit = parseFloat(spending_limit || 99999);
+if (amount > emp_limit) {
+  violations.push("EXCEEDS_EMPLOYEE_LIMIT: Amount exceeds employee spending limit of " + currency + " " + emp_limit.toFixed(2));
+}
+
+// 3. Receipt requirement
+const receipt_threshold = parseFloat(receipt_required_above || 0);
+if (receipt_required === "Y" && amount > receipt_threshold && has_receipt !== "Y") {
+  violations.push("MISSING_RECEIPT: Receipt required for " + category_name + " expenses above " + currency + " " + receipt_threshold.toFixed(2));
+}
+
+// 4. Daily limit
+const max_day = parseFloat(max_per_day || 99999);
+const new_daily_total = parseFloat(total_spent_today || 0) + amount;
+if (max_per_day && new_daily_total > max_day) {
+  violations.push("EXCEEDS_DAILY_LIMIT: Daily total would be " + currency + " " + new_daily_total.toFixed(2) + ", exceeding daily limit of " + currency + " " + max_day.toFixed(2));
+}
+
+// 5. Monthly limit
+const max_month = parseFloat(max_per_month || 99999);
+const new_monthly_total = parseFloat(total_spent_this_month || 0) + amount;
+if (max_per_month && new_monthly_total > max_month) {
+  warnings.push("APPROACHING_MONTHLY_LIMIT: Monthly total would be " + currency + " " + new_monthly_total.toFixed(2) + " against limit of " + currency + " " + max_month.toFixed(2));
+}
+
+// 6. Pre-approval requirement
+const pre_approval_threshold = parseFloat(pre_approval_threshold_value || 99999);
+const needs_pre_approval = pre_approval_required === "Y" && amount >= pre_approval_threshold;
+if (needs_pre_approval) {
+  violations.push("PRE_APPROVAL_REQUIRED: Expenses of " + currency + " " + amount.toFixed(2) + " in " + category_name + " require prior manager approval (threshold: " + currency + " " + pre_approval_threshold.toFixed(2) + ")");
+}
+
+const policy_passed = violations.length === 0;
+const policy_status = violations.length > 0 ? "Fail" : warnings.length > 0 ? "Warning" : "Pass";
+const auto_approvable = policy_passed && !needs_pre_approval;
+
+return {
+  policy_passed, policy_status, violations: violations.join(" | "),
+  warnings: warnings.join(" | "), violation_count: violations.length,
+  auto_approvable, needs_pre_approval
+};
+
+WORKFLOW 3 · STEP 4 — Route by policy result (Zapier Paths / n8n Switch):
+
+Path A — policy_passed = true AND auto_approvable = true:
+  - Google Sheets "Update Row": Policy Status = "Pass", Approval Status = "Auto-Approved", Approved By = "Policy Engine", Approved At = today ISO, Last Updated = today ISO
+  - Post to Slack #finance-ops: "Auto-approved: [expense_id] | [vendor_normalised] | [currency] [raw_amount] | [category_name] | Employee: [employee_name]"
+  - (Workflow 4 will pick this up and sync to QB/Xero)
+
+Path B — policy_passed = true AND warnings.length > 0:
+  - Google Sheets "Update Row": Policy Status = "Warning", Approval Status = "Auto-Approved", Policy Violations = warnings, Approved By = "Policy Engine (with warnings)", Approved At = today ISO
+  - Gmail "Send Email" to employee_email: "Your expense of [currency] [raw_amount] at [vendor_normalised] has been approved but with the following policy warning(s): [warnings]. Please be mindful of these limits going forward."
+
+Path C — violations.length > 0 (policy failure — needs manager approval):
+  - Google Sheets "Update Row": Policy Status = "Fail", Approval Status = "Pending", Policy Violations = violations, Last Updated = today ISO
+  - Gmail "Send Email" to manager_email:
+    Subject: "[Expense Approval Required] [employee_name] — [vendor_normalised] — [currency] [raw_amount]"
+    Body: "Hi [manager_first_name],\n\n[employee_name]'s expense requires your review:\n\nVendor: [vendor_normalised]\nAmount: [currency] [raw_amount]\nDate: [expense_date]\nCategory: [category_name]\nDescription: [description]\nReceipt: [has_receipt === 'Y' ? receipt_url : 'NOT ATTACHED']\n\nPolicy issue(s):\n[violations — each on a new line]\n\nPlease review in the expense system. Reply APPROVE [expense_id] or REJECT [expense_id] [reason] to this email, or use the company expense portal.\n\n[Company Name] Finance"
+    Apply Gmail label: "Expenses / Pending Approval"
+  - Slack DM to manager_slack_id: "⚠️ Expense approval needed: *[employee_name]* | [vendor_normalised] | [currency] [raw_amount] | [category_name] | Violations: [violations]"
+  - Gmail "Send Email" to employee_email: "Your expense of [currency] [raw_amount] at [vendor_normalised] has been flagged for policy review. Reason: [violations]. Your manager [manager_first_name] has been notified. No action needed from you right now."
+
+Path D — Manual review needed (is_uncategorised = true from Workflow 2):
+  - Google Sheets "Update Row": Policy Status = "Pending — Uncategorised", Approval Status = "Pending"
+  - Slack DM to finance_ops_slack_id (store as constant): "Uncategorised expense needs manual category assignment: [expense_id] | [vendor_normalised] | [currency] [raw_amount] | Employee: [employee_name]. Update category in Expense Master Log to proceed."
+
+===============================================================
+WORKFLOW 4 — ACCOUNTING PLATFORM SYNC (QUICKBOOKS + XERO)
+Trigger: Google Sheets "Row Updated" in "Expense Master Log" where Approval Status changes to "Auto-Approved" OR "Approved"
+===============================================================
+
+PURPOSE: Sync every approved expense to both QuickBooks and Xero simultaneously — creating the correct transaction type (expense, bill, or bank transaction) with the right account code, tax rate, vendor, and employee — and update the master log with all platform transaction IDs.
+
+WORKFLOW 4 · STEP 1 — Load approved expense data from trigger row:
+From trigger row: expense_id, employee_name, employee_email, vendor_normalised, category_code, category_name, raw_amount, net_amount, tax_amount, tax_rate, currency, expense_date, description, qb_account_id, xero_account_code, receipt_url, reimbursable, billable, client_code, qb_employee_id, xero_contact_id, payment_method, source
+- Zapier Filter / n8n IF: confirm QB Sync Status is NOT "Synced" and Xero Sync Status is NOT "Synced" (prevent double-sync on re-triggers)
+
+WORKFLOW 4 · STEP 2 — Sync to QuickBooks Online (HTTP POST):
+Determine transaction type:
+  - If reimbursable = "Y" AND payment_method = "Personal": create a QuickBooks Bill or Expense (employee reimbursement)
+  - If payment_method = "Corporate Card": create a QuickBooks Bank Transaction or Credit Card Charge
+  - Default: create a QuickBooks Expense
+
+- HTTP POST to QuickBooks API:
+  https://quickbooks.api.intuit.com/v3/company/[realm_id]/purchase
+  Authorization: Bearer [QuickBooks access token]
+  Content-Type: application/json
+  Body:
+  {
+    "PaymentType": "Cash",
+    "AccountRef": { "value": "[qb_bank_account_id — store as constant for expense account]", "name": "Business Checking" },
+    "EntityRef": { "type": "Employee", "value": "[qb_employee_id]" },
+    "TxnDate": "[expense_date_iso]",
+    "CurrencyRef": { "value": "[currency]" },
+    "PrivateNote": "[description] | Expense ID: [expense_id] | Category: [category_code]",
+    "Line": [{
+      "Amount": [parseFloat(net_amount)],
+      "DetailType": "AccountBasedExpenseLineDetail",
+      "Description": "[vendor_normalised] — [description]",
+      "AccountBasedExpenseLineDetail": {
+        "AccountRef": { "value": "[qb_account_id]", "name": "[qb_account_name]" },
+        "TaxCodeRef": { "value": "[tax_rate > 0 ? 'TAX' : 'NON']" },
+        "BillableStatus": "[billable ? 'Billable' : 'NotBillable']",
+        "CustomerRef": { "value": "[client_code or qb_customer_id if billable]" }
+      }
+    }]
+  }
+- Extract from response: Id (qb_transaction_id), TxnDate, Status
+- If HTTP error: store qb_sync_status = "Failed — " + error_code; continue to Xero (don't stop)
+
+WORKFLOW 4 · STEP 3 — Sync to Xero (HTTP POST):
+- HTTP POST to Xero API:
+  https://api.xero.com/api.xro/2.0/BankTransactions
+  Authorization: Bearer [Xero access token]
+  Xero-tenant-id: [your Xero tenant ID]
+  Content-Type: application/json
+  Body:
+  {
+    "Type": "SPEND",
+    "Contact": {
+      "ContactID": "[xero_contact_id if available]",
+      "Name": "[vendor_normalised]"
+    },
+    "Date": "[expense_date_iso]",
+    "LineAmountTypes": "Inclusive",
+    "BankAccount": { "Code": "[xero_bank_account_code — store as constant]" },
+    "Reference": "[expense_id] | [category_code]",
+    "LineItems": [{
+      "Description": "[vendor_normalised] — [description] | Employee: [employee_name]",
+      "UnitAmount": [parseFloat(net_amount)],
+      "TaxAmount": [parseFloat(tax_amount)],
+      "AccountCode": "[xero_account_code]",
+      "Quantity": 1,
+      "TaxType": "[tax_rate > 0 ? 'OUTPUT2' : 'NONE']",
+      "IsTrackedAsInventory": false
+    }],
+    "Url": "[receipt_url]"
+  }
+- Extract from response: BankTransactionID (xero_transaction_id), Status
+- If HTTP error: store xero_sync_status = "Failed — " + error_code; continue
+
+WORKFLOW 4 · STEP 4 — Attach receipt to both platforms (if receipt_url is populated):
+For QuickBooks — HTTP POST to attach receipt:
+  https://quickbooks.api.intuit.com/v3/company/[realm_id]/attachable
+  Body: { "AttachableRef": [{ "EntityRef": { "value": "[qb_transaction_id]", "type": "Purchase" } }], "FileName": "[expense_id]-receipt.pdf", "ContentType": "application/pdf", "TempDownloadUri": "[receipt_url]" }
+
+For Xero — HTTP PUT to attach file (if Xero Files API is enabled on your plan):
+  POST to https://api.xero.com/files.xro/1.0/Files with the receipt file content
+
+WORKFLOW 4 · STEP 5 — Create vendor/contact records if not found:
+If qb_transaction failed due to unknown vendor:
+  - HTTP POST to QuickBooks to create vendor: https://quickbooks.api.intuit.com/v3/company/[realm_id]/vendor
+    Body: { "Name": "[vendor_normalised]", "DisplayName": "[vendor_normalised]" }
+  - Retry the expense sync with the new vendor ID
+
+If Xero contact not found (xero_contact_id empty):
+  - HTTP POST to Xero to create contact: https://api.xero.com/api.xro/2.0/Contacts
+    Body: { "Name": "[vendor_normalised]" }
+  - Retry the Xero sync with the new ContactID
+
+WORKFLOW 4 · STEP 6 — Sync to Expensify (if source was Dext or Manual — push back to Expensify):
+If source != "Expensify" AND expensify_sync_enabled = true:
+  - HTTP POST to Expensify Integration Server API to create expense:
+    https://integrations.expensify.com/Integration-Server/ExpensifyIntegrations
+    Method: GET (Expensify uses GET with JSON payload in URL params — a quirk of their API)
+    This creates an expense in the employee's Expensify account for reimbursement tracking
+  Note: Expensify's API is HTTP GET with a template parameter containing JSON — implement as HTTP GET with query params
+
+WORKFLOW 4 · STEP 7 — Update Expense Master Log with all sync results:
+- Google Sheets "Update Row" (find by Expense ID):
+  QB Transaction ID = qb_transaction_id, QB Sync Status = qb_sync_status (Synced/Failed), Xero Transaction ID = xero_transaction_id, Xero Sync Status = xero_sync_status (Synced/Failed), Last Updated = today ISO
+- Google Sheets "Update Row" in "Dedup Tracker": Status = "Synced"
+- Post to Slack #finance-ops: "Synced: [expense_id] | [vendor_normalised] | [currency] [raw_amount] | [category_name] | QB: [qb_sync_status] | Xero: [xero_sync_status]"
+- If either platform failed: Post to Slack #expense-alerts: "⚠️ Sync failure: [expense_id] | [vendor_normalised] | QB: [qb_sync_status] | Xero: [xero_sync_status]. Manual reconciliation required."
+
+===============================================================
+WORKFLOW 5 — MONTHLY EXPENSE DIGEST & ANALYSIS
+Trigger: Schedule — 1st of every month at 7:00 AM (reporting on previous month)
+===============================================================
+
+PURPOSE: Read all expenses for the previous month from the Expense Master Log, calculate spend analytics by category, department, and employee, identify top vendors and policy trends, surface any outstanding unsynced or unapproved expenses, and post a structured monthly spend analysis to the finance team.
+
+WORKFLOW 5 · STEP 1 — Load previous month's expense data:
+- Google Sheets "Get Many Rows" from "Expense Master Log" where Expense Date >= first day of last month AND Expense Date <= last day of last month
+
+WORKFLOW 5 · STEP 2 — Calculate monthly spend analytics (Code — JavaScript):
+const expenses = JSON.parse(expense_log_json);
+const today = new Date();
+const prev_month = new Date(today.getFullYear(), today.getMonth() - 1, 1);
+const month_name = prev_month.toLocaleDateString("en-US", { month:"long", year:"numeric" });
+
+const total_spend = expenses.reduce((s,e) => s + parseFloat(e.fields["Amount (Base Currency)"]||0), 0);
+const total_reimbursable = expenses.filter(e => e.fields["Reimbursable"]==="Y").reduce((s,e) => s + parseFloat(e.fields["Raw Amount"]||0), 0);
+const total_billable = expenses.filter(e => e.fields["Billable to Client"]==="Y").reduce((s,e) => s + parseFloat(e.fields["Raw Amount"]||0), 0);
+
+// By category
+const by_category = {};
+expenses.forEach(e => {
+  const cat = e.fields["Category Name"]||"Unknown";
+  if (!by_category[cat]) by_category[cat] = { count: 0, total: 0 };
+  by_category[cat].count++;
+  by_category[cat].total += parseFloat(e.fields["Raw Amount"]||0);
+});
+const category_breakdown = Object.entries(by_category)
+  .sort((a,b)=>b[1].total-a[1].total)
+  .slice(0,8)
+  .map(([k,v])=>`${k}: $${v.total.toFixed(2)} (${v.count} exp.)`).join("\n  ");
+
+// By department
+const by_dept = {};
+expenses.forEach(e => {
+  const dept = e.fields["Department"]||"Unknown";
+  if (!by_dept[dept]) by_dept[dept] = 0;
+  by_dept[dept] += parseFloat(e.fields["Raw Amount"]||0);
+});
+const dept_breakdown = Object.entries(by_dept)
+  .sort((a,b)=>b[1]-a[1])
+  .map(([k,v])=>`${k}: $${v.toFixed(2)}`).join(" | ");
+
+// Top vendors
+const by_vendor = {};
+expenses.forEach(e => {
+  const v = e.fields["Vendor Normalized"]||"Unknown";
+  if (!by_vendor[v]) by_vendor[v] = 0;
+  by_vendor[v] += parseFloat(e.fields["Raw Amount"]||0);
+});
+const top_vendors = Object.entries(by_vendor)
+  .sort((a,b)=>b[1]-a[1])
+  .slice(0,5)
+  .map(([k,v])=>`${k}: $${v.toFixed(2)}`).join(", ");
+
+// Policy violations
+const violations = expenses.filter(e => e.fields["Policy Status"]==="Fail").length;
+const warnings_count = expenses.filter(e => e.fields["Policy Status"]==="Warning").length;
+const pending = expenses.filter(e => e.fields["Approval Status"]==="Pending").length;
+const unsynced = expenses.filter(e => e.fields["QB Sync Status"]!=="Synced" || e.fields["Xero Sync Status"]!=="Synced").filter(e => e.fields["Approval Status"]==="Auto-Approved"||e.fields["Approval Status"]==="Approved").length;
+
+// Avg expense amount
+const avg_amount = expenses.length > 0 ? total_spend / expenses.length : 0;
+
+return {
+  month_name, total_spend: total_spend.toFixed(2), total_reimbursable: total_reimbursable.toFixed(2),
+  total_billable: total_billable.toFixed(2), expense_count: expenses.length,
+  category_breakdown, dept_breakdown, top_vendors, violations, warnings_count, pending,
+  unsynced, avg_amount: avg_amount.toFixed(2)
+};
+
+WORKFLOW 5 · STEP 3 — Update Monthly Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Monthly Digest Summary": all calculated metrics for prev month
+
+WORKFLOW 5 · STEP 4 — Post monthly digest to Slack #finance-ops:
+- Slack post:
+  "*Monthly Expense Report — [month_name]*
+  ─────────────────────────────
+  Total spend: $[total_spend] across [expense_count] expenses
+  Avg per expense: $[avg_amount]
+  Reimbursable: $[total_reimbursable] | Billable to clients: $[total_billable]
+  ─────────────────────────────
+  *By category:*
+  [category_breakdown]
+  ─────────────────────────────
+  *By department:* [dept_breakdown]
+  *Top vendors:* [top_vendors]
+  ─────────────────────────────
+  Policy violations: [violations] | Warnings: [warnings_count]
+  Pending approval: [pending] | Unsynced approved expenses: [unsynced]
+  [unsynced > 0 ? '⚠️ ' + unsynced + ' approved expense(s) not yet synced to QB/Xero — check Expense Master Log.' : '✅ All approved expenses synced.']"
+
+WORKFLOW 5 · STEP 5 — Send Gmail digest to finance team:
+- Gmail "Send Email" to finance_team_email (constant):
+  Subject: "Monthly Expense Report — [month_name] — $[total_spend] total spend"
+  Body: full digest + link to Expense Master Log Google Sheet + any action items (pending approvals, unsynced expenses)
+  Apply Gmail label: "Expenses / Monthly Report"
+
+WORKFLOW 5 · STEP 6 — Escalate any leftover pending approvals:
+- If pending > 0: For each expense in "Expense Master Log" where Approval Status = "Pending" AND Expense Date is from last month:
+  - Gmail "Send Email" to manager_email: "End-of-month reminder: you have [count] pending expense approval(s) from [month_name] that need your review. These cannot be reconciled until approved."
+  - Slack DM to manager_slack_id: "📋 Month-end: [count] expense(s) still awaiting your approval from [month_name]. Please approve or reject in the expense portal."
+
+===============================================================
+n8n-SPECIFIC IMPLEMENTATION NOTES:
+===============================================================
+
+TRIGGERS:
+  — Expensify/Dext webhooks → n8n Webhook node (POST; respond 200 immediately)
+  — Google Sheets row changes → n8n Google Sheets Trigger node (poll for new/updated rows)
+  — Schedule (1st of month) → n8n Cron node: "0 7 1 * *"
+
+HTTP REQUESTS (Expensify, Dext, QuickBooks, Xero):
+  — Expensify: n8n HTTP Request node (Expensify uses a unique GET-with-JSON-body pattern — use POST to their API gateway)
+  — Dext: n8n HTTP Request node, Bearer token auth
+  — QuickBooks: n8n HTTP Request node, OAuth 2.0 (tokens expire every 60 min — implement refresh sub-workflow)
+  — Xero: n8n HTTP Request node, OAuth 2.0 with refresh tokens (expire every 30 min)
+
+CODE STEPS: All JavaScript blocks → n8n Code node (JavaScript mode)
+GOOGLE SHEETS: n8n Google Sheets node (Get Many Rows, Append Row, Update Row)
+GMAIL: n8n Gmail node → Send Email
+SLACK: n8n Slack node → Post Message, Send DM
+
+CONDITIONAL ROUTING:
+  — Zapier Paths → n8n Switch node (route by policy_status, source, approval_status)
+  — Zapier Filters → n8n IF node
+
+LOOPING: Zapier "Looping by Zapier" → n8n SplitInBatches node (batch size 1)
+
+OAUTH REFRESH (QuickBooks + Xero):
+  — Create dedicated n8n sub-workflows that run every 55 min (QB) and 25 min (Xero)
+  — Store refreshed tokens in n8n static data or a "Token Store" Google Sheets tab
+  — Main workflows read tokens from static data at runtime
+
+ERROR HANDLING:
+  — Enable "Continue on Fail" on non-critical nodes (platform-specific sync steps, Slack DMs)
+  — Create n8n Error Trigger workflow: catch failures → log to Expense Master Log Notes → Slack #finance-ops
+
+===============================================================
+GLOBAL ERROR HANDLING (all five workflows):
+===============================================================
+- After every QuickBooks HTTP call: if 401 → trigger token refresh + retry once; if 429 (QBO: 500 req/min) → wait 30 seconds + retry; if 400 → log full error body to Expense Master Log Notes and Slack #expense-alerts; continue without stopping
+- After every Xero HTTP call: if 401 → trigger token refresh + retry once; if 403 → "Xero tenant access denied — check tenant ID"; if 429 (60 req/min) → wait 15 seconds + retry; continue without stopping
+- Deduplication hash in Workflow 1 Step 2 is the most critical safeguard — a missing dedup check will double-post expenses to QuickBooks and Xero. Never skip the dedup check regardless of source
+- If Dext webhook fires before OCR processing is complete (document still processing): check dext_document_status field; if not "processed" → add 5-minute Zapier Delay / n8n Wait and retry the Dext API call once before proceeding
+- If category matching returns "UNCATEGORISED" (CM-000): flag the expense for manual review rather than auto-syncing to QB/Xero — never post an uncategorised expense to the accounting platform with a suspense code without a human review first
+- If Gmail "Send Email" fails for approval requests: Slack DM to manager with full expense details as fallback; log "Email failed — Slack DM sent" in Expense Master Log Notes; do not stop workflow
+- All five workflows must have error notification emails enabled (Zapier built-in) or n8n Error Trigger workflow active, directed to the finance ops owner's email address
+- For Workflow 5 (monthly schedule): add a startup check confirming the previous month has at least one expense in the Expense Master Log; if empty → post brief "No expenses recorded for [month_name] — digest skipped" to #finance-ops and stop gracefully
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Budget Monitoring
+
+Zapier Prompt
+Build a budget monitoring automation called "Budget Monitoring" that runs every weekday morning and whenever a new transaction is posted, pulls all actual spend from QuickBooks and Xero simultaneously, compares actuals against configured budget lines in Google Sheets by category and department, calculates burn rate and projected month-end spend using a run-rate model, fires tiered threshold alerts via Slack and Gmail when spend approaches 75%, 90%, and 100% of any budget line, suppresses repeat alerts within a configurable cooldown window, escalates breach events to budget owners and finance leadership, maintains a full audit trail of every budget comparison, and delivers a structured monthly budget vs actual digest — preventing overspend before it happens by giving stakeholders real-time visibility.
+
+NOTE: This prompt is designed for both Zapier AI and n8n. Each numbered section = one Zap (Zapier) or one workflow (n8n). All JavaScript in Code steps works identically on both platforms. See the n8n implementation section at the bottom for node mapping.
+
+APPS / NODES:
+- QuickBooks Online (query P&L report, query expenses by account, list transactions — via QuickBooks Reports API v3 HTTP calls with OAuth 2.0)
+- Xero (get P&L report, get account transactions, list tracking categories — via Xero Reports API v2 HTTP calls with OAuth 2.0)
+- Google Sheets (budget master, actuals log, threshold alert log, alert suppression list, forecast model, stakeholder directory, monthly digest summary)
+- Slack (post to #finance-ops, post to #budget-alerts, DM to budget owner, DM to CFO)
+- Gmail (send alert email, send monthly digest — to budget owners and finance leadership)
+
+BUILD AS FIVE SEPARATE WORKFLOWS. Google Sheets is the coordination layer, budget config store, actuals warehouse, and audit log. QuickBooks and Xero both contribute actuals (or only the active platform if single-platform).
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY WORKFLOW:
+---
+Create a Google Sheets workbook named "Budget Monitoring Engine" with these tabs:
+
+1. "Budget Master" — one row per budget line item, the authoritative budget config
+   Columns: Budget Line ID | Fiscal Year | Period (Monthly/Quarterly/Annual) | Category | Sub-category | Department | Cost Centre | Account Code (QB) | Account Code (Xero) | Budget Owner Name | Budget Owner Email | Budget Owner Slack ID | Monthly Budget | Q1 Budget | Q2 Budget | Q3 Budget | Q4 Budget | Annual Budget | Alert Threshold 1 % (e.g. 75) | Alert Threshold 2 % (e.g. 90) | Alert Threshold 3 % (e.g. 100) | Alert Cooldown Hours | Active (Y/N) | Notes
+   Example rows:
+   "BL-001 | 2026 | Monthly | Payroll | Salaries | Engineering | ENG-001 | 6000 | 477 | Jane Smith | jane@co.com | U123ABC | 85000 | 255000 | 255000 | 255000 | 255000 | 1020000 | 75 | 90 | 100 | 48 | Y"
+   "BL-002 | 2026 | Monthly | Marketing | Paid Media | Marketing | MKT-001 | 6100 | 711 | Bob Lee | bob@co.com | U456DEF | 15000 | 45000 | 45000 | 45000 | 45000 | 180000 | 70 | 85 | 100 | 24 | Y"
+   "BL-003 | 2026 | Monthly | Technology | SaaS | Engineering | ENG-001 | 6200 | 720 | Jane Smith | jane@co.com | U123ABC | 8000 | 24000 | 24000 | 24000 | 24000 | 96000 | 80 | 95 | 100 | 12 | Y"
+   "BL-004 | 2026 | Monthly | Travel | All Travel | All | ALL-001 | 6530 | 489 | CFO | cfo@co.com | U789GHI | 5000 | 15000 | 15000 | 15000 | 15000 | 60000 | 75 | 90 | 100 | 24 | Y"
+
+2. "Actuals Log" — one row per sync run per budget line, append-only
+   Columns: Sync ID | Sync Date | Budget Line ID | Category | Department | Account Code (QB) | Account Code (Xero) | Period | Month | Quarter | Actual Spend MTD | Actual Spend QTD | Actual Spend YTD | Budget Monthly | Budget QTD | Budget Annual | Variance MTD | Variance % MTD | Burn Rate Daily | Days Remaining in Month | Projected Month-End | Projected vs Budget % | Source Platforms | QB Actuals | Xero Actuals | Last Updated
+
+3. "Alert Log" — append-only record of every alert fired
+   Columns: Alert ID | Budget Line ID | Category | Department | Alert Tier (Warning/Concern/Breach/Over Budget) | Alert Threshold % | Actual % Used | Amount Spent | Budget Amount | Variance | Projected Month-End | Slack Sent (Y/N) | Email Sent (Y/N) | Alert Sent At | Cooldown Expires At | Budget Owner | Acknowledged (Y/N) | Acknowledged At | Notes
+
+4. "Alert Suppression List" — prevents duplicate alerts within cooldown window
+   Columns: Budget Line ID | Alert Tier | Last Alerted At | Cooldown Hours | Cooldown Expires At | Alert Count | Notes
+
+5. "Stakeholder Directory" — maps departments and roles to notification recipients
+   Columns: Department | Role | Name | Email | Slack User ID | Alert Tiers Subscribed (comma-separated) | Report CC (Y/N) | Notes
+   Example rows:
+   "Engineering | Budget Owner | Jane Smith | jane@co.com | U123ABC | Warning,Concern,Breach,Over Budget | Y"
+   "Marketing | Budget Owner | Bob Lee | bob@co.com | U456DEF | Concern,Breach,Over Budget | Y"
+   "All | CFO | Alex Chen | cfo@co.com | U789GHI | Breach,Over Budget | Y"
+   "All | Finance Ops | Finance Team | finance@co.com | C010JKL | Warning,Concern,Breach,Over Budget | Y"
+
+6. "Forecast Model" — stores run-rate projections per budget line per sync
+   Columns: Forecast ID | Budget Line ID | Category | Department | Sync Date | Days Elapsed | Days in Month | Actual MTD | Daily Burn Rate | Projected Month-End | Budget Monthly | Surplus/Deficit | % of Budget Projected | Trend (Accelerating/Steady/Decelerating) | Notes
+
+7. "Monthly Digest Summary" — updated by Workflow 5 each month
+   Columns: Month | Total Budget | Total Actuals | Total Variance | % Used | Lines Over Budget | Lines At Risk | Lines Healthy | By Department (JSON) | By Category (JSON) | Largest Variance Lines | Notes
+
+===============================================================
+WORKFLOW 1 — ACTUALS SYNC FROM QUICKBOOKS & XERO
+Trigger: Schedule — every weekday at 6:30 AM AND triggered by new transaction events
+===============================================================
+
+PURPOSE: Pull month-to-date actual spend from QuickBooks and Xero for every active budget line simultaneously, normalise the data, calculate combined actuals across both platforms, and update the Actuals Log — handing off to Workflow 2 for budget comparison.
+
+TRIGGER OPTIONS:
+  Version A — Schedule (every weekday 6:30 AM): pulls all budget lines in one run
+  Version B — QuickBooks webhook "transaction.created": fires when a new QB transaction is posted. Allows near real-time actuals updates when large or unexpected transactions hit. Receive via Zapier Catch Hook or n8n Webhook.
+  Version C — Xero webhook "bankTransaction.created" or "invoice.updated": fires when Xero posts a bank transaction or updates an invoice status.
+
+WORKFLOW 1 · STEP 1 — Load all active budget lines and current period dates (Google Sheets + Code):
+- Google Sheets "Get Many Rows" from "Budget Master" where Active = "Y" and Fiscal Year = current year
+- Code step to calculate period boundaries:
+const today = new Date();
+const year = today.getFullYear();
+const month = today.getMonth(); // 0-indexed
+const mtd_start = new Date(year, month, 1).toISOString().split("T")[0];
+const mtd_end = today.toISOString().split("T")[0];
+const days_elapsed = today.getDate();
+const days_in_month = new Date(year, month + 1, 0).getDate();
+const days_remaining = days_in_month - days_elapsed;
+const quarter = Math.floor(month / 3) + 1;
+const qtd_start = new Date(year, (quarter - 1) * 3, 1).toISOString().split("T")[0];
+const ytd_start = new Date(year, 0, 1).toISOString().split("T")[0];
+const month_name = today.toLocaleDateString("en-US", { month:"long", year:"numeric" });
+const sync_id = "SYNC-" + today.toISOString().replace(/[-:T.Z]/g,"").slice(0,14);
+return { mtd_start, mtd_end, days_elapsed, days_in_month, days_remaining, quarter, qtd_start, ytd_start, month_name, sync_id };
+
+WORKFLOW 1 · STEP 2 — Pull QuickBooks Profit & Loss report (HTTP GET):
+- HTTP GET to QuickBooks Reports API:
+  https://quickbooks.api.intuit.com/v3/company/[realm_id]/reports/ProfitAndLoss?start_date=[mtd_start]&end_date=[mtd_end]&accounting_method=Accrual&minorversion=65
+  Authorization: Bearer [QuickBooks access token]
+  Accept: application/json
+- Parse the report response to extract actual spend per account code:
+  The P&L response contains a "Rows" array with nested "Row" objects. Each row has:
+  - "ColData" array where ColData[0].value = account name, ColData[1].value = amount
+  - "group" field identifying section (e.g., "Expenses", "OtherExpenses")
+- Code step to flatten QB P&L into {account_code: amount} mapping:
+const qb_rows = JSON.parse(qb_pl_response_json).Rows?.Row || [];
+const qb_actuals = {};
+function extractRows(rows) {
+  if (!Array.isArray(rows)) return;
+  rows.forEach(row => {
+    if (row.type === "Data" && row.ColData) {
+      const name = row.ColData[0]?.value || "";
+      const amount = parseFloat(row.ColData[1]?.value || 0);
+      if (name && amount !== 0) qb_actuals[name] = (qb_actuals[name] || 0) + amount;
+    }
+    if (row.Rows?.Row) extractRows(row.Rows.Row);
+  });
+}
+extractRows(qb_rows);
+return { qb_actuals_json: JSON.stringify(qb_actuals) };
+
+WORKFLOW 1 · STEP 3 — Pull Xero Profit & Loss report (HTTP GET):
+- HTTP GET to Xero Reports API:
+  https://api.xero.com/api.xro/2.0/Reports/ProfitAndLoss?fromDate=[mtd_start]&toDate=[mtd_end]&standardLayout=true
+  Authorization: Bearer [Xero access token]
+  Xero-tenant-id: [your Xero tenant ID]
+  Accept: application/json
+- Parse Xero report to extract actuals per account code:
+  Xero P&L has Reports[0].Rows array with nested Row objects containing Cells arrays
+  Each leaf row: Cells[0].Value = account name, Cells[1].Value = amount, Cells[0].Attributes[0].Value = account code
+- Code step to flatten Xero P&L into {account_code: amount} mapping:
+const xero_rows = JSON.parse(xero_pl_response_json).Reports?.[0]?.Rows || [];
+const xero_actuals = {};
+function extractXeroRows(rows) {
+  if (!Array.isArray(rows)) return;
+  rows.forEach(row => {
+    if (row.RowType === "Row" && row.Cells) {
+      const code = row.Cells[0]?.Attributes?.[0]?.Value || "";
+      const name = row.Cells[0]?.Value || "";
+      const amount = parseFloat(row.Cells[1]?.Value || 0);
+      const key = code || name;
+      if (key && amount !== 0) xero_actuals[key] = (xero_actuals[key] || 0) + amount;
+    }
+    if (row.Rows) extractXeroRows(row.Rows);
+  });
+}
+extractXeroRows(xero_rows);
+return { xero_actuals_json: JSON.stringify(xero_actuals) };
+
+WORKFLOW 1 · STEP 4 — Match actuals to budget lines and combine (Code — JavaScript):
+const budget_lines = JSON.parse(budget_lines_json);
+const qb_actuals = JSON.parse(qb_actuals_json);
+const xero_actuals = JSON.parse(xero_actuals_json);
+
+const matched = budget_lines.map(line => {
+  const qb_code = line.fields["Account Code (QB)"] || "";
+  const xero_code = line.fields["Account Code (Xero)"] || "";
+  const category = line.fields["Category"] || "";
+
+  // Match QB actuals by account code or account name containing category keyword
+  const qb_amount = qb_actuals[qb_code] || Object.entries(qb_actuals)
+    .filter(([k]) => k.toLowerCase().includes(category.toLowerCase()))
+    .reduce((s,[,v]) => s + v, 0);
+
+  // Match Xero actuals by account code or name
+  const xero_amount = xero_actuals[xero_code] || Object.entries(xero_actuals)
+    .filter(([k]) => k === xero_code || k.toLowerCase().includes(category.toLowerCase()))
+    .reduce((s,[,v]) => s + v, 0);
+
+  const combined_mtd = Math.abs(qb_amount) + Math.abs(xero_amount);
+  const monthly_budget = parseFloat(line.fields["Monthly Budget"] || 0);
+  const variance_mtd = monthly_budget - combined_mtd;
+  const variance_pct = monthly_budget > 0 ? (combined_mtd / monthly_budget) * 100 : 0;
+
+  // Daily burn rate and projection
+  const daily_burn = days_elapsed > 0 ? combined_mtd / days_elapsed : 0;
+  const projected_month_end = combined_mtd + (daily_burn * days_remaining);
+  const projected_pct = monthly_budget > 0 ? (projected_month_end / monthly_budget) * 100 : 0;
+
+  return {
+    budget_line_id: line.fields["Budget Line ID"],
+    category: line.fields["Category"],
+    sub_category: line.fields["Sub-category"] || "",
+    department: line.fields["Department"],
+    account_code_qb: qb_code,
+    account_code_xero: xero_code,
+    budget_owner_email: line.fields["Budget Owner Email"],
+    budget_owner_slack: line.fields["Budget Owner Slack ID"],
+    budget_owner_name: line.fields["Budget Owner Name"],
+    monthly_budget,
+    annual_budget: parseFloat(line.fields["Annual Budget"] || 0),
+    actual_mtd: combined_mtd,
+    qb_actuals: Math.abs(qb_amount),
+    xero_actuals: Math.abs(xero_amount),
+    variance_mtd,
+    variance_pct: Math.round(variance_pct * 10) / 10,
+    daily_burn_rate: Math.round(daily_burn * 100) / 100,
+    projected_month_end: Math.round(projected_month_end * 100) / 100,
+    projected_pct: Math.round(projected_pct * 10) / 10,
+    threshold_1: parseInt(line.fields["Alert Threshold 1 %"] || 75),
+    threshold_2: parseInt(line.fields["Alert Threshold 2 %"] || 90),
+    threshold_3: parseInt(line.fields["Alert Threshold 3 %"] || 100),
+    cooldown_hours: parseInt(line.fields["Alert Cooldown Hours"] || 24)
+  };
+});
+
+return { matched_json: JSON.stringify(matched), line_count: matched.length };
+
+WORKFLOW 1 · STEP 5 — Write to Actuals Log (Zapier Looping / n8n SplitInBatches):
+For each matched budget line:
+  - Google Sheets "Create Row" in "Actuals Log":
+    Sync ID = sync_id, Sync Date = today ISO, Budget Line ID = budget_line_id, Category = category, Department = department, Account Code (QB) = account_code_qb, Account Code (Xero) = account_code_xero, Period = "Monthly", Month = month_name, Actual Spend MTD = actual_mtd, Budget Monthly = monthly_budget, Variance MTD = variance_mtd, Variance % MTD = variance_pct, Burn Rate Daily = daily_burn_rate, Days Remaining in Month = days_remaining, Projected Month-End = projected_month_end, Projected vs Budget % = projected_pct, Source Platforms = "QuickBooks + Xero", QB Actuals = qb_actuals, Xero Actuals = xero_actuals, Last Updated = today ISO
+
+- Post to Slack #finance-ops: "Budget sync complete: [line_count] lines updated | Source: QuickBooks + Xero | Sync ID: [sync_id] | [today formatted]"
+
+===============================================================
+WORKFLOW 2 — BUDGET VS ACTUAL COMPARISON & THRESHOLD SCORING
+Trigger: Google Sheets "New Row" in "Actuals Log" where Sync ID is newly populated (trigger on sync completion)
+OR: runs as Step 5+ of Workflow 1 in the same Zap/workflow
+===============================================================
+
+PURPOSE: For every updated budget line, evaluate current spend against all three alert thresholds (75%, 90%, 100%), check the suppression list to avoid repeat alerts within cooldown windows, classify each line into a health status, and queue alerts for Workflow 3 by writing to a pending alerts staging area.
+
+WORKFLOW 2 · STEP 1 — Load all actuals from the latest sync (Google Sheets):
+- Google Sheets "Get Many Rows" from "Actuals Log" where Sync ID = latest_sync_id (load from the sync_id generated in Workflow 1)
+- Google Sheets "Get Many Rows" from "Alert Suppression List" — all rows
+
+WORKFLOW 2 · STEP 2 — Classify each budget line by health status (Code — JavaScript):
+const actuals = JSON.parse(actuals_json);
+const suppression = JSON.parse(suppression_json);
+const today = new Date();
+
+const classified = actuals.map(row => {
+  const actual_pct = parseFloat(row.fields["Variance % MTD"] || 0);
+  const projected_pct = parseFloat(row.fields["Projected vs Budget %"] || 0);
+  const budget_line_id = row.fields["Budget Line ID"];
+  const t1 = parseFloat(row.fields["Alert Threshold 1 %"] || 75); // from Budget Master via actuals
+  // Note: thresholds must be carried through from Budget Master — if not in Actuals Log,
+  // do a Google Sheets lookup to Budget Master for this budget_line_id
+
+  // Determine which tier has been breached
+  let breach_tier = null;
+  let breach_threshold_pct = 0;
+  if (actual_pct >= 100) { breach_tier = "Over Budget"; breach_threshold_pct = 100; }
+  else if (actual_pct >= 90) { breach_tier = "Breach"; breach_threshold_pct = 90; }
+  else if (actual_pct >= 75) { breach_tier = "Concern"; breach_threshold_pct = 75; }
+  else if (projected_pct >= 90) { breach_tier = "Warning"; breach_threshold_pct = projected_pct; }
+
+  // Health status
+  let health = "Healthy";
+  if (actual_pct >= 100) health = "Over Budget";
+  else if (actual_pct >= 90) health = "Critical";
+  else if (actual_pct >= 75) health = "At Risk";
+  else if (projected_pct >= 90) health = "Forecasted Risk";
+  else health = "Healthy";
+
+  // Check suppression
+  const suppressed = suppression.some(s => {
+    if (s.fields["Budget Line ID"] !== budget_line_id) return false;
+    if (s.fields["Alert Tier"] !== breach_tier) return false;
+    const expires = s.fields["Cooldown Expires At"];
+    return expires && new Date(expires) > today;
+  });
+
+  return { ...row.fields, breach_tier, breach_threshold_pct, health, suppressed, actual_pct };
+});
+
+const needs_alert = classified.filter(c => c.breach_tier && !c.suppressed);
+const suppressed_count = classified.filter(c => c.breach_tier && c.suppressed).length;
+const healthy_count = classified.filter(c => c.health === "Healthy").length;
+const at_risk_count = classified.filter(c => ["At Risk","Forecasted Risk"].includes(c.health)).length;
+const critical_count = classified.filter(c => ["Critical","Over Budget"].includes(c.health)).length;
+
+return {
+  classified_json: JSON.stringify(classified),
+  needs_alert_json: JSON.stringify(needs_alert),
+  alert_count: needs_alert.length,
+  suppressed_count,
+  healthy_count,
+  at_risk_count,
+  critical_count
+};
+
+WORKFLOW 2 · STEP 3 — Post health summary to Slack #finance-ops:
+- Slack post:
+  "*Budget Health Check — [today formatted]*
+  Sync: [sync_id] | Lines monitored: [line_count]
+  ✅ Healthy: [healthy_count] | ⚠️ At risk: [at_risk_count] | 🚨 Critical/Over: [critical_count]
+  [alert_count] alert(s) queuing | [suppressed_count] suppressed (cooldown active)"
+
+WORKFLOW 2 · STEP 4 — Write pending alerts to Alert Log (trigger for Workflow 3):
+For each budget line in needs_alert:
+  - Google Sheets "Create Row" in "Alert Log":
+    Alert ID = "ALT-" + Date.now().toString().slice(-8), Budget Line ID = budget_line_id, Category = category, Department = department, Alert Tier = breach_tier, Alert Threshold % = breach_threshold_pct, Actual % Used = actual_pct, Amount Spent = actual_mtd, Budget Amount = monthly_budget, Variance = variance_mtd, Projected Month-End = projected_month_end, Alert Sent At = "Pending", Budget Owner = budget_owner_name, Acknowledged = "N"
+
+===============================================================
+WORKFLOW 3 — TIERED THRESHOLD ALERTS (SLACK + GMAIL)
+Trigger: Google Sheets "New Row" in "Alert Log" where Alert Sent At = "Pending"
+===============================================================
+
+PURPOSE: For each queued alert, load the correct stakeholder list based on department and alert tier, send a precisely worded Slack message and Gmail to the budget owner and subscribed stakeholders, update the suppression list to enforce the cooldown window, and mark the alert as sent.
+
+WORKFLOW 3 · STEP 1 — Load alert data from trigger row:
+From trigger row: alert_id, budget_line_id, category, sub_category, department, alert_tier, actual_pct, amount_spent, budget_amount, variance, projected_month_end, budget_owner_email, budget_owner_slack, budget_owner_name
+- Google Sheets "Get Many Rows" from "Stakeholder Directory" where Department = department OR Department = "All"
+- Filter stakeholders who are subscribed to this alert tier
+
+WORKFLOW 3 · STEP 2 — Build alert content (Code — JavaScript):
+const amount_spent_fmt = new Intl.NumberFormat("en-US", { style:"currency", currency:"USD" }).format(parseFloat(amount_spent));
+const budget_fmt = new Intl.NumberFormat("en-US", { style:"currency", currency:"USD" }).format(parseFloat(budget_amount));
+const projected_fmt = new Intl.NumberFormat("en-US", { style:"currency", currency:"USD" }).format(parseFloat(projected_month_end));
+const variance_fmt = new Intl.NumberFormat("en-US", { style:"currency", currency:"USD" }).format(Math.abs(parseFloat(variance)));
+const is_over = parseFloat(variance) < 0;
+const pct = parseFloat(actual_pct).toFixed(1);
+
+const tier_config = {
+  "Warning": {
+    emoji: "📊",
+    slack_channel: "#finance-ops",
+    urgency: "Heads up",
+    action: "No immediate action required — monitor closely.",
+    subject_prefix: "Budget Watch"
+  },
+  "Concern": {
+    emoji: "⚠️",
+    slack_channel: "#budget-alerts",
+    urgency: "Attention needed",
+    action: "Please review upcoming spend commitments and consider deferring non-essential expenses.",
+    subject_prefix: "Budget Alert"
+  },
+  "Breach": {
+    emoji: "🔴",
+    slack_channel: "#budget-alerts",
+    urgency: "Immediate review required",
+    action: "Budget is critically low. Please freeze non-essential spend and notify your team immediately.",
+    subject_prefix: "BUDGET BREACH"
+  },
+  "Over Budget": {
+    emoji: "🚨",
+    slack_channel: "#budget-alerts",
+    urgency: "Escalation required",
+    action: "Budget has been exceeded. Finance leadership has been notified. A budget review meeting should be scheduled within 24 hours.",
+    subject_prefix: "OVER BUDGET — ESCALATION"
+  }
+};
+
+const cfg = tier_config[alert_tier] || tier_config["Warning"];
+const slack_message = `${cfg.emoji} *${cfg.subject_prefix}: ${category}${sub_category ? ' — ' + sub_category : ''} (${department})*
+Budget used: *${pct}%* (${amount_spent_fmt} of ${budget_fmt})
+${is_over ? '🚨 OVER BUDGET by ' + variance_fmt : 'Remaining: ' + variance_fmt}
+Projected month-end: ${projected_fmt} (${parseFloat(projected_month_end / parseFloat(budget_amount) * 100).toFixed(1)}% of budget)
+Budget owner: ${budget_owner_name}
+${cfg.action}`;
+
+const email_subject = `${cfg.subject_prefix}: ${category} budget at ${pct}% — ${department}`;
+const email_body = `Hi ${budget_owner_name.split(" ")[0]},
+
+This is an automated budget alert for the ${category}${sub_category ? ' (' + sub_category + ')' : ''} budget line in ${department}.
+
+CURRENT STATUS:
+Amount spent MTD: ${amount_spent_fmt}
+Monthly budget: ${budget_fmt}
+Budget used: ${pct}%
+${is_over ? 'Over budget by: ' + variance_fmt : 'Remaining: ' + variance_fmt}
+Projected month-end: ${projected_fmt}
+
+ALERT TIER: ${alert_tier.toUpperCase()}
+
+ACTION REQUIRED:
+${cfg.action}
+
+Please log in to the finance dashboard for a full breakdown.
+View in Google Sheets: [budget_master_sheet_url — store as constant]
+
+[Company Name] Finance Team`;
+
+return { slack_message, email_subject, email_body, slack_channel: cfg.slack_channel };
+
+WORKFLOW 3 · STEP 3 — Send Slack alerts (Zapier Paths / n8n Switch by alert_tier):
+
+Path A — All tiers: Post to configured Slack channel (slack_channel from tier_config):
+  - Slack post to slack_channel: slack_message
+
+Path B — alert_tier = "Concern" or "Breach" or "Over Budget": DM to budget owner:
+  - Slack DM to budget_owner_slack: same slack_message + "\nYou're receiving this as the budget owner for this line."
+
+Path C — alert_tier = "Over Budget": DM to CFO/Finance Lead:
+  - Google Sheets "Lookup Row" in "Stakeholder Directory" where Role = "CFO" OR Role = "Finance Lead"
+  - Slack DM to cfo_slack_id: "🚨 Escalation: [category] in [department] has exceeded its monthly budget ([pct]% used, [amount_spent_fmt] vs [budget_fmt] budget). Budget owner [budget_owner_name] notified. Please review."
+  - Gmail "Send Email" to cfo_email:
+    Subject: "[ESCALATION] Over Budget: [category] — [department]"
+    Body: email_body + "\n\nThis has been escalated to you as Finance Lead. Please review the budget line and coordinate with [budget_owner_name] ([budget_owner_email])."
+
+WORKFLOW 3 · STEP 4 — Send Gmail to budget owner and subscribed stakeholders:
+- Gmail "Send Email":
+  To: budget_owner_email
+  CC: [subscribed_stakeholder_emails — comma-separated, filtered by alert tier subscription]
+  Subject: email_subject
+  Body: email_body
+  Apply Gmail label: "Budget Alerts / [alert_tier]"
+
+WORKFLOW 3 · STEP 5 — Update suppression list and alert log:
+- Google Sheets "Create Row" in "Alert Suppression List" (upsert by Budget Line ID + Alert Tier):
+  Budget Line ID = budget_line_id, Alert Tier = alert_tier, Last Alerted At = today ISO, Cooldown Hours = cooldown_hours, Cooldown Expires At = today + cooldown_hours (ISO), Alert Count = 1 (increment if row exists)
+- Google Sheets "Update Row" in "Alert Log" (find by Alert ID):
+  Slack Sent = "Y", Email Sent = "Y", Alert Sent At = today ISO, Cooldown Expires At = cooldown_expires
+- Post to Slack #finance-ops: "Alert sent: [alert_tier] | [category] — [department] | [pct]% used | Owner: [budget_owner_name] | Cooldown: [cooldown_hours]h"
+
+===============================================================
+WORKFLOW 4 — FORECAST MODEL & TREND ANALYSIS
+Trigger: Schedule — every weekday at 7:30 AM (after Workflow 1 completes at 6:30 AM)
+===============================================================
+
+PURPOSE: Load the latest actuals, apply a refined burn rate model (weighted average of recent daily spend vs historical average), detect spending trend direction (accelerating, steady, decelerating), calculate days until budget is exhausted at current rate, and update the Forecast Model sheet with projections for each active budget line.
+
+WORKFLOW 4 · STEP 1 — Load actuals history for trend calculation (Google Sheets):
+- Google Sheets "Get Many Rows" from "Actuals Log" where Month = current month — retrieve all sync runs for this month per budget line to build a daily spend history
+- Google Sheets "Get Many Rows" from "Budget Master" where Active = "Y"
+
+WORKFLOW 4 · STEP 2 — Build forecast and trend per budget line (Code — JavaScript):
+const actuals_history = JSON.parse(actuals_history_json);
+const budget_lines = JSON.parse(budget_lines_json);
+const today = new Date();
+const days_elapsed = today.getDate();
+const days_in_month = new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate();
+const days_remaining = days_in_month - days_elapsed;
+
+const forecasts = budget_lines.map(line => {
+  const bid = line.fields["Budget Line ID"];
+  const monthly_budget = parseFloat(line.fields["Monthly Budget"] || 0);
+
+  // Get all actuals entries for this line this month, sorted by date
+  const history = actuals_history
+    .filter(r => r.fields["Budget Line ID"] === bid)
+    .sort((a,b) => new Date(a.fields["Sync Date"]) - new Date(b.fields["Sync Date"]));
+
+  if (history.length === 0) return null;
+
+  const latest = history[history.length - 1];
+  const actual_mtd = parseFloat(latest.fields["Actual Spend MTD"] || 0);
+  const daily_burn_simple = days_elapsed > 0 ? actual_mtd / days_elapsed : 0;
+
+  // Weighted burn rate: recent 7 days weighted 60%, full month-to-date 40%
+  let weighted_daily_burn = daily_burn_simple;
+  if (history.length >= 3) {
+    // Calculate delta between last two syncs to estimate recent daily rate
+    const prev = history[history.length - 2];
+    const prev_actual = parseFloat(prev.fields["Actual Spend MTD"] || 0);
+    const days_diff = Math.max(1, Math.floor(
+      (new Date(latest.fields["Sync Date"]) - new Date(prev.fields["Sync Date"])) / 86400000
+    ));
+    const recent_daily = (actual_mtd - prev_actual) / days_diff;
+    weighted_daily_burn = (recent_daily * 0.6) + (daily_burn_simple * 0.4);
+  }
+
+  // Projected month-end using weighted rate
+  const projected_month_end = actual_mtd + (weighted_daily_burn * days_remaining);
+  const projected_pct = monthly_budget > 0 ? (projected_month_end / monthly_budget) * 100 : 0;
+  const surplus_deficit = monthly_budget - projected_month_end;
+
+  // Days until budget exhausted at current burn rate
+  const remaining_budget = monthly_budget - actual_mtd;
+  const days_until_exhausted = weighted_daily_burn > 0 ? Math.floor(remaining_budget / weighted_daily_burn) : 999;
+
+  // Trend detection: compare recent burn rate vs simple average
+  let trend = "Steady";
+  if (weighted_daily_burn > daily_burn_simple * 1.15) trend = "Accelerating";
+  else if (weighted_daily_burn < daily_burn_simple * 0.85) trend = "Decelerating";
+
+  return {
+    forecast_id: "FCST-" + bid + "-" + today.toISOString().split("T")[0].replace(/-/g,""),
+    budget_line_id: bid,
+    category: line.fields["Category"],
+    department: line.fields["Department"],
+    sync_date: today.toISOString().split("T")[0],
+    days_elapsed, days_in_month,
+    actual_mtd,
+    daily_burn_rate: Math.round(weighted_daily_burn * 100) / 100,
+    projected_month_end: Math.round(projected_month_end * 100) / 100,
+    budget_monthly: monthly_budget,
+    surplus_deficit: Math.round(surplus_deficit * 100) / 100,
+    pct_projected: Math.round(projected_pct * 10) / 10,
+    days_until_exhausted,
+    trend
+  };
+}).filter(Boolean);
+
+// Surface high-risk forecasts: lines projected to exceed budget
+const high_risk = forecasts.filter(f => f.pct_projected >= 90);
+const at_pace = forecasts.filter(f => f.pct_projected >= 75 && f.pct_projected < 90);
+
+return {
+  forecasts_json: JSON.stringify(forecasts),
+  high_risk_count: high_risk.length,
+  at_pace_count: at_pace.length,
+  high_risk_lines: high_risk.map(f => f.category + " (" + f.department + "): " + f.pct_projected + "% projected").join(", ")
+};
+
+WORKFLOW 4 · STEP 3 — Write forecast records to Forecast Model sheet (Zapier Looping / n8n SplitInBatches):
+For each forecast in forecasts:
+  - Google Sheets "Create Row" in "Forecast Model":
+    all forecast fields
+
+WORKFLOW 4 · STEP 4 — Post forecast summary to Slack #finance-ops:
+- Slack post:
+  "*Budget Forecast Update — [today formatted]*
+  [high_risk_count > 0 ? '🔴 ' + high_risk_count + ' line(s) projected to breach budget this month' : '']
+  [at_pace_count > 0 ? '⚠️ ' + at_pace_count + ' line(s) running ahead of pace' : '']
+  [high_risk_count === 0 && at_pace_count === 0 ? '✅ All budget lines forecast within healthy range' : '']
+  [high_risk_count > 0 ? '\nHigh-risk lines:\n' + high_risk_lines : '']"
+
+WORKFLOW 4 · STEP 5 — Trigger early warnings for accelerating spend trends:
+For each forecast where trend = "Accelerating" AND pct_projected >= 75:
+  - Check suppression list — only fire if not already suppressed for "Warning" tier
+  - If not suppressed: write a "Warning" tier row to Alert Log (same structure as Workflow 2 Step 4)
+    with a note: "Forecasted risk — spend rate accelerating. Projected: [pct_projected]% of budget by month-end."
+  - Workflow 3 will pick this up and send the alert
+
+===============================================================
+WORKFLOW 5 — MONTHLY BUDGET DIGEST & REVIEW
+Trigger: Schedule — 1st of every month at 7:00 AM (reporting on previous month's final actuals)
+===============================================================
+
+PURPOSE: Compile the complete previous month's budget performance across all lines, calculate final variances and budget adherence rates, identify the biggest overspend and underspend lines, compare against the forecast model accuracy, and deliver a structured budget vs actual digest to all subscribed stakeholders.
+
+WORKFLOW 5 · STEP 1 — Load final actuals for the previous month:
+- Google Sheets "Get Many Rows" from "Actuals Log" where Month = [previous month name] — load only the most recent sync for each Budget Line ID (highest Sync ID per line)
+- Google Sheets "Get Many Rows" from "Budget Master" where Active = "Y"
+- Google Sheets "Get Many Rows" from "Alert Log" where Month = [previous month] — for alert history
+
+WORKFLOW 5 · STEP 2 — Calculate full month performance metrics (Code — JavaScript):
+const actuals = JSON.parse(actuals_json);
+const budgets = JSON.parse(budget_json);
+const alerts = JSON.parse(alerts_json);
+const prev_month = new Date(); prev_month.setDate(0); // last day of previous month
+const month_name = prev_month.toLocaleDateString("en-US", { month:"long", year:"numeric" });
+
+// Dedup to latest sync per budget line
+const seen = new Set();
+const latest_actuals = actuals.filter(r => {
+  const bid = r.fields["Budget Line ID"];
+  if (seen.has(bid)) return false;
+  seen.add(bid);
+  return true;
+});
+
+const total_budget = latest_actuals.reduce((s,r) => s + parseFloat(r.fields["Budget Monthly"]||0), 0);
+const total_actual = latest_actuals.reduce((s,r) => s + parseFloat(r.fields["Actual Spend MTD"]||0), 0);
+const total_variance = total_budget - total_actual;
+const overall_pct = total_budget > 0 ? (total_actual / total_budget) * 100 : 0;
+
+// Lines over, at risk, healthy
+const over_budget_lines = latest_actuals.filter(r => parseFloat(r.fields["Variance % MTD"]||0) >= 100);
+const at_risk_lines = latest_actuals.filter(r => { const p=parseFloat(r.fields["Variance % MTD"]||0); return p>=75&&p<100; });
+const healthy_lines = latest_actuals.filter(r => parseFloat(r.fields["Variance % MTD"]||0) < 75);
+
+// By department
+const by_dept = {};
+latest_actuals.forEach(r => {
+  const d = r.fields["Department"]||"Unknown";
+  if (!by_dept[d]) by_dept[d] = { budget:0, actual:0 };
+  by_dept[d].budget += parseFloat(r.fields["Budget Monthly"]||0);
+  by_dept[d].actual += parseFloat(r.fields["Actual Spend MTD"]||0);
+});
+const dept_breakdown = Object.entries(by_dept)
+  .sort((a,b)=>b[1].actual-a[1].actual)
+  .map(([k,v])=>`${k}: $${v.actual.toFixed(0)} / $${v.budget.toFixed(0)} (${v.budget>0?(v.actual/v.budget*100).toFixed(0):0}%)`)
+  .join("\n  ");
+
+// Biggest variances
+const biggest_overspend = latest_actuals
+  .filter(r => parseFloat(r.fields["Variance MTD"]||0) < 0)
+  .sort((a,b)=>parseFloat(a.fields["Variance MTD"]||0)-parseFloat(b.fields["Variance MTD"]||0))
+  .slice(0,3)
+  .map(r=>`${r.fields["Category"]} (${r.fields["Department"]}): $${Math.abs(parseFloat(r.fields["Variance MTD"]||0)).toFixed(0)} over`);
+
+const biggest_savings = latest_actuals
+  .filter(r => parseFloat(r.fields["Variance MTD"]||0) > 0)
+  .sort((a,b)=>parseFloat(b.fields["Variance MTD"]||0)-parseFloat(a.fields["Variance MTD"]||0))
+  .slice(0,3)
+  .map(r=>`${r.fields["Category"]} (${r.fields["Department"]}): $${parseFloat(r.fields["Variance MTD"]||0).toFixed(0)} under`);
+
+// Alert summary
+const total_alerts = alerts.length;
+const over_budget_alerts = alerts.filter(a=>a.fields["Alert Tier"]==="Over Budget").length;
+
+return {
+  month_name, total_budget: total_budget.toFixed(2), total_actual: total_actual.toFixed(2),
+  total_variance: total_variance.toFixed(2), overall_pct: overall_pct.toFixed(1),
+  over_budget_count: over_budget_lines.length, at_risk_count: at_risk_lines.length,
+  healthy_count: healthy_lines.length, dept_breakdown, total_alerts,
+  over_budget_alerts,
+  biggest_overspend: biggest_overspend.join("\n  "),
+  biggest_savings: biggest_savings.join("\n  ")
+};
+
+WORKFLOW 5 · STEP 3 — Update Monthly Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Monthly Digest Summary": all calculated metrics
+
+WORKFLOW 5 · STEP 4 — Post monthly digest to Slack #finance-ops and #budget-alerts:
+- Slack post to #finance-ops:
+  "*Monthly Budget Report — [month_name]*
+  ─────────────────────────────
+  Total budgeted: $[total_budget] | Total spent: $[total_actual]
+  Overall budget used: [overall_pct]% | Variance: [total_variance >= 0 ? 'Under by $' + total_variance : 'Over by $' + Math.abs(total_variance)]
+  ─────────────────────────────
+  Over budget: [over_budget_count] lines | At risk: [at_risk_count] | Healthy: [healthy_count]
+  ─────────────────────────────
+  *By department:*
+  [dept_breakdown]
+  ─────────────────────────────
+  *Biggest overspend:*
+  [biggest_overspend || 'None — all lines within budget']
+  *Biggest savings:*
+  [biggest_savings || 'None this month']
+  ─────────────────────────────
+  Alerts fired this month: [total_alerts] | Over-budget escalations: [over_budget_alerts]"
+
+WORKFLOW 5 · STEP 5 — Send personalised monthly digest emails to budget owners and stakeholders:
+- Google Sheets "Get Many Rows" from "Stakeholder Directory" where Report CC = "Y"
+- Gmail "Send Email" to each stakeholder (or a single email to the full finance distribution list):
+  Subject: "Monthly Budget Report — [month_name] | [overall_pct]% of budget used"
+  Body: full digest with all metrics and a link to the Budget Master Google Sheet
+  Apply Gmail label: "Budget Reports / Monthly"
+
+WORKFLOW 5 · STEP 6 — Carry forward suppression list cleanup:
+- Delete all Alert Suppression List rows where Cooldown Expires At <= today (month-end cleanup)
+- This ensures the new month starts with a clean suppression slate — no alert from last month blocks the first alert of the new month
+
+===============================================================
+n8n-SPECIFIC IMPLEMENTATION NOTES:
+===============================================================
+
+TRIGGERS:
+  — QuickBooks/Xero webhooks → n8n Webhook node (POST; respond 200 immediately)
+  — Google Sheets row changes → n8n Google Sheets Trigger node (poll for new rows in Alert Log and Actuals Log)
+  — Schedule triggers:
+      Workflow 1 (6:30 AM weekdays): "30 6 * * 1-5"
+      Workflow 4 (7:30 AM weekdays): "30 7 * * 1-5"
+      Workflow 5 (1st of month): "0 7 1 * *"
+
+HTTP REQUESTS (QuickBooks, Xero):
+  — QuickBooks: n8n HTTP Request node, OAuth 2.0. Tokens expire every 60 minutes — implement a refresh sub-workflow running every 55 minutes, storing fresh tokens in n8n static data.
+  — Xero: n8n HTTP Request node, OAuth 2.0 with refresh tokens expiring every 30 minutes. Same refresh pattern as QuickBooks. Store Xero-tenant-id as n8n credential or environment variable.
+
+CODE STEPS: All JavaScript → n8n Code node (JavaScript mode)
+  Access: const data = $input.all().map(i => i.json);
+  Return: return [{ json: result_object }];
+
+GOOGLE SHEETS: n8n Google Sheets node (Get Many Rows, Append Row, Update Row, Clear Sheet for month-end cleanup)
+GMAIL: n8n Gmail node → Send Email
+SLACK: n8n Slack node → Post Message, Send DM
+
+CONDITIONAL ROUTING:
+  — Zapier Paths → n8n Switch node (route by alert_tier)
+  — Zapier Filters → n8n IF node
+
+LOOPING: Zapier "Looping by Zapier" → n8n SplitInBatches (batch size 1 for sequential Sheets writes)
+
+QB P&L REPORT PARSING NOTE:
+  The QuickBooks P&L response JSON structure is complex and nested. In n8n, use a Code node immediately after the HTTP Request to flatten it. The key structure is: response.Rows.Row (array) → each has type "Section" or "Data". Only "Data" rows have ColData with amounts. Recursively extract all "Data" rows to get the full expense breakdown.
+
+XERO P&L REPORT PARSING NOTE:
+  Xero returns Reports as an array: response.Reports[0].Rows (array of sections). Each section has Rows (sub-sections) which have Rows (leaf rows with RowType "Row"). Leaf rows have Cells[0].Value (account name), Cells[0].Attributes[0].Value (account code), Cells[1].Value (amount). Recursive extraction required same as QB.
+
+ERROR HANDLING:
+  — Enable "Continue on Fail" on non-critical nodes (individual Slack DMs, Gmail sends)
+  — Create n8n Error Trigger workflow: on any failure → log to a "Sync Errors" Google Sheets tab → Slack alert to #finance-ops
+
+===============================================================
+GLOBAL ERROR HANDLING (all five workflows):
+===============================================================
+- After every QuickBooks API call: if 401 → trigger token refresh and retry once; if 429 (500 req/min limit) → wait 30 seconds and retry; if 503 → log "QB API unavailable — using last known actuals" and proceed with previous sync's data rather than stopping
+- After every Xero API call: if 401 → trigger token refresh and retry once; if 403 → "Xero tenant access denied — check tenant ID and permissions"; if 429 (60 req/min) → wait 15 seconds and retry; if P&L report returns no rows → flag "Xero P&L empty — possible date range issue" in Actuals Log Notes
+- If both QuickBooks and Xero P&L returns are empty for a budget line: do NOT write a zero-actuals row to the Actuals Log — log "No actuals returned for [budget_line_id] — skipping" to Slack #finance-ops. A zero-actuals entry could incorrectly show healthy budget status when it's actually a data pull failure.
+- Suppression check in Workflow 2 Step 2 is mandatory — without it, the same budget breach will fire alerts on every 6:30 AM run until the budget owner manually intervenes. Always verify the suppression check ran before queuing any alert.
+- OAuth token expiry (QuickBooks: 60 min, Xero: 30 min): add a proactive token expiry check at the START of Workflow 1 before any API calls. If token expires during a long Workflow 1 run, subsequent QB/Xero calls will fail silently with 401 errors. The token check-and-refresh must happen before the loop starts.
+- Month-end suppression list cleanup in Workflow 5 Step 6 is essential — failure to clean up means budget owners entering a new month will not receive alerts for the first cooldown_hours of the new month even for genuinely new spend.
+- All five workflows must have error notification emails enabled (Zapier built-in) or n8n Error Trigger workflow active, directed to the finance ops owner's email address
+- For Workflow 5 (monthly digest): add a startup check confirming the Actuals Log has at least one row for the previous month; if empty → Slack alert to #finance-ops "No actuals data found for [prev_month] — budget digest skipped. Check QB/Xero sync." and stop gracefully
+n8n Prompt
+< to be filled later >
+-------------------------------------

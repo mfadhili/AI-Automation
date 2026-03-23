@@ -1,0 +1,13 @@
+Apollo Key
+Dev_Automation
+Rv7qKih2upwAXRR55aSQsg
+
+
+1. Get Many Spreadsheet Rows
+2. Loop
+3. Filter (skip processed)
+4. Apollo Enrich
+5. Formatter (clean data)
+6. Save → Zapier Tables (DB)
+7. Update Google Sheet (mark enriched)
+8. Slack (only for good leads)

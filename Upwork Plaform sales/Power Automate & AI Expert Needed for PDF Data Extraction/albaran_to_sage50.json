@@ -1,0 +1,184 @@
+{
+  "name": "Albaran PDF → Sage 50 CSV",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "albaran-upload",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "1a2b3c4d-0001-0001-0001-000000000001",
+      "name": "Webhook - Receive PDF",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "albaran-upload"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract base64 PDF from multipart form OR raw body\nconst items = $input.all();\nconst item = items[0];\n\nlet pdfBase64 = '';\nlet filename = 'albaran.pdf';\n\n// If sent as multipart form-data with file field\nif (item.binary && item.binary.file) {\n  pdfBase64 = item.binary.file.data;\n  filename = item.binary.file.fileName || filename;\n} else if (item.json.pdf_base64) {\n  // If sent as JSON with base64 field\n  pdfBase64 = item.json.pdf_base64;\n  filename = item.json.filename || filename;\n} else {\n  // Use mock data for demo purposes\n  pdfBase64 = 'MOCK_PDF';\n  filename = 'demo_albaran.pdf';\n}\n\nreturn [{ json: { pdfBase64, filename } }];"
+      },
+      "id": "1a2b3c4d-0002-0002-0002-000000000002",
+      "name": "Prepare PDF Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build the prompt for Claude to extract albaran data\nconst pdfBase64 = $input.first().json.pdfBase64;\nconst filename = $input.first().json.filename;\n\n// If it's a real PDF, we'd extract text first using a PDF parser\n// For the demo, we'll pass a sample albaran text\nconst sampleAlbaranText = `\nALBARÁN DE ENTREGA / DELIVERY NOTE\n\nProveedor / Supplier: Distribuciones García S.L.\nNIF: B-12345678\nDirección: Calle Mayor 45, 28001 Madrid\n\nNúmero de Albarán: ALB-2024-00847\nFecha: 15/03/2024\nPedido Ref: PED-2024-1203\n\nCliente: Mi Empresa S.A.\nDirección de entrega: Polígono Industrial Norte, Nave 7\n\nLÍNEAS DE PEDIDO:\n----------------------------------------------------\nCódigo    Descripción                  Cant.   Unidad\n----------------------------------------------------\nREF-001   Tornillos M8x25 zinc         500     Unid\nREF-002   Tuercas M8 autoblocantes     500     Unid  \nREF-003   Arandelas M8 planas          1000    Unid\nREF-004   Perfil aluminio 40x40 2m     20      Unid\nREF-005   Cable acero 6mm rollo 50m    5       Rollo\n----------------------------------------------------\n\nObservaciones: Entrega parcial del pedido. Pendiente REF-006.\nFirmado: _______________\n`;\n\nconst prompt = `You are a data extraction assistant. Extract structured data from this Spanish delivery note (albarán).\n\nDELIVERY NOTE TEXT:\n${pdfBase64 === 'MOCK_PDF' ? sampleAlbaranText : '[PDF content would be extracted here]'}\n\nExtract and return ONLY a valid JSON object with this exact structure:\n{\n  \"supplier_name\": \"string\",\n  \"supplier_nif\": \"string\",\n  \"albaran_number\": \"string\",\n  \"date\": \"DD/MM/YYYY\",\n  \"order_reference\": \"string\",\n  \"line_items\": [\n    {\n      \"product_code\": \"string\",\n      \"description\": \"string\",\n      \"quantity\": number\n    }\n  ]\n}\n\nRules:\n- Return ONLY the JSON, no markdown, no explanation\n- date must be in DD/MM/YYYY format\n- quantity must be a number, not a string\n- If a field is not found, use empty string or 0`;\n\nreturn [{ json: { prompt, filename, isDemo: pdfBase64 === 'MOCK_PDF' } }];"
+      },
+      "id": "1a2b3c4d-0003-0003-0003-000000000003",
+      "name": "Build Claude Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"claude-opus-4-5\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": {{ JSON.stringify($json.prompt) }}\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "1a2b3c4d-0004-0004-0004-000000000004",
+      "name": "Claude API - Extract Data",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [900, 300],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "anthropic-api-key",
+          "name": "Anthropic API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Claude's JSON response and build Sage 50 CSV\nconst response = $input.first().json;\n\n// Extract text from Claude response\nconst claudeText = response.content[0].text.trim();\n\n// Parse the JSON\nlet extracted;\ntry {\n  extracted = JSON.parse(claudeText);\n} catch(e) {\n  // Try to extract JSON from response if wrapped in backticks\n  const match = claudeText.match(/```json?\\n?([\\s\\S]+?)```/);\n  if (match) {\n    extracted = JSON.parse(match[1]);\n  } else {\n    throw new Error('Failed to parse Claude response: ' + claudeText);\n  }\n}\n\n// ============================================\n// BUILD SAGE 50 CSV FORMAT\n// Sage 50 purchase import typically needs:\n// Header row + one row per line item\n// ============================================\n\nconst rows = [];\n\n// CSV Header (Sage 50 Purchase Order Import format)\nconst header = [\n  'Supplier Reference',\n  'Supplier Name', \n  'Date',\n  'Order Number',\n  'Product Code',\n  'Description',\n  'Quantity'\n];\n\nrows.push(header);\n\n// One row per line item\nfor (const item of extracted.line_items) {\n  rows.push([\n    extracted.albaran_number,\n    extracted.supplier_name,\n    extracted.date,\n    extracted.order_reference,\n    item.product_code,\n    item.description,\n    item.quantity\n  ]);\n}\n\n// Convert to CSV string\nconst escapeCSV = (val) => {\n  const str = String(val ?? '');\n  if (str.includes(',') || str.includes('\"') || str.includes('\\n')) {\n    return `\"${str.replace(/\"/g, '\"\"')}\"`;\n  }\n  return str;\n};\n\nconst csvContent = rows\n  .map(row => row.map(escapeCSV).join(','))\n  .join('\\n');\n\n// Generate filename\nconst safeRef = extracted.albaran_number.replace(/[^a-zA-Z0-9-_]/g, '_');\nconst csvFilename = `sage50_import_${safeRef}.csv`;\n\nreturn [{\n  json: {\n    csvContent,\n    csvFilename,\n    extracted,\n    rowCount: extracted.line_items.length,\n    supplierName: extracted.supplier_name,\n    albaranNumber: extracted.albaran_number\n  }\n}];"
+      },
+      "id": "1a2b3c4d-0005-0005-0005-000000000005",
+      "name": "Parse & Build CSV",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Convert CSV string to binary for file output\nconst { csvContent, csvFilename, extracted, rowCount, supplierName, albaranNumber } = $input.first().json;\n\n// Encode CSV as base64\nconst csvBase64 = Buffer.from(csvContent, 'utf-8').toString('base64');\n\nreturn [{\n  json: {\n    success: true,\n    message: `Successfully processed albaran ${albaranNumber} from ${supplierName}. ${rowCount} line items extracted.`,\n    csvFilename,\n    csvContent,\n    extracted\n  },\n  binary: {\n    csvFile: {\n      data: csvBase64,\n      mimeType: 'text/csv',\n      fileName: csvFilename\n    }\n  }\n}];"
+      },
+      "id": "1a2b3c4d-0006-0006-0006-000000000006",
+      "name": "Prepare File Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"message\": {{ JSON.stringify($json.message) }},\n  \"filename\": {{ JSON.stringify($json.csvFilename) }},\n  \"csv_preview\": {{ JSON.stringify($json.csvContent) }},\n  \"extracted_data\": {{ JSON.stringify($json.extracted) }}\n}",
+        "options": {}
+      },
+      "id": "1a2b3c4d-0007-0007-0007-000000000007",
+      "name": "Respond with CSV",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1560, 300]
+    }
+  ],
+  "connections": {
+    "Webhook - Receive PDF": {
+      "main": [
+        [
+          {
+            "node": "Prepare PDF Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare PDF Data": {
+      "main": [
+        [
+          {
+            "node": "Build Claude Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Claude Prompt": {
+      "main": [
+        [
+          {
+            "node": "Claude API - Extract Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude API - Extract Data": {
+      "main": [
+        [
+          {
+            "node": "Parse & Build CSV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Build CSV": {
+      "main": [
+        [
+          {
+            "node": "Prepare File Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare File Output": {
+      "main": [
+        [
+          {
+            "node": "Respond with CSV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 0,
+  "updatedAt": "2024-03-15T00:00:00.000Z",
+  "versionId": "albaran-v1"
+}

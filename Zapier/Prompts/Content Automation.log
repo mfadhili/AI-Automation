@@ -1,0 +1,1972 @@
+
+
+---------------------------------------
+Automation Name
+AI Content Pipelines
+
+Zapier Prompt
+Build an AI content pipeline automation called "AI Content Pipelines" that activates the moment a new content brief is added to an Airtable content queue, uses OpenAI GPT-4o to research the topic by generating a structured SERP-style analysis and audience insight report, creates a detailed content brief in a Notion database, generates a full long-form draft in Google Docs using a multi-pass approach — outline first, then section-by-section expansion — runs an automated SEO optimisation pass including keyword density analysis, readability scoring, and meta description generation, scores the content against a configurable quality rubric, routes approved content to editorial review via Slack with an inline preview, handles revision requests by re-feeding feedback to OpenAI for targeted rewrites, and publishes finalised content back to Notion — multiplying content output without multiplying headcount.
+
+ZAPIER APPS TO USE:
+- OpenAI (send prompt — for research, outlining, drafting, SEO optimisation, quality scoring, and revision passes; using GPT-4o via the OpenAI Chat Completions API for all AI steps)
+- Notion (create page, update page, get page, query database — for content briefs, draft storage, and final publication)
+- Google Docs (create document, update document — the primary drafting workspace)
+- Airtable (get record, update record, find records, create record — content queue, status tracking, and content asset registry)
+- Slack (post to #content-ops, post to #editorial-review, DM to editor, send message with blocks — for review routing and approval workflows)
+- Google Sheets (content pipeline log, quality rubric config, brand voice config, topic queue overflow, pipeline digest summary)
+- Gmail (send draft-ready notification, send weekly pipeline digest)
+
+BUILD AS FIVE SEPARATE ZAPS. Airtable is the content queue and status tracker. Notion is the content knowledge base (briefs + published content). Google Docs is the drafting workspace. OpenAI powers all AI generation steps.
+
+---
+SHARED SETUP — AIRTABLE BASE REQUIRED:
+---
+Create an Airtable base named "AI Content Pipeline" with:
+
+Table: "Content Queue"
+Fields: Content ID (auto) | Title | Topic | Content Type (Blog Post/Landing Page/Email/Social/Case Study/Product Description) | Target Audience | Target Keywords (comma-separated) | Target Word Count | Tone (Informative/Conversational/Professional/Persuasive/Inspirational) | Brand Voice Notes | Competitor URLs (comma-separated) | Status (Briefed/Researching/Outlining/Drafting/Optimising/QA Review/Editorial Review/Revising/Approved/Published/Rejected) | Priority (High/Medium/Low) | Assignee | Target Publish Date | OpenAI Research Summary | Notion Brief URL | Google Doc URL | Quality Score (0-100) | SEO Score (0-100) | Revision Count | Revision Notes | Published URL | Submitted By | Created Date | Last Updated
+
+Table: "Brand Voice"
+Fields: Brand Name | Tone Descriptors | Words to Use | Words to Avoid | Style Rules | Example Headlines | Example Intros | Forbidden Topics | Target Reading Level | Notes
+
+Table: "Quality Rubric"
+Fields: Criterion | Weight % | Description | Good Score Indicators | Bad Score Indicators | Notes
+Pre-populate:
+"Relevance to Topic | 20 | Does content directly address the brief? | On-topic, focused, answers the search intent | Off-topic sections, topic drift | "
+"Accuracy & Depth | 20 | Is the content factually accurate and comprehensive? | Specific data points, expert-level depth | Vague claims, surface-level coverage | "
+"Structure & Flow | 15 | Is the content well-organised and easy to follow? | Clear H2/H3 hierarchy, logical flow, smooth transitions | Poor structure, abrupt section changes | "
+"Brand Voice | 15 | Does the content match the brand's voice and style? | Consistent tone, uses brand vocabulary | Tone mismatches, banned words present | "
+"SEO Optimisation | 15 | Is keyword usage natural and density appropriate? | Primary keyword in H1/first paragraph, natural density 1-2% | Keyword stuffing or complete absence | "
+"Readability | 10 | Is the content readable at the target level? | Short sentences, active voice, accessible vocabulary | Dense paragraphs, passive voice overuse | "
+"CTA & Value | 5 | Does the content include a clear value proposition and CTA? | Clear next step, compelling value | No CTA, unclear value | "
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED:
+---
+Create a workbook named "Content Pipeline Engine" with:
+
+1. "Pipeline Log" — one row per content piece, updated by all Zaps
+   Columns: Content ID | Title | Status | Content Type | Quality Score | SEO Score | Revision Count | Research Time (s) | Draft Time (s) | Optimise Time (s) | Total Time (s) | Notion Brief URL | Google Doc URL | Published URL | Created | Last Updated | Notes
+
+2. "Brand Voice Config" — global brand voice rules (mirrors Airtable Brand Voice table)
+   Columns: Config Key | Config Value | Notes
+   Pre-populate: tone, words_to_use, words_to_avoid, style_rules, forbidden_topics, target_reading_level
+
+3. "Pipeline Digest Summary" — weekly summary
+   Columns: Week Of | Pieces Briefed | Pieces Drafted | Pieces Approved | Pieces Published | Pieces Rejected | Avg Quality Score | Avg SEO Score | Avg Revision Count | Total Words Generated | Avg Time Per Piece (min) | Notes
+
+===============================================================
+ZAP 1 — CONTENT BRIEF INTAKE & RESEARCH TRIGGER
+Trigger: Airtable "New Record" in "Content Queue" table where Status = "Briefed"
+===============================================================
+
+PURPOSE: Capture every new content brief the moment it enters the queue, validate all required fields, load brand voice rules, trigger an OpenAI research pass to generate a structured topic analysis and audience insight brief, store the research in Airtable and Notion, and advance the record status to "Researching" — setting up the perfect foundation for the draft.
+
+ZAP 1 · STEP 1 — Load content brief from Airtable trigger:
+Extract: content_id, title, topic, content_type, target_audience, target_keywords (split to array), target_word_count, tone, brand_voice_notes, competitor_urls (split to array), priority, assignee, target_publish_date
+
+ZAP 1 · STEP 2 — Validate required fields (Code + Filter):
+const errors = [];
+if (!title) errors.push("Missing title");
+if (!topic) errors.push("Missing topic");
+if (!content_type) errors.push("Missing content type");
+if (!target_keywords || target_keywords.length === 0) errors.push("Missing target keywords");
+const is_valid = errors.length === 0;
+return { is_valid, validation_errors: errors.join(", ") };
+- Zapier Filter: if !is_valid → Airtable "Update Record": Status = "Rejected", Notes = "Validation failed: " + validation_errors → Slack post to #content-ops: "Brief rejected: [title] | Errors: [validation_errors]" → stop
+
+ZAP 1 · STEP 3 — Load brand voice config (Google Sheets "Brand Voice Config"):
+- Google Sheets "Get Many Rows" from "Brand Voice Config"
+- Parse into key-value object: tone_descriptors, words_to_use, words_to_avoid, style_rules, forbidden_topics, target_reading_level
+
+ZAP 1 · STEP 4 — OpenAI research pass (OpenAI "Send Prompt"):
+- OpenAI Chat Completions:
+  Model: gpt-4o
+  System message: "You are an expert content strategist and SEO researcher. You produce structured, actionable research briefs that writers use to create high-performing content. Always respond in valid JSON."
+  User message:
+  "Generate a comprehensive research brief for the following content piece. Return ONLY valid JSON with no markdown fences.
+
+  CONTENT DETAILS:
+  Title: [title]
+  Topic: [topic]
+  Content Type: [content_type]
+  Target Audience: [target_audience]
+  Primary Keywords: [target_keywords.join(', ')]
+  Tone: [tone]
+  [competitor_urls.length > 0 ? 'Competitor URLs to consider: ' + competitor_urls.join(', ') : '']
+
+  Return JSON with this exact structure:
+  {
+    'search_intent': 'string — primary search intent (informational/transactional/navigational/commercial)',
+    'audience_pain_points': ['string array — 5 specific pain points this audience has'],
+    'audience_goals': ['string array — 3 goals this audience wants to achieve'],
+    'key_questions_to_answer': ['string array — 8 questions the content must answer'],
+    'recommended_structure': ['string array — ordered list of suggested H2 sections'],
+    'semantic_keywords': ['string array — 12 related terms and LSI keywords to include'],
+    'unique_angle': 'string — what unique perspective or angle will make this content stand out',
+    'key_statistics': ['string array — 5 types of statistics or data points to find and include'],
+    'competitor_gaps': ['string array — 3 content gaps based on typical competitor coverage'],
+    'word_count_recommendation': 'integer — recommended word count for this topic and intent',
+    'meta_description_angle': 'string — suggested angle for the meta description'
+  }"
+- Parse JSON response: extract all fields
+- Store: research_json = full parsed response
+
+ZAP 1 · STEP 5 — Create Notion brief page:
+- Notion HTTP POST to create page in your content briefs database:
+  https://api.notion.com/v1/pages
+  Authorization: Bearer [Notion integration token]
+  Notion-Version: 2022-06-28
+  Body:
+  {
+    "parent": { "database_id": "[notion_briefs_database_id — store as constant]" },
+    "properties": {
+      "Name": { "title": [{ "text": { "content": "[title]" } }] },
+      "Status": { "select": { "name": "Research Complete" } },
+      "Content Type": { "select": { "name": "[content_type]" } },
+      "Tone": { "select": { "name": "[tone]" } },
+      "Target Keywords": { "rich_text": [{ "text": { "content": "[target_keywords.join(', ')]" } }] },
+      "Content ID": { "rich_text": [{ "text": { "content": "[content_id]" } }] }
+    },
+    "children": [
+      { "object": "block", "type": "heading_1", "heading_1": { "rich_text": [{ "text": { "content": "Content Brief: " + title } }] } },
+      { "object": "block", "type": "heading_2", "heading_2": { "rich_text": [{ "text": { "content": "Search Intent & Audience" } }] } },
+      { "object": "block", "type": "paragraph", "paragraph": { "rich_text": [{ "text": { "content": "Search Intent: " + research.search_intent } }] } },
+      { "object": "block", "type": "heading_3", "heading_3": { "rich_text": [{ "text": { "content": "Audience Pain Points" } }] } },
+      ...one bulleted_list_item block per pain point...
+      { "object": "block", "type": "heading_2", "heading_2": { "rich_text": [{ "text": { "content": "Content Structure" } }] } },
+      ...one bulleted_list_item block per recommended H2 section...
+      { "object": "block", "type": "heading_2", "heading_2": { "rich_text": [{ "text": { "content": "Key Questions to Answer" } }] } },
+      ...one bulleted_list_item per question...
+      { "object": "block", "type": "heading_2", "heading_2": { "rich_text": [{ "text": { "content": "Semantic Keywords" } }] } },
+      { "object": "block", "type": "paragraph", "paragraph": { "rich_text": [{ "text": { "content": research.semantic_keywords.join(', ') } }] } },
+      { "object": "block", "type": "heading_2", "heading_2": { "rich_text": [{ "text": { "content": "Unique Angle" } }] } },
+      { "object": "block", "type": "paragraph", "paragraph": { "rich_text": [{ "text": { "content": research.unique_angle } }] } }
+    ]
+  }
+- Store: notion_brief_id, notion_brief_url
+
+ZAP 1 · STEP 6 — Update Airtable and pipeline log:
+- Airtable "Update Record" in "Content Queue" (find by Content ID):
+  Status = "Researching", OpenAI Research Summary = research.unique_angle + " | Key questions: " + research.key_questions_to_answer.slice(0,3).join("; "), Notion Brief URL = notion_brief_url
+- Google Sheets "Create Row" in "Pipeline Log": Content ID, Title, Status = "Researching", Content Type, Created = today ISO
+- Post to Slack #content-ops: "Research complete: *[title]* | Type: [content_type] | Intent: [research.search_intent] | Recommended structure: [research.recommended_structure.length] sections | Brief: [notion_brief_url] | Drafting now..."
+
+===============================================================
+ZAP 2 — AI OUTLINE & MULTI-PASS DRAFT GENERATION
+Trigger: Airtable "Record Updated" in "Content Queue" where Status changes to "Researching"
+===============================================================
+
+PURPOSE: Use the research brief to generate a detailed outline, then expand each section individually in separate OpenAI calls for richer, more coherent output, assemble the full draft, create the Google Doc, populate it with structured content including H2/H3 hierarchy, and advance to optimisation.
+
+ZAP 2 · STEP 1 — Load enriched content brief:
+- Airtable "Get Record" in "Content Queue" using content_id
+- Extract all fields including research_summary, target_keywords, tone, target_word_count, brand_voice_notes
+- Retrieve research JSON from Notion brief page (HTTP GET to Notion API for the page content to get the full structured research)
+
+ZAP 2 · STEP 2 — Load brand voice rules and build system prompt (Code — JavaScript):
+- Google Sheets "Get Many Rows" from "Brand Voice Config"
+const brand = JSON.parse(brand_voice_json);
+const system_prompt = `You are an expert content writer specialising in ${content_type} content.
+
+BRAND VOICE RULES (follow strictly):
+- Tone: ${tone} — ${brand.tone_descriptors}
+- Words to USE: ${brand.words_to_use}
+- Words to AVOID: ${brand.words_to_avoid}
+- Style rules: ${brand.style_rules}
+- Reading level: ${brand.target_reading_level}
+- NEVER mention: ${brand.forbidden_topics}
+${brand_voice_notes ? '- Additional brand notes: ' + brand_voice_notes : ''}
+
+CONTENT REQUIREMENTS:
+- Primary keyword: ${target_keywords[0]}
+- Include naturally: ${research_semantic_keywords}
+- Target length: ${target_word_count} words
+- Answer these questions: ${research_key_questions.join('; ')}`;
+
+return { system_prompt, primary_keyword: target_keywords[0] };
+
+ZAP 2 · STEP 3 — OpenAI outline generation:
+- OpenAI Chat Completions (model: gpt-4o):
+  System: system_prompt
+  User:
+  "Create a detailed content outline for: '[title]'
+
+  Research context:
+  - Search intent: [research.search_intent]
+  - Unique angle: [research.unique_angle]
+  - Recommended structure: [research.recommended_structure.join(', ')]
+
+  Return ONLY valid JSON (no markdown fences):
+  {
+    'h1': 'string — compelling H1 title optimised for SEO and click-through',
+    'meta_description': 'string — 150-160 character meta description with primary keyword',
+    'intro_hook': 'string — 2-3 compelling opening sentences to hook the reader',
+    'sections': [
+      {
+        'h2': 'string — H2 section title',
+        'purpose': 'string — what this section must accomplish',
+        'key_points': ['string array — 3-5 key points to cover'],
+        'estimated_words': 'integer'
+      }
+    ],
+    'conclusion_approach': 'string — how to conclude and what CTA to include',
+    'faq_questions': ['string array — 4 FAQ questions to include at the end']
+  }"
+- Parse JSON response: extract h1, meta_description, intro_hook, sections array, conclusion_approach, faq_questions
+
+ZAP 2 · STEP 4 — Multi-pass section drafting (OpenAI — one call per section):
+For each section in outline.sections (Zapier Looping — cap at 10 sections):
+  - OpenAI Chat Completions (model: gpt-4o):
+    System: system_prompt
+    User:
+    "Write the complete content for this section. This is section [index+1] of [total_sections] in an article titled '[h1]'.
+
+    SECTION: [section.h2]
+    PURPOSE: [section.purpose]
+    KEY POINTS TO COVER: [section.key_points.join(', ')]
+    TARGET LENGTH: ~[section.estimated_words] words
+
+    CONTEXT:
+    - The article covers: [unique_angle]
+    - Previous section (if any): [previous_section_h2]
+    - Primary keyword to use naturally: [primary_keyword]
+    - Include at least 2 of these semantic keywords: [semantic_keywords]
+
+    Write the H2 heading followed by the full section content. Use H3 subheadings where appropriate. Write in flowing paragraphs — avoid bullet point overuse. Maintain the brand voice throughout."
+  - Store section_content for assembly
+
+ZAP 2 · STEP 5 — Draft FAQ and conclusion sections:
+- OpenAI Chat Completions for FAQ (model: gpt-4o):
+  User: "Write a well-structured FAQ section for the article '[h1]'. Include these questions and provide thorough, accurate answers:\n[faq_questions.join('\n')]\nFormat with H3 for each question. Write 50-100 words per answer."
+- OpenAI Chat Completions for conclusion (model: gpt-4o):
+  User: "Write a compelling conclusion for the article '[h1]'. Approach: [conclusion_approach]. Summarise the key takeaways, reinforce the primary keyword '[primary_keyword]' naturally, and end with a clear, specific call-to-action. Target 150-200 words."
+
+ZAP 2 · STEP 6 — Assemble full draft (Code — JavaScript):
+const sections_content = JSON.parse(sections_array_json);
+const full_draft = [
+  "# " + h1,
+  "",
+  intro_hook,
+  "",
+  ...sections_content.map(s => s.content),
+  "",
+  "## Frequently Asked Questions",
+  faq_content,
+  "",
+  "## Conclusion",
+  conclusion_content
+].join("\n\n");
+
+const word_count = full_draft.split(/\s+/).filter(Boolean).length;
+const draft_timestamp = new Date().toISOString();
+return { full_draft, word_count, draft_timestamp };
+
+ZAP 2 · STEP 7 — Create Google Doc with full draft:
+- Google Docs "Create Document":
+  Title: "[h1] — DRAFT — [today date]"
+  Body: full_draft (Note: Google Docs "Create Document" via Zapier creates the doc with a title; populate body using the Google Docs API batchUpdate with insertText operations, or use Zapier's native Google Docs action if it supports body population)
+- If using Google Docs API HTTP POST:
+  https://docs.googleapis.com/v1/documents/[new_doc_id]:batchUpdate
+  Body with insertText request to add full_draft at index 1 (after the title)
+- Store: gdoc_id, gdoc_url
+
+ZAP 2 · STEP 8 — Update Notion brief with draft link and update Airtable:
+- Notion HTTP PATCH to update the brief page — add a "Draft" section with the Google Doc URL:
+  Append block to notion_brief_id: { "heading_2": "Draft Document" } and { "paragraph": gdoc_url }
+- Airtable "Update Record": Status = "Drafting", Google Doc URL = gdoc_url
+- Google Sheets "Update Row" in "Pipeline Log": Status = "Drafting", Google Doc URL = gdoc_url, Draft Time = elapsed seconds
+- Post to Slack #content-ops: "Draft complete: *[title]* | [word_count] words across [sections_content.length + 2] sections | Doc: [gdoc_url] | Optimising now..."
+
+===============================================================
+ZAP 3 — SEO OPTIMISATION & QUALITY SCORING
+Trigger: Airtable "Record Updated" in "Content Queue" where Status changes to "Drafting"
+===============================================================
+
+PURPOSE: Run the completed draft through a multi-axis SEO and quality analysis using OpenAI — checking keyword density, readability, structure completeness, brand voice adherence, and content depth — generate an overall quality score against the configurable rubric, flag specific improvement areas, produce an optimised version with addressed issues, and route to editorial review.
+
+ZAP 3 · STEP 1 — Load draft content and quality rubric:
+- Airtable "Get Record" for content_id: extract all fields including gdoc_url, target_keywords, target_word_count, tone
+- Google Sheets "Get Many Rows" from "Quality Rubric Config" (the Airtable Quality Rubric table data or a mirrored Google Sheets tab)
+- Google Docs HTTP GET (or Google Docs "Get Document"): retrieve the full draft text from gdoc_id
+  If using Google Docs API: GET https://docs.googleapis.com/v1/documents/[gdoc_id]
+  Parse the document body to extract plain text: iterate through document.body.content, collect paragraph text
+
+ZAP 3 · STEP 2 — OpenAI SEO analysis pass (model: gpt-4o):
+- OpenAI Chat Completions:
+  System: "You are an expert SEO analyst and content quality auditor. You produce precise, actionable analysis in valid JSON."
+  User:
+  "Analyse the following content for SEO performance and quality. Return ONLY valid JSON.
+
+  CONTENT TO ANALYSE:
+  [full_draft — first 6000 characters if very long]
+
+  EVALUATION CRITERIA:
+  Primary keyword: [primary_keyword]
+  Target keywords: [target_keywords.join(', ')]
+  Target word count: [target_word_count]
+  Actual word count: [word_count]
+  Content type: [content_type]
+  Tone: [tone]
+
+  Return JSON:
+  {
+    'keyword_analysis': {
+      'primary_keyword_count': integer,
+      'primary_keyword_density_pct': float,
+      'primary_in_h1': boolean,
+      'primary_in_first_paragraph': boolean,
+      'primary_in_meta': boolean,
+      'secondary_keywords_present': ['list of secondary keywords found'],
+      'missing_keywords': ['list of target keywords not found']
+    },
+    'readability': {
+      'estimated_reading_level': 'string (e.g. Grade 8)',
+      'avg_sentence_length_words': float,
+      'passive_voice_instances': integer,
+      'readability_score': integer (0-100, higher is better),
+      'issues': ['list of readability issues']
+    },
+    'structure': {
+      'h2_count': integer,
+      'h3_count': integer,
+      'has_intro': boolean,
+      'has_conclusion': boolean,
+      'has_faq': boolean,
+      'structure_score': integer (0-100)
+    },
+    'content_depth': {
+      'covers_search_intent': boolean,
+      'includes_specific_data': boolean,
+      'actionable_advice': boolean,
+      'depth_score': integer (0-100)
+    },
+    'brand_voice': {
+      'tone_consistent': boolean,
+      'banned_words_found': ['list of any banned words detected'],
+      'voice_score': integer (0-100)
+    },
+    'improvements_needed': ['prioritised list of specific improvements to make'],
+    'strengths': ['list of content strengths to preserve'],
+    'overall_seo_score': integer (0-100)
+  }"
+- Parse JSON response
+
+ZAP 3 · STEP 3 — Calculate quality score against rubric (Code — JavaScript):
+const rubric = JSON.parse(rubric_json);
+const seo_analysis = JSON.parse(seo_analysis_json);
+let total_score = 0;
+
+// Map rubric criteria to analysis dimensions
+const scores = {
+  "Relevance to Topic": seo_analysis.content_depth.covers_search_intent ? 85 : 50,
+  "Accuracy & Depth": seo_analysis.content_depth.depth_score,
+  "Structure & Flow": seo_analysis.structure.structure_score,
+  "Brand Voice": seo_analysis.brand_voice.voice_score,
+  "SEO Optimisation": seo_analysis.overall_seo_score,
+  "Readability": seo_analysis.readability.readability_score,
+  "CTA & Value": seo_analysis.content_depth.actionable_advice ? 80 : 40
+};
+
+rubric.forEach(criterion => {
+  const criterion_name = criterion.fields["Criterion"];
+  const weight = parseFloat(criterion.fields["Weight %"]) / 100;
+  const score = scores[criterion_name] || 50;
+  total_score += score * weight;
+});
+
+const quality_score = Math.round(total_score);
+const quality_tier = quality_score >= 80 ? "Approved" : quality_score >= 65 ? "Needs Minor Revision" : "Needs Major Revision";
+const requires_revision = quality_score < 80;
+
+return { quality_score, quality_tier, requires_revision, scores_json: JSON.stringify(scores) };
+
+ZAP 3 · STEP 4 — OpenAI optimisation pass — rewrite problem areas:
+- Zapier Filter: only run optimisation if improvements_needed.length > 0 OR keyword_density < 0.8 OR keyword_density > 2.5
+- OpenAI Chat Completions (model: gpt-4o):
+  System: system_prompt (brand voice system prompt from Zap 2)
+  User:
+  "You are editing a draft article. Apply ONLY the following specific improvements — do not rewrite sections that don't need changes. Preserve all strengths.
+
+  CURRENT DRAFT:
+  [full_draft]
+
+  IMPROVEMENTS TO MAKE:
+  [seo_analysis.improvements_needed.join('\n')]
+
+  KEYWORD REQUIREMENTS:
+  - Primary keyword '[primary_keyword]' density should be 1.0-1.8% — current is [primary_keyword_density_pct]%
+  - Add these missing keywords naturally: [missing_keywords.join(', ')]
+
+  READABILITY FIXES:
+  [seo_analysis.readability.issues.join('\n')]
+
+  Return the complete optimised article. Preserve all headings and structure. Only change what's listed above."
+- Store: optimised_draft
+
+ZAP 3 · STEP 5 — Update Google Doc with optimised content:
+- Google Docs API HTTP POST batchUpdate:
+  First: clear existing body content (deleteContentRange to remove old text)
+  Then: insertText to add optimised_draft at index 1
+  Update document title to: "[h1] — OPTIMISED — [today date]"
+- Alternatively if using Zapier native: use "Append Text to Document" for the changes summary
+
+ZAP 3 · STEP 6 — Update all records with quality scores:
+- Airtable "Update Record": Status = "QA Review", Quality Score = quality_score, SEO Score = seo_analysis.overall_seo_score
+- Google Sheets "Update Row" in "Pipeline Log": Quality Score = quality_score, SEO Score = seo_analysis.overall_seo_score, Optimise Time = elapsed seconds, Status = "QA Review"
+- Update Notion brief page: append Quality Score block and SEO analysis summary
+
+===============================================================
+ZAP 4 — EDITORIAL REVIEW ROUTING & REVISION HANDLING
+Trigger: Airtable "Record Updated" in "Content Queue" where Status changes to "QA Review"
+===============================================================
+
+PURPOSE: Route content to editorial review via Slack with a rich inline preview, handle editorial approval and rejection signals, re-feed revision requests to OpenAI for targeted rewrites, track revision cycles, and advance approved content toward publication — completing the human-in-the-loop editorial step.
+
+ZAP 4 · STEP 1 — Load full content record and build review message:
+- Airtable "Get Record": all fields including title, content_type, quality_score, seo_score, gdoc_url, notion_brief_url, revision_count, assignee, target_publish_date
+- Load seo_analysis from Airtable or Notion (stored as a property or note)
+
+ZAP 4 · STEP 2 — Build Slack rich review message (Code — JavaScript):
+const score_emoji = quality_score >= 80 ? "✅" : quality_score >= 65 ? "🟡" : "🔴";
+const tier_label = quality_score >= 80 ? "Ready to Publish" : quality_score >= 65 ? "Minor Revisions" : "Major Revisions";
+
+const slack_blocks = [
+  { "type": "header", "text": { "type": "plain_text", "text": "📝 Content Ready for Editorial Review" } },
+  { "type": "section", "fields": [
+    { "type": "mrkdwn", "text": "*Title:*\n" + title },
+    { "type": "mrkdwn", "text": "*Type:*\n" + content_type },
+    { "type": "mrkdwn", "text": "*Quality Score:*\n" + score_emoji + " " + quality_score + "/100 — " + tier_label },
+    { "type": "mrkdwn", "text": "*SEO Score:*\n" + seo_score + "/100" },
+    { "type": "mrkdwn", "text": "*Revision #:*\n" + (parseInt(revision_count) + 1) },
+    { "type": "mrkdwn", "text": "*Target Publish:*\n" + target_publish_date }
+  ]},
+  { "type": "section", "text": { "type": "mrkdwn", "text": "*Content Summary (first 300 chars):*\n_" + gdoc_intro_preview.substring(0,300) + "..._" } },
+  { "type": "actions", "elements": [
+    { "type": "button", "text": { "type": "plain_text", "text": "📄 Open Draft" }, "url": gdoc_url, "style": "primary" },
+    { "type": "button", "text": { "type": "plain_text", "text": "📋 View Brief" }, "url": notion_brief_url }
+  ]},
+  { "type": "section", "text": { "type": "mrkdwn", "text": "Reply *APPROVE [Content ID]* or *REVISE [Content ID]: [your feedback]* in this thread to action." } }
+];
+
+return { slack_blocks_json: JSON.stringify(slack_blocks), tier_label };
+
+ZAP 4 · STEP 3 — Post to Slack #editorial-review:
+- Slack "Post Message" to #editorial-review with blocks = slack_blocks_json
+- If quality_score >= 80: also DM to assignee_slack_id: "Your draft *[title]* is ready for editorial review — quality score [quality_score]/100. Review in #editorial-review."
+- If quality_score < 65: DM to editor_slack_id (store as constant): "Low-scoring draft needs attention: *[title]* | Score: [quality_score]/100. Check #editorial-review."
+
+ZAP 4 · STEP 4 — Handle editorial decision (two sub-versions):
+
+Version A — APPROVE signal detected:
+Trigger: Airtable "Record Updated" where Status changes to "Approved" (set by editor manually in Airtable after reviewing Slack)
+  - Airtable "Update Record": Status = "Approved"
+  - Slack post to #content-ops: "✅ Approved: *[title]* | Score: [quality_score]/100 | Moving to publication"
+  - Post to #editorial-review thread: "✅ [title] approved — publishing to Notion"
+  - Proceed to Zap 5
+
+Version B — REVISE signal detected:
+Trigger: Airtable "Record Updated" where Status changes to "Revising" AND Revision Notes is populated
+  - Load: revision_notes from Airtable, full_draft from Google Doc
+  - OpenAI Chat Completions (model: gpt-4o):
+    System: system_prompt (brand voice)
+    User:
+    "You are revising a content draft based on editorial feedback. Apply ONLY the requested changes — preserve everything else.
+
+    DRAFT TO REVISE:
+    [full_draft]
+
+    EDITORIAL FEEDBACK:
+    [revision_notes]
+
+    Return the complete revised article with all feedback addressed. Explain the key changes made in 2-3 sentences at the very top, prefixed with 'REVISION NOTES: ' — then the full article."
+  - Extract revision_notes_summary (first line starting with "REVISION NOTES:") and revised_draft (everything after)
+  - Update Google Doc with revised_draft
+  - Airtable "Update Record": Status = "QA Review", Revision Count += 1, Revision Notes = ""
+    (Re-enter QA Review → triggers Zap 3 again for re-scoring)
+  - Slack DM to assignee: "Revision complete for *[title]* | Notes: [revision_notes_summary] | Back in QA Review for re-scoring."
+  - If revision_count >= 3: Slack post to #content-ops: "⚠️ [title] on revision [revision_count] — may need human editorial pass. Check quality rubric alignment."
+
+===============================================================
+ZAP 5 — NOTION PUBLICATION & PIPELINE DIGEST
+Trigger: Airtable "Record Updated" in "Content Queue" where Status changes to "Approved"
+===============================================================
+
+PURPOSE: Publish the approved content to the Notion content library as a fully structured page, update the Google Doc title to mark it as final, generate a publication summary, update all tracking records, notify the team, and deliver a weekly pipeline performance digest every Monday.
+
+ZAP 5 · STEP 1 — Load approved content and retrieve final draft:
+- Airtable "Get Record": all fields
+- Google Docs HTTP GET: retrieve final optimised content from gdoc_id
+- Parse document text for publication
+
+ZAP 5 · STEP 2 — Create Notion publication page:
+- Notion HTTP POST to create page in the published content database:
+  https://api.notion.com/v1/pages
+  Body:
+  {
+    "parent": { "database_id": "[notion_published_database_id — constant]" },
+    "properties": {
+      "Name": { "title": [{ "text": { "content": "[h1]" } }] },
+      "Status": { "select": { "name": "Published" } },
+      "Content Type": { "select": { "name": "[content_type]" } },
+      "Quality Score": { "number": [quality_score] },
+      "SEO Score": { "number": [seo_score] },
+      "Keywords": { "rich_text": [{ "text": { "content": "[target_keywords.join(', ')]" } }] },
+      "Google Doc": { "url": "[gdoc_url]" },
+      "Meta Description": { "rich_text": [{ "text": { "content": "[meta_description]" } }] },
+      "Published Date": { "date": { "start": "[today_iso]" } },
+      "Content ID": { "rich_text": [{ "text": { "content": "[content_id]" } }] }
+    },
+    "children": [
+      { "object":"block","type":"callout","callout": { "icon":{"type":"emoji","emoji":"📊"}, "rich_text":[{"text":{"content":"Quality: "+quality_score+"/100 | SEO: "+seo_score+"/100 | Words: "+word_count+" | Revisions: "+revision_count}}] } },
+      { "object":"block","type":"heading_1","heading_1":{"rich_text":[{"text":{"content":h1}}]} },
+      { "object":"block","type":"paragraph","paragraph":{"rich_text":[{"text":{"content":"[meta_description]","annotations":{"italic":true}}}]} },
+      ...parse full_draft into Notion blocks (H2 → heading_2, H3 → heading_3, paragraphs → paragraph blocks)...
+    ]
+  }
+- Store: notion_published_id, notion_published_url
+
+ZAP 5 · STEP 3 — Finalise Google Doc:
+- Google Docs API batchUpdate: rename document to "[h1] — FINAL — Published [today_iso]"
+- Google Docs API: add a "PUBLISHED" watermark at the top — insert a styled paragraph "✅ PUBLISHED TO NOTION: [notion_published_url] on [today_iso]" at document index 1
+
+ZAP 5 · STEP 4 — Update all tracking systems:
+- Airtable "Update Record": Status = "Published", Published URL = notion_published_url, Last Updated = today ISO
+- Google Sheets "Update Row" in "Pipeline Log": Status = "Published", Published URL = notion_published_url, Total Time = total_elapsed_seconds, Last Updated = today ISO
+- Update Notion brief page: append "Published" status block with link to the published page
+
+ZAP 5 · STEP 5 — Announce publication:
+- Slack post to #content-ops:
+  "🎉 *Published: [title]*
+  Type: [content_type] | Quality: [quality_score]/100 | SEO: [seo_score]/100
+  Words: [word_count] | Revisions: [revision_count] | Time: [Math.round(total_elapsed_seconds/60)] minutes total
+  📝 Notion: [notion_published_url]
+  📄 Google Doc (final): [gdoc_url]"
+
+ZAP 5 · STEP 6 — Weekly pipeline digest (runs every Monday 8:00 AM):
+- Schedule trigger (every Monday): load last 7 days from "Pipeline Log"
+- Code step to calculate:
+const pieces = JSON.parse(pipeline_log_json);
+const sevenDaysAgo = new Date(Date.now() - 7*86400000);
+const this_week = pieces.filter(p => new Date(p.fields["Created"]) >= sevenDaysAgo);
+const published = this_week.filter(p => p.fields["Status"] === "Published");
+const in_progress = this_week.filter(p => !["Published","Rejected"].includes(p.fields["Status"]));
+const rejected = this_week.filter(p => p.fields["Status"] === "Rejected");
+const avg_quality = published.length > 0 ? Math.round(published.reduce((s,p)=>s+parseInt(p.fields["Quality Score"]||0),0)/published.length) : 0;
+const avg_seo = published.length > 0 ? Math.round(published.reduce((s,p)=>s+parseInt(p.fields["SEO Score"]||0),0)/published.length) : 0;
+const avg_revisions = this_week.length > 0 ? (this_week.reduce((s,p)=>s+parseInt(p.fields["Revision Count"]||0),0)/this_week.length).toFixed(1) : 0;
+const total_words = published.reduce((s,p)=>s+parseInt(p.fields["Word Count"]||0),0);
+const by_type = {};
+this_week.forEach(p=>{const t=p.fields["Content Type"]||"Unknown";by_type[t]=(by_type[t]||0)+1;});
+return { published_count: published.length, in_progress_count: in_progress.length, rejected_count: rejected.length, avg_quality, avg_seo, avg_revisions, total_words, by_type_str: Object.entries(by_type).map(([k,v])=>k+": "+v).join(" | ") };
+
+- Slack post to #content-ops:
+  "*Weekly AI Content Pipeline Report*
+  ─────────────────────────────
+  Published: [published_count] pieces | In progress: [in_progress_count] | Rejected: [rejected_count]
+  Total words generated: [total_words.toLocaleString()]
+  Avg quality score: [avg_quality]/100 | Avg SEO score: [avg_seo]/100
+  Avg revisions per piece: [avg_revisions]
+  By content type: [by_type_str]"
+
+- Google Sheets "Create Row" in "Pipeline Digest Summary": all weekly metrics
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every OpenAI API call, check for a valid response with content in the message; if response is empty, truncated, or throws a timeout error (OpenAI API can take 15-30 seconds for long prompts) → Zapier Delay 10 seconds and retry once; if second attempt fails → set Airtable Status = "Failed — AI Error", post to Slack #content-ops: "OpenAI call failed for [title] at [Zap Name]. Manual retry required." → stop Zap
+- After every OpenAI call that expects JSON response: wrap JSON.parse() in try-catch; if JSON.parse fails (OpenAI occasionally returns markdown fences around JSON despite instructions) → strip any backtick fences and try again: const cleaned = response.replace(/```json/g,"").replace(/```/g,"").trim(); JSON.parse(cleaned); if still fails → log raw response to Airtable Notes and Slack alert
+- After every Notion API call, check HTTP status; if 400 → "Notion property mismatch — check database property names match exactly"; if 401 → "Notion integration token expired — refresh required"; if 409 (conflict) → wait 2 seconds and retry
+- After every Google Docs API call, confirm document ID is returned; if empty → log to Pipeline Log Notes and continue (email-body-only fallback for the draft)
+- Airtable Status field is the state machine controlling all Zap triggers. If a Zap fails mid-run after updating Status, the downstream Zap may fire with incomplete data. Add a "Data Ready" boolean field in Airtable that is only set to true after ALL data for that stage is written — use this as the actual Zapier trigger condition, not Status alone
+- Brand voice compliance: the system_prompt containing brand voice rules is rebuilt fresh in every OpenAI call (Zap 2 Step 2) rather than passed between Zaps — this prevents stale brand voice rules from applying to new content if the Brand Voice Config is updated between pipeline stages
+- Revision loop limit: if revision_count reaches 3 (checked in Zap 4 Step 4), post a human intervention alert rather than automatically re-queuing another AI revision. Infinite revision loops waste tokens and indicate a deeper brief quality issue
+- Token length management: GPT-4o has a 128k context window. The full draft for a 2000-word article is approximately 3000 tokens. Always include only the relevant draft excerpt in the prompt (e.g. first 6000 characters for the analysis pass) to control costs and response times
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the content operations owner's email address
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Publishing Workflows
+
+Zapier Prompt
+Build a publishing workflows automation called "Publishing Workflows" that activates the moment a content piece is marked ready for review in a Notion content database, routes the piece to the correct reviewer based on content type and team assignment, enforces a configurable approval gate — sending reminder nudges for overdue reviews — advances approved content through a pre-publish checklist (SEO fields, featured image, meta description, categories, tags), publishes simultaneously to WordPress and Webflow CMS using the correct template and category mapping per platform, schedules platform-specific social promotion posts in Buffer with auto-adapted copy, archives a timestamped final version to Google Drive, and delivers a daily publishing digest — collapsing a 2-day manual process into a fully automated 20-minute flow.
+
+ZAPIER APPS TO USE:
+- WordPress (create post, update post, get post — via WordPress REST API v2 HTTP calls with Application Password auth)
+- Webflow (create CMS item, publish CMS item, update CMS item — via Webflow Data API v2 HTTP calls)
+- Notion (get page, update page, query database, create page — via Notion API v1)
+- Buffer (create update/post — via Buffer API v1 HTTP calls; schedule social posts for LinkedIn, Twitter/X, Facebook)
+- Google Drive (create folder, copy file, upload file, move file — for archiving published content)
+- Google Sheets (publishing master log, content config, reviewer directory, platform mapping, pre-publish checklist config, revision log, digest summary)
+- Slack (post to #publishing-ops, post to #content-review, DM to reviewer, DM to editor)
+- Gmail (send review request, send approval confirmation, send revision request, send weekly digest)
+
+BUILD AS FIVE SEPARATE ZAPS. Notion is the content source of truth and approval workflow hub. Google Sheets is the publishing orchestration layer, config store, and audit log. WordPress and Webflow are the target publishing platforms. Buffer handles all social scheduling downstream of publication.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Publishing Workflow Engine" with the following tabs:
+
+1. "Publishing Master Log" — one row per content piece, updated by all Zaps
+   Columns: Publish ID | Notion Page ID | Content Title | Content Type (Blog Post/Landing Page/Case Study/Product Page/News/Tutorial) | Author | Reviewer | Assigned Editor | Status (Submitted/In Review/Changes Requested/Approved/Pre-Publish Check/Publishing/Published/Failed/Archived) | Submitted At | Review Requested At | Review Due At | Approved At | Published At | WordPress Post ID | WordPress URL | Webflow Item ID | Webflow URL | Buffer Update IDs | Drive Archive URL | Revision Count | Revision Notes | Featured Image URL | Meta Description | Target Keywords | Categories | Tags | Publish To WordPress (Y/N) | Publish To Webflow (Y/N) | Schedule Social (Y/N) | Notes
+
+2. "Reviewer Directory" — maps content type and author to assigned reviewer
+   Columns: Content Type | Author Email | Reviewer Name | Reviewer Email | Reviewer Slack ID | Reviewer Gmail | Review SLA Hours | Backup Reviewer Email | Backup Reviewer Slack ID | Notes
+   Example rows:
+   "Blog Post | * | Jane Smith | jane@co.com | U123ABC | jane@co.com | 24 | backup@co.com | U999ZZZ | All blog posts route to Jane"
+   "Landing Page | * | Tom Brown | tom@co.com | U456DEF | tom@co.com | 8 | jane@co.com | U123ABC | Landing pages need quick turnaround"
+   "Case Study | * | Sarah Lee | sarah@co.com | U789GHI | sarah@co.com | 48 | tom@co.com | U456DEF | Case studies go to Sarah"
+   "Tutorial | * | Jane Smith | jane@co.com | U123ABC | jane@co.com | 24 | backup@co.com | U999ZZZ"
+
+3. "Platform Mapping" — maps content type to publishing platform config
+   Columns: Content Type | Publish To WordPress (Y/N) | WP Post Type | WP Default Category | WP Default Tags | WP Template | WP Author ID | Publish To Webflow (Y/N) | Webflow Collection ID | Webflow Site ID | Webflow Field Map (JSON) | Schedule Social (Y/N) | Buffer Profile IDs (comma-separated) | Social Copy Template | Notes
+   Example rows:
+   "Blog Post | Y | post | Blog | | default | 1 | N | | | | Y | bp_linkedin,bp_twitter | Check out our latest blog: {{title}} {{url}} {{tags}} | WordPress only for blog"
+   "Landing Page | N | | | | | | Y | wf_col_pages | wf_site_abc | {'title':'name','body':'post-body','seo_title':'seo-title','meta_desc':'meta-description'} | N | | | Webflow only for landing pages"
+   "Case Study | Y | post | Case Studies | case-study | case-study | 1 | Y | wf_col_cases | wf_site_abc | {'title':'name','excerpt':'summary','body':'body'} | Y | bp_linkedin | New case study: {{title}} — read how we helped {{client}} {{url}} | Both platforms"
+   "Tutorial | Y | post | Tutorials | tutorial | tutorial | 1 | N | | | | Y | bp_linkedin,bp_twitter,bp_facebook | New tutorial: {{title}} — learn {{topic}} in [X] minutes {{url}} | WP only"
+
+4. "Pre-Publish Checklist Config" — defines required fields before any publishing action
+   Columns: Check ID | Field Name | Required For (content types comma-separated or All) | Check Type (not_empty/min_length/url_format/image_url/word_count) | Parameter | Error Message | Blocking (Y/N) | Notes
+   Example rows:
+   "CHK-001 | Title | All | not_empty | | Title is required | Y"
+   "CHK-002 | Meta Description | All | min_length | 120 | Meta description must be at least 120 characters | Y"
+   "CHK-003 | Meta Description | All | max_length | 160 | Meta description must not exceed 160 characters | Y"
+   "CHK-004 | Featured Image URL | Blog Post,Case Study,Tutorial | url_format | | Featured image URL required and must be valid | Y"
+   "CHK-005 | Target Keywords | All | not_empty | | At least one target keyword required | Y"
+   "CHK-006 | Body Content | All | word_count | 300 | Content must be at least 300 words | Y"
+   "CHK-007 | Categories | Blog Post,Tutorial,Case Study | not_empty | | At least one category required | Y"
+   "CHK-008 | Excerpt | Blog Post,Case Study | min_length | 50 | Excerpt must be at least 50 characters | N | Non-blocking warning only"
+
+5. "Revision Log" — append-only record of every revision request
+   Columns: Revision ID | Publish ID | Notion Page ID | Content Title | Revision # | Requested By | Requested At | Revision Notes | Resolved (Y/N) | Resolved At | Notes
+
+6. "Alert Suppression List" — prevents duplicate review reminders within cooldown
+   Columns: Publish ID | Alert Type | Last Sent At | Cooldown Hours | Cooldown Expires At | Notes
+
+7. "Weekly Digest Summary" — updated by Zap 5 each Monday
+   Columns: Week Of | Submitted | Reviewed | Approved | Published (WP) | Published (Webflow) | Rejected | Revisions | Avg Review Time (hours) | Avg Time To Publish (hours) | Social Posts Scheduled | Archived | Notes
+
+---
+NOTION DATABASE SETUP:
+---
+Create a Notion database named "Content Pipeline" with these properties:
+- Title (title) | Content Type (select) | Author (person or email) | Status (select: Draft/Ready for Review/In Review/Changes Requested/Approved/Publishing/Published/Archived) | Reviewer (person) | Assigned Editor (person) | Target Publish Date (date) | Publish To WordPress (checkbox) | Publish To Webflow (checkbox) | Schedule Social (checkbox) | Featured Image URL (url) | Meta Description (text) | Target Keywords (text) | Categories (multi-select) | Tags (multi-select) | Excerpt (text) | WordPress URL (url) | Webflow URL (url) | Drive Archive URL (url) | Publish ID (text) | Review Due Date (date) | Revision Notes (text) | Revision Count (number)
+
+===============================================================
+ZAP 1 — CONTENT INTAKE & VALIDATION
+Trigger: Notion "Updated Database Item" in "Content Pipeline" where Status changes to "Ready for Review"
+===============================================================
+
+PURPOSE: Detect every content piece the moment an author marks it ready, extract all content properties from Notion, run a pre-publish readiness check on critical fields, load the platform mapping and reviewer assignment, create the Publishing Master Log record, and trigger Zap 2 for review routing.
+
+ZAP 1 · STEP 1 — Load content from Notion trigger:
+Extract from Notion page properties:
+notion_page_id, title, content_type, author_email, featured_image_url, meta_description, target_keywords, categories (array), tags (array), excerpt, body_content (from page blocks — retrieve via Notion "Get Page" or parse from trigger), publish_to_wordpress (boolean), publish_to_webflow (boolean), schedule_social (boolean), target_publish_date, revision_count
+
+ZAP 1 · STEP 2 — Load pre-publish checklist and validate critical fields (Code + Google Sheets):
+- Google Sheets "Get Many Rows" from "Pre-Publish Checklist Config"
+const checks = JSON.parse(checklist_json);
+const errors = [];
+const warnings = [];
+
+checks.forEach(check => {
+  const applies_to = (check.fields["Required For"] || "All").split(",").map(s=>s.trim());
+  const applies = applies_to.includes("All") || applies_to.includes(content_type);
+  if (!applies) return;
+
+  const field = check.fields["Field Name"];
+  const check_type = check.fields["Check Type"];
+  const param = check.fields["Parameter"];
+  const error_msg = check.fields["Error Message"];
+  const blocking = check.fields["Blocking"] === "Y";
+
+  // Get field value
+  const field_map = {
+    "Title": title, "Meta Description": meta_description,
+    "Featured Image URL": featured_image_url, "Target Keywords": target_keywords,
+    "Body Content": body_content_preview, "Categories": categories?.join(","),
+    "Excerpt": excerpt
+  };
+  const value = field_map[field] || "";
+
+  let passes = true;
+  if (check_type === "not_empty") passes = value && value.trim().length > 0;
+  else if (check_type === "min_length") passes = value && value.length >= parseInt(param);
+  else if (check_type === "max_length") passes = !value || value.length <= parseInt(param);
+  else if (check_type === "url_format") passes = !value || /^https?:\/\/.+\..+/.test(value);
+  else if (check_type === "word_count") {
+    const words = (value || "").split(/\s+/).filter(Boolean).length;
+    passes = words >= parseInt(param);
+  }
+
+  if (!passes) {
+    if (blocking) errors.push(field + ": " + error_msg);
+    else warnings.push(field + ": " + error_msg);
+  }
+});
+
+const is_valid = errors.length === 0;
+return { is_valid, errors: errors.join(" | "), warnings: warnings.join(" | "), error_count: errors.length, warning_count: warnings.length };
+
+- Zapier Filter: if !is_valid:
+  → Notion "Update Page": Status = "Changes Requested", Revision Notes = "Pre-submit validation failed: " + errors
+  → Slack DM to author's Slack (lookup by email in Reviewer Directory): "Your content *[title]* failed pre-submit checks: [errors]. Please fix and resubmit."
+  → Google Sheets "Create Row" in "Publishing Master Log": Status = "Failed — Validation", Notes = errors
+  → stop Zap
+
+ZAP 1 · STEP 3 — Load reviewer and platform mapping (Google Sheets):
+- Google Sheets "Lookup Row" in "Reviewer Directory" where Content Type = content_type (fallback to Content Type = "*" or "Blog Post")
+  Extract: reviewer_name, reviewer_email, reviewer_slack_id, review_sla_hours, backup_reviewer_email, backup_reviewer_slack_id
+- Google Sheets "Lookup Row" in "Platform Mapping" where Content Type = content_type
+  Extract: publish_to_wp_config, wp_post_type, wp_default_category, webflow_collection_id, webflow_site_id, webflow_field_map, buffer_profile_ids, social_copy_template
+
+ZAP 1 · STEP 4 — Calculate review due date and generate Publish ID:
+const now = new Date();
+const review_due = new Date(now.getTime() + parseInt(review_sla_hours) * 3600000);
+const publish_id = "PUB-" + now.toISOString().replace(/[-:T.Z]/g,"").slice(0,14) + "-" + content_type.substring(0,3).toUpperCase();
+const review_due_iso = review_due.toISOString();
+return { publish_id, review_due_iso, submitted_at: now.toISOString() };
+
+ZAP 1 · STEP 5 — Create Publishing Master Log record and update Notion:
+- Google Sheets "Create Row" in "Publishing Master Log":
+  Publish ID, Notion Page ID = notion_page_id, Content Title = title, Content Type, Author, Reviewer = reviewer_name, Status = "Submitted", Submitted At = today ISO, Review Requested At = today ISO, Review Due At = review_due_iso, Featured Image URL = featured_image_url, Meta Description = meta_description, Target Keywords = target_keywords, Categories = categories?.join(","), Tags = tags?.join(","), Publish To WordPress = publish_to_wordpress ? "Y" : "N", Publish To Webflow = publish_to_webflow ? "Y" : "N", Schedule Social = schedule_social ? "Y" : "N", Revision Count = revision_count || 0
+
+- Notion "Update Page": Publish ID = publish_id, Status = "In Review", Reviewer = [reviewer_name], Review Due Date = review_due_iso
+
+ZAP 1 · STEP 6 — Notify team:
+- Post to Slack #publishing-ops: "📥 Content submitted: *[title]* | Type: [content_type] | Author: [author_email] | Reviewer: [reviewer_name] | Due: [review_due_iso formatted] | Platforms: [publish_to_wordpress?'WordPress ':''][publish_to_webflow?'Webflow ':''][schedule_social?'Buffer':'']"
+- If warnings.length > 0: add to Slack message: "⚠️ Non-blocking warnings: [warnings]"
+
+===============================================================
+ZAP 2 — REVIEW REQUEST ROUTING & REMINDER SYSTEM
+Trigger: Google Sheets "New Row" in "Publishing Master Log" where Status = "Submitted"
+AND: Schedule — every weekday at 9:00 AM (checks for overdue reviews)
+===============================================================
+
+PURPOSE: Send a personalised review request to the assigned reviewer with full content context and a direct Notion link, run a daily check for overdue reviews past their SLA, fire escalation reminders to reviewers and backup reviewers for late reviews, and update the master log.
+
+BUILD TWO VERSIONS:
+Version A — New submission trigger (Google Sheets new row)
+Version B — Daily overdue scan (Schedule 9:00 AM weekdays)
+
+--- VERSION A: NEW SUBMISSION REVIEW REQUEST ---
+
+ZAP 2A · STEP 1 — Load submission data from trigger row:
+From trigger row: publish_id, notion_page_id, content_title, content_type, author, reviewer, reviewer_email, reviewer_slack_id, review_due_at, submitted_at, featured_image_url, target_keywords, meta_description, categories, warnings
+
+ZAP 2A · STEP 2 — Send review request via Slack and Gmail:
+- Slack DM to reviewer_slack_id:
+  "📝 *Review Request: [content_title]*
+  Type: [content_type] | Author: [author]
+  Due by: [review_due_at formatted as 'Mon 24 Mar at 2:00 PM']
+  [warnings ? '⚠️ Note: ' + warnings : '']
+  
+  Review in Notion: [notion_page_url — https://notion.so/[notion_page_id]]
+  
+  Once reviewed, update the Status in Notion to:
+  • *Approved* — content is ready to publish
+  • *Changes Requested* — add revision notes in the Notion page then update status"
+
+- Gmail "Send Email":
+  To: reviewer_email
+  Subject: "[Review Request] [content_type]: [content_title] — due [review_due_at formatted]"
+  Body:
+  "Hi [reviewer_name],
+
+  A new content piece needs your review:
+
+  CONTENT DETAILS:
+  Title: [content_title]
+  Type: [content_type]
+  Author: [author]
+  Review due: [review_due_at formatted]
+  Target keywords: [target_keywords]
+  Meta description: [meta_description]
+
+  [warnings ? 'NOTES:\n' + warnings + '\n\n' : '']
+
+  REVIEW IN NOTION:
+  [notion_page_url]
+
+  After reviewing, update the Status field in Notion to 'Approved' or 'Changes Requested' (and add revision notes if requesting changes).
+
+  [Your Agency Name] Publishing System"
+  Apply Gmail label: "Publishing / Review Requests"
+
+ZAP 2A · STEP 3 — Update Publishing Master Log:
+- Google Sheets "Update Row": Status = "In Review", Review Requested At = today ISO
+- Google Sheets "Create Row" in "Alert Suppression List": Publish ID, Alert Type = "Review Reminder", Last Sent At = today ISO, Cooldown Hours = 8, Cooldown Expires At = today + 8 hours
+
+--- VERSION B: DAILY OVERDUE REVIEW SCAN ---
+
+ZAP 2B · STEP 1 — Scan for overdue reviews:
+- Google Sheets "Get Many Rows" from "Publishing Master Log" where Status = "In Review"
+- Code step to identify overdue:
+const today = new Date();
+const overdue = JSON.parse(master_log_json).filter(r => {
+  const due = new Date(r.fields["Review Due At"]);
+  return due < today;
+});
+return { overdue_json: JSON.stringify(overdue), overdue_count: overdue.length };
+- Zapier Filter: if overdue_count = 0 → stop
+
+ZAP 2B · STEP 2 — Send escalation reminders for each overdue review (Zapier Looping):
+For each overdue item:
+  - Check "Alert Suppression List" for active cooldown: if cooldown active → skip this item
+  - Calculate hours_overdue = Math.floor((today - due_date) / 3600000)
+  - If hours_overdue < 24 (first escalation — to reviewer):
+    - Slack DM to reviewer_slack_id: "⏰ *Overdue review: [content_title]* | [hours_overdue] hours past due. Please review in Notion: [notion_url]"
+    - Gmail to reviewer_email: "[OVERDUE] Review needed: [content_title]"
+  - If hours_overdue >= 24 (second escalation — to backup reviewer + editor):
+    - Slack DM to backup_reviewer_slack_id: "🚨 Review escalation: *[content_title]* has been waiting [hours_overdue]h. [reviewer_name] has not reviewed. Please step in: [notion_url]"
+    - Post to Slack #publishing-ops: "⚠️ Review SLA breach: *[content_title]* | [hours_overdue]h overdue | Reviewer: [reviewer_name] | Backup reviewer notified."
+  - Update Alert Suppression List: extend cooldown by 8 hours
+
+===============================================================
+ZAP 3 — APPROVAL GATE & PRE-PUBLISH CHECKLIST
+Trigger: Notion "Updated Database Item" where Status changes to "Approved" OR "Changes Requested"
+===============================================================
+
+PURPOSE: Handle both approval and revision outcomes — for approved content: run a full pre-publish checklist against all required fields, generate final formatted metadata, and advance to publishing; for revision requests: log the revision, notify the author with specific feedback, and reset the workflow for corrections.
+
+ZAP 3 · STEP 1 — Detect decision type from Notion status (Code + Paths):
+const is_approved = notion_status === "Approved";
+const is_changes = notion_status === "Changes Requested";
+return { is_approved, is_changes };
+
+--- PATH A: CHANGES REQUESTED ---
+
+ZAP 3A · STEP 1 — Load revision notes from Notion page:
+- Notion "Get Page" — retrieve the Revision Notes property from the Notion page
+- Extract: revision_notes, reviewer_name (from Reviewer property), notion_page_id
+
+ZAP 3A · STEP 2 — Log revision and notify author:
+- Google Sheets "Get Many Rows" from "Publishing Master Log" where Notion Page ID = notion_page_id → find publish_id
+- Google Sheets "Create Row" in "Revision Log":
+  Revision ID = "REV-" + Date.now().toString().slice(-8), Publish ID, Notion Page ID, Content Title, Revision # = revision_count + 1, Requested By = reviewer_name, Requested At = today ISO, Revision Notes = revision_notes, Resolved = "N"
+- Google Sheets "Update Row" in "Publishing Master Log": Status = "Changes Requested", Revision Count += 1, Revision Notes = revision_notes
+- Slack DM to author_slack_id (lookup by author email in Reviewer Directory):
+  "📋 *Revision requested: [content_title]*
+  Reviewer: [reviewer_name]
+  Feedback:
+  [revision_notes]
+  Please update the content in Notion and change Status back to 'Ready for Review' when done."
+- Gmail "Send Email" to author_email:
+  Subject: "[Revisions Requested] [content_title] — Feedback from [reviewer_name]"
+  Body: full revision feedback with specific notes and Notion link
+- Notion "Update Page": Status = "Changes Requested" (confirm set), Revision Count = revision_count + 1
+
+--- PATH B: APPROVED ---
+
+ZAP 3B · STEP 1 — Load full approved content from Notion:
+- Notion "Get Page" using notion_page_id: retrieve ALL properties
+- Extract complete set: title, content_type, featured_image_url, meta_description, target_keywords, categories, tags, excerpt, wordpress_target (checkbox), webflow_target (checkbox), social_target (checkbox)
+- Retrieve page body blocks: Notion HTTP GET to /v1/blocks/[notion_page_id]/children to get all content blocks
+
+ZAP 3B · STEP 2 — Convert Notion blocks to HTML (Code — JavaScript):
+// Parse Notion block objects into clean HTML for WordPress and Webflow
+const blocks = JSON.parse(notion_blocks_json);
+let html_content = "";
+
+blocks.forEach(block => {
+  const type = block.type;
+  const text_content = (block[type]?.rich_text || []).map(rt => {
+    let t = rt.plain_text || "";
+    if (rt.annotations?.bold) t = "" + t + "";
+    if (rt.annotations?.italic) t = "" + t + "";
+    if (rt.annotations?.code) t = "" + t + "";
+    if (rt.href) t = '' + t + "";
+    return t;
+  }).join("");
+
+  switch(type) {
+    case "heading_1": html_content += "
+" + text_content + "
+\n"; break;
+    case "heading_2": html_content += "
+" + text_content + "
+\n"; break;
+    case "heading_3": html_content += "
+" + text_content + "
+\n"; break;
+    case "paragraph": html_content += "
+
+" + text_content + "
+
+\n"; break;
+    case "bulleted_list_item": html_content += "
+" + text_content + "
+\n"; break;
+    case "numbered_list_item": html_content += "
+" + text_content + "
+\n"; break;
+    case "quote": html_content += "
+" + text_content + "
+\n"; break;
+    case "code": html_content += "
+" + (block.code?.rich_text?.[0]?.plain_text || "") + "
+\n"; break;
+    case "image": html_content += '\n'; break;
+    case "divider": html_content += "
+\n"; break;
+  }
+});
+
+// Wrap loose 
+ items in 
+ or 
+
+html_content = html_content.replace(/((?:
+.*?<\/li>\n)+)/gs, "
+\n$1
+\n");
+const word_count = html_content.replace(/<[^>]+>/g, "").split(/\s+/).filter(Boolean).length;
+return { html_content, word_count };
+
+ZAP 3B · STEP 3 — Run full pre-publish checklist (Code — JavaScript):
+// Re-run full checklist against approved content (may have been updated since submission)
+const checks = JSON.parse(checklist_json);
+const blocking_errors = [];
+const non_blocking = [];
+// [Same validation logic as Zap 1 Step 2 — apply to all checklist items]
+// Additionally check: html_content word count, featured_image_url validity
+const fully_ready = blocking_errors.length === 0;
+return { fully_ready, blocking_errors: blocking_errors.join(" | "), pre_publish_warnings: non_blocking.join(" | ") };
+
+- Zapier Filter: if !fully_ready:
+  → Notion "Update Page": Status = "Changes Requested", Revision Notes = "Pre-publish checklist failed: " + blocking_errors
+  → Slack DM to author: "Pre-publish checklist failed for *[title]*: [blocking_errors]. Please fix before resubmitting for approval."
+  → stop Zap
+
+ZAP 3B · STEP 4 — Generate final publication metadata (Code — JavaScript):
+// Build SEO-optimised slug
+const slug = title.toLowerCase().replace(/[^\w\s-]/g,"").replace(/\s+/g,"-").replace(/-+/g,"-").trim();
+// Format categories and tags as arrays
+const categories_array = (categories || "").split(",").map(s=>s.trim()).filter(Boolean);
+const tags_array = (tags || "").split(",").map(s=>s.trim()).filter(Boolean);
+// Build schema markup snippet
+const schema_json = JSON.stringify({
+  "@context": "https://schema.org",
+  "@type": content_type === "Blog Post" ? "BlogPosting" : "WebPage",
+  "headline": title,
+  "description": meta_description,
+  "keywords": target_keywords,
+  "datePublished": new Date().toISOString().split("T")[0],
+  "author": { "@type": "Person", "name": author }
+});
+const publish_datetime_iso = new Date().toISOString();
+return { slug, categories_array: JSON.stringify(categories_array), tags_array: JSON.stringify(tags_array), schema_json, publish_datetime_iso };
+
+ZAP 3B · STEP 5 — Update all records and advance to publishing:
+- Notion "Update Page": Status = "Publishing", Approved At = today ISO
+- Google Sheets "Update Row" in "Publishing Master Log": Status = "Pre-Publish Check", Approved At = today ISO
+- Post to Slack #publishing-ops: "✅ *Approved: [title]* | Type: [content_type] | [word_count] words | Slug: /[slug] | Publishing to: [platforms] now..."
+
+===============================================================
+ZAP 4 — CROSS-PLATFORM PUBLISHING
+Trigger: Notion "Updated Database Item" where Status = "Publishing"
+===============================================================
+
+PURPOSE: Simultaneously publish to WordPress and Webflow based on the platform mapping, handle platform-specific field formatting and API requirements, schedule social promotion posts in Buffer with platform-adapted copy, archive the final content to Google Drive, update all records with live URLs, and confirm publication.
+
+ZAP 4 · STEP 1 — Load all publishing data:
+From Notion trigger: notion_page_id, title, slug, html_content, meta_description, featured_image_url, categories_array, tags_array, excerpt, target_keywords, schema_json, content_type, author, publish_to_wordpress, publish_to_webflow, schedule_social
+- Google Sheets "Lookup Row" in "Publishing Master Log" where Notion Page ID = notion_page_id → load publish_id, reviewer, all config fields
+- Google Sheets "Lookup Row" in "Platform Mapping" where Content Type = content_type → load all platform config
+
+ZAP 4 · STEP 2 — Publish to WordPress (if publish_to_wordpress = "Y" OR wp_config = "Y"):
+- WordPress REST API HTTP POST:
+  https://[your-site.com]/wp-json/wp/v2/[wp_post_type]s
+  Authorization: Basic [base64 encoded "username:application_password"]
+  Content-Type: application/json
+  Body:
+  {
+    "title": "[title]",
+    "content": "[html_content]",
+    "excerpt": "[excerpt]",
+    "slug": "[slug]",
+    "status": "publish",
+    "categories": [wp_category_ids — resolved from wp_default_category using /wp/v2/categories?slug=[category_slug]],
+    "tags": [wp_tag_ids — resolved from tags_array],
+    "featured_media": [wp_media_id — upload featured image first if featured_image_url is external],
+    "meta": {
+      "_yoast_wpseo_metadesc": "[meta_description]",
+      "_yoast_wpseo_focuskw": "[first keyword from target_keywords]",
+      "_schema_markup": "[schema_json]"
+    },
+    "author": [wp_author_id from Platform Mapping]
+  }
+  Note: If featured_image_url is external, first upload via WordPress Media API:
+  POST to /wp/v2/media with multipart form — or use the "sideload" approach:
+  POST to /wp/v2/media with Content-Type: application/json and source_url parameter (if using the REST API sideload plugin)
+- Extract from response: id (wp_post_id), link (wp_post_url), status
+- Store: wordpress_post_id, wordpress_url
+
+ZAP 4 · STEP 3 — Publish to Webflow CMS (if publish_to_webflow = "Y"):
+- Load webflow_field_map from Platform Mapping (JSON string mapping Notion field → Webflow field slug)
+- Build Webflow item payload by mapping fields:
+  const field_map = JSON.parse(webflow_field_map_json);
+  const webflow_fields = {};
+  Object.entries(field_map).forEach(([notion_field, wf_field]) => {
+    const field_values = { "title": title, "name": title, "post-body": html_content, "body": html_content, "seo-title": title + " | [Your Brand]", "meta-description": meta_description, "summary": excerpt, "slug": slug, "main-image": featured_image_url, "tags": tags_array };
+    webflow_fields[wf_field] = field_values[notion_field] || field_values[wf_field] || "";
+  });
+
+- Webflow HTTP POST to create CMS item:
+  https://api.webflow.com/v2/collections/[webflow_collection_id]/items
+  Authorization: Bearer [Webflow API token]
+  accept-version: 1.0.0
+  Content-Type: application/json
+  Body:
+  {
+    "isArchived": false,
+    "isDraft": false,
+    "fieldData": {
+      "name": "[title]",
+      "slug": "[slug]",
+      ...webflow_fields (all mapped fields)
+    }
+  }
+- Extract from response: id (webflow_item_id)
+
+- Webflow HTTP POST to publish the CMS item:
+  https://api.webflow.com/v2/collections/[webflow_collection_id]/items/[webflow_item_id]/items/publish
+  Body: { "itemIds": ["[webflow_item_id]"] }
+- Also publish the site to make changes live:
+  POST https://api.webflow.com/v2/sites/[webflow_site_id]/publish
+  Body: { "publishToWebflowSubdomain": true, "customDomains": ["[your-domain.com]"] }
+- Extract: webflow_item_url = "https://[your-domain.com]/" + slug
+- Store: webflow_item_id, webflow_url
+
+ZAP 4 · STEP 4 — Schedule Buffer social posts (if schedule_social = "Y"):
+- Load buffer_profile_ids (comma-separated) and social_copy_template from Platform Mapping
+- Determine live_url = wordpress_url || webflow_url (whichever published)
+- Build social copy per platform (Code — JavaScript):
+const profiles = buffer_profile_ids.split(",").map(p=>p.trim());
+const base_copy = (social_copy_template || "New content: {{title}} {{url}}")
+  .replace("{{title}}", title)
+  .replace("{{url}}", live_url)
+  .replace("{{tags}}", tags_array.slice(0,3).map(t=>"#"+t.replace(/\s+/g,"")).join(" "))
+  .replace("{{client}}", categories_array[0] || "our client")
+  .replace("{{topic}}", target_keywords.split(",")[0] || "this topic");
+
+// Platform-specific copy adaptations
+const twitter_copy = base_copy.length > 250 ? base_copy.substring(0,247) + "..." : base_copy;
+const linkedin_copy = base_copy + "\n\n" + tags_array.slice(0,5).map(t=>"#"+t.replace(/\s+/g,"")).join(" ");
+const facebook_copy = base_copy;
+
+// Schedule for optimal times (tomorrow 9am, 12pm, 5pm rotated per profile)
+const tomorrow = new Date(Date.now() + 86400000);
+const schedule_times = [
+  new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 9, 0, 0).getTime()/1000,
+  new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 12, 0, 0).getTime()/1000,
+  new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 17, 0, 0).getTime()/1000
+];
+
+return { profiles_json: JSON.stringify(profiles), twitter_copy, linkedin_copy, facebook_copy, schedule_times_json: JSON.stringify(schedule_times) };
+
+- For each Buffer profile ID (Zapier Looping — up to 5):
+  - Buffer HTTP POST:
+    https://api.bufferapp.com/1/updates/create.json
+    Authorization: Bearer [Buffer access token]
+    Form-encoded:
+    text=[platform-adapted copy]&profile_ids[]=[buffer_profile_id]&scheduled_at=[next_schedule_time_unix]&shorten=true
+  - Store buffer_update_ids (array of IDs)
+
+ZAP 4 · STEP 5 — Archive to Google Drive:
+- Google Drive "Create Folder" inside the content archive root folder:
+  Folder name: "[content_type] — [slug] — Published [today formatted YYYY-MM-DD]"
+- Create a plain text file with the full HTML content in the archive folder:
+  Google Drive "Upload File" (use the HTTP multipart approach or Google Drive native Zapier action):
+  Filename: "[slug]-final.html"
+  Content: "" + html_content + ""
+- Create a metadata JSON file in the same folder:
+  Filename: "[slug]-metadata.json"
+  Content: JSON.stringify({ title, slug, content_type, meta_description, target_keywords, categories: categories_array, tags: tags_array, wordpress_url, webflow_url, published_at: today ISO, word_count, author, reviewer })
+- Store: drive_folder_url, drive_folder_id
+
+ZAP 4 · STEP 6 — Update all records with live URLs:
+- Notion "Update Page":
+  Status = "Published", WordPress URL = wordpress_url (if published), Webflow URL = webflow_url (if published), Drive Archive URL = drive_folder_url
+- Google Sheets "Update Row" in "Publishing Master Log":
+  Status = "Published", Published At = today ISO, WordPress Post ID = wordpress_post_id, WordPress URL = wordpress_url, Webflow Item ID = webflow_item_id, Webflow URL = webflow_url, Buffer Update IDs = buffer_update_ids.join(","), Drive Archive URL = drive_folder_url
+
+ZAP 4 · STEP 7 — Send publication confirmation:
+- Post to Slack #publishing-ops:
+  "🚀 *Published: [title]*
+  [wordpress_url ? '🔵 WordPress: ' + wordpress_url : '']
+  [webflow_url ? '🟢 Webflow: ' + webflow_url : '']
+  [buffer_update_ids.length > 0 ? '📱 Social: ' + buffer_update_ids.length + ' post(s) scheduled for tomorrow' : '']
+  📁 Archive: [drive_folder_url]
+  ──────────────────────────
+  Type: [content_type] | Words: [word_count] | Revisions: [revision_count]"
+- Gmail "Send Email" to author_email:
+  Subject: "Published: [title]"
+  Body: "Your content '[title]' has been published. [All URLs and social schedule details]"
+
+===============================================================
+ZAP 5 — PUBLISHING DIGEST & AUDIT
+Trigger: Schedule — every weekday at 8:30 AM (daily audit) AND every Monday at 7:30 AM (weekly summary)
+===============================================================
+
+PURPOSE: Audit the current publishing queue for stuck items, surface content that has been in review or approval stages too long, calculate weekly publishing velocity and quality metrics, and deliver a structured summary to the publishing team.
+
+ZAP 5 · STEP 1 — Determine digest type and load data:
+const today = new Date();
+const is_monday = today.getDay() === 1;
+const digest_type = is_monday ? "Weekly Summary" : "Daily Audit";
+- Google Sheets "Get Many Rows" from "Publishing Master Log" — all rows where Status NOT IN ("Published", "Archived", "Failed")
+- Google Sheets "Get Many Rows" from "Publishing Master Log" where Published At >= [7 days ago] (for weekly stats)
+- Google Sheets "Get Many Rows" from "Revision Log" where Requested At >= [7 days ago]
+
+ZAP 5 · STEP 2 — Audit stuck items (daily):
+const active = JSON.parse(active_log_json);
+const today = new Date();
+const stuck = active.filter(r => {
+  const submitted = new Date(r.fields["Submitted At"]);
+  const hours_in_pipeline = (today - submitted) / 3600000;
+  const status = r.fields["Status"];
+  // Flag items stuck in the same non-terminal status for >24h
+  return hours_in_pipeline > 24 && !["Published","Archived","Failed"].includes(status);
+});
+const overdue_review = active.filter(r => {
+  const due = new Date(r.fields["Review Due At"]);
+  return r.fields["Status"] === "In Review" && due < today;
+});
+return { stuck_count: stuck.length, overdue_review_count: overdue_review.length, stuck_json: JSON.stringify(stuck), overdue_json: JSON.stringify(overdue_review) };
+
+ZAP 5 · STEP 3 — Alert on stuck items:
+For each stuck item (Zapier Looping):
+  - Slack post to #publishing-ops: "⚠️ Stuck content: *[content_title]* | Status: [status] for [hours_in_pipeline]h | Reviewer: [reviewer] | View: [notion_url]"
+
+ZAP 5 · STEP 4 — Calculate weekly publishing metrics (if is_monday):
+const published = JSON.parse(published_this_week_json);
+const revisions = JSON.parse(revisions_this_week_json);
+const all_submitted = JSON.parse(all_log_json);
+
+const total_published = published.length;
+const wp_published = published.filter(r=>r.fields["WordPress URL"]).length;
+const wf_published = published.filter(r=>r.fields["Webflow URL"]).length;
+const social_scheduled = published.filter(r=>r.fields["Buffer Update IDs"]).length;
+
+// Avg review time
+const with_times = published.filter(r=>r.fields["Submitted At"]&&r.fields["Approved At"]);
+const avg_review_hours = with_times.length > 0
+  ? Math.round(with_times.reduce((s,r)=>{
+      return s + (new Date(r.fields["Approved At"])-new Date(r.fields["Submitted At"]))/3600000;
+    },0)/with_times.length)
+  : 0;
+
+// Avg time to publish
+const with_publish_times = published.filter(r=>r.fields["Submitted At"]&&r.fields["Published At"]);
+const avg_publish_hours = with_publish_times.length > 0
+  ? Math.round(with_publish_times.reduce((s,r)=>{
+      return s + (new Date(r.fields["Published At"])-new Date(r.fields["Submitted At"]))/3600000;
+    },0)/with_publish_times.length)
+  : 0;
+
+const total_revisions = revisions.length;
+const by_type = {};
+published.forEach(r=>{const t=r.fields["Content Type"]||"Unknown";by_type[t]=(by_type[t]||0)+1;});
+const type_breakdown = Object.entries(by_type).map(([k,v])=>k+": "+v).join(" | ");
+
+return { total_published, wp_published, wf_published, social_scheduled, avg_review_hours, avg_publish_hours, total_revisions, type_breakdown };
+
+ZAP 5 · STEP 5 — Post digest to Slack #publishing-ops:
+- Daily:
+  "📋 *Publishing Queue — [today formatted]*
+  In review: [overdue_review_count] overdue | Pipeline items: [active.length] active
+  [stuck_count > 0 ? '⚠️ ' + stuck_count + ' item(s) stuck — check above' : '✅ Queue flowing normally']"
+
+- Weekly (Monday):
+  "*Weekly Publishing Digest — [week formatted]*
+  ─────────────────────────────
+  Published: [total_published] pieces | WordPress: [wp_published] | Webflow: [wf_published]
+  Social posts scheduled: [social_scheduled]
+  Revisions issued: [total_revisions]
+  ─────────────────────────────
+  Avg review time: [avg_review_hours]h | Avg time to publish: [avg_publish_hours]h
+  By content type: [type_breakdown]"
+
+ZAP 5 · STEP 6 — Send weekly Gmail digest and update digest summary:
+- If is_monday:
+  - Gmail "Send Email" to publishing_team_email (constant):
+    Subject: "Weekly Publishing Report — [total_published] published — [week formatted]"
+    Body: full digest + link to Publishing Master Log
+  - Google Sheets "Create Row" in "Weekly Digest Summary": all metrics
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every WordPress REST API call, check HTTP status code; if 401 → "WordPress application password invalid or expired — check credentials"; if 400 (bad request) → log full response body to Publishing Master Log Notes and Slack #publishing-ops: "WordPress publish failed for [title]: [error detail]"; if 403 → "WordPress user lacks publishing permissions"; do NOT retry automatically — mark Status = "Failed — WordPress Error" and alert the team
+- After every Webflow API call, check for errors array in response; if 401 → "Webflow API token expired"; if 429 (rate limit: 60 req/min for Webflow v2) → Zapier Delay 15 seconds and retry once; if 404 (collection not found) → verify webflow_collection_id in Platform Mapping; if publish fails after item creation → the item exists in Webflow as a draft — log the item_id so it can be manually published
+- After every Notion API call, check for status field; if 400 → "Notion property mismatch — check database property names match config"; if 409 (conflict on simultaneous update) → wait 3 seconds and retry once; never stop a Zap due to a Notion status update failure — the Google Sheets master log is the fallback source of truth
+- After every Buffer API call, check for success field in response; if false → log "Buffer scheduling failed for [profile_id]: [error]" to Publishing Master Log Notes; continue (publication should not be blocked by a social scheduling failure — publishing and social are independent)
+- After every Google Drive operation, confirm a valid file/folder ID was returned; if empty → log "Drive archive failed for [title]" to Publishing Master Log Notes; continue — a failed archive should never block publication
+- Notion status as workflow trigger: Zapier's Notion trigger polls for updated pages every 1–15 minutes depending on your Zapier plan. For near-real-time approval workflows, consider adding a Zapier Webhook step in Notion via an automation that calls a Zapier Catch Hook URL on status change — this eliminates polling delay
+- Webflow two-step publish requirement: creating a CMS item in Webflow creates it as a draft. Publishing the item (second API call) makes it live. Then publishing the site (third call) propagates changes to the live domain. If either publish step fails, the content exists in Webflow as a draft and must be manually published. Always log the webflow_item_id to the master log before attempting publish calls so it can be recovered
+- Slug deduplication: if publishing a piece with the same slug as an existing WordPress or Webflow item (e.g. an update to an existing page), the REST APIs will return a 400 error for WordPress or silently create a duplicate slug in Webflow. Add a slug uniqueness check in Zap 3B Step 4 by appending "-2", "-3" etc. if the slug already exists — or handle as an UPDATE rather than CREATE by querying the existing post ID first
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the publishing ops owner's email address
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Content Repurposing
+
+Zapier Prompt
+Build a content repurposing automation called "Content Repurposing" that fires the moment a long-form piece is marked as "Ready to Repurpose" in a Notion content database, retrieves the full content from the linked Google Doc, uses OpenAI GPT-4o to intelligently extract the core ideas and key quotes, then generates a complete suite of repurposed assets simultaneously: 5 platform-specific social posts for LinkedIn, Twitter/X, Facebook, and Instagram in Buffer, a full newsletter edition in Mailchimp with personalised subject line variants, a Twitter/X thread, a short-form video script and hook, a carousel slide outline, and a standalone quote bank — stores all generated assets in a structured Notion repurpose library with individual status tracking per asset, schedules each piece in Buffer at optimal times based on a configurable posting calendar, archives the full repurpose bundle to a Google Doc, and delivers a weekly content ROI digest showing assets generated, reach multiplier, and scheduling status — maximising content ROI from every single asset without any manual work.
+
+ZAPIER APPS TO USE:
+- OpenAI (send prompt — GPT-4o for all AI generation; idea extraction, social post generation, newsletter drafting, thread writing, script generation, carousel outlining, quote extraction)
+- Buffer (create update — schedule social posts for LinkedIn, Twitter/X, Facebook, Instagram using Buffer API v1)
+- Mailchimp (create campaign, set campaign content, send campaign or schedule campaign — via Mailchimp API v3)
+- Notion (get page, update page, query database, create page — content source and repurpose asset library)
+- Google Docs (create document, update document — repurpose bundle archive and draft workspace)
+- Google Sheets (repurpose master log, brand voice config, posting calendar, platform config, asset tracker, dedup tracker, weekly digest summary)
+- Slack (post to #content-ops, DM to content manager — status notifications)
+- Gmail (send weekly ROI digest)
+
+BUILD AS FIVE SEPARATE ZAPS. Notion is the content source and repurposed asset library. Google Docs is the long-form source and the bundle archive. Buffer handles all social scheduling. Mailchimp handles newsletter delivery. Google Sheets orchestrates the pipeline.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Content Repurposing Engine" with:
+
+1. "Repurpose Master Log" — one row per repurpose job
+   Columns: Job ID | Notion Page ID | Content Title | Content Type | Word Count | Source URL | Google Doc ID | Status (Extracting/Generating/Scheduling/Complete/Failed) | Social Posts Created | Newsletter Created | Thread Created | Script Created | Carousel Created | Quote Bank Created | Buffer Post IDs | Mailchimp Campaign ID | Notion Assets Page URL | Google Doc Bundle URL | Social Posts Scheduled | Reach Multiplier Estimate | Submitted By | Created At | Completed At | Notes
+
+2. "Brand Voice Config" — key-value rows for brand voice rules
+   Columns: Config Key | Config Value | Notes
+   Pre-populate:
+   "brand_name | [Your Brand] | Used in all copy"
+   "tone | [e.g. Conversational, expert, direct — never salesy] | Applied to all AI prompts"
+   "words_to_use | [e.g. practical, proven, real-world] | Positive vocabulary"
+   "words_to_avoid | [e.g. game-changing, revolutionary, disruptive] | Banned buzzwords"
+   "cta_style | [e.g. 'Read more', 'Try this', 'Here's how'] | CTA phrasing"
+   "audience_descriptor | [e.g. busy founders, marketing teams, developers] | Who we write for"
+   "content_pillars | [e.g. Productivity, Leadership, Strategy, Tools] | Brand content themes"
+   "hashtag_sets | [e.g. #marketing #growth #startup] | Default hashtags"
+
+3. "Platform Config" — per-platform formatting rules
+   Columns: Platform | Max Characters | Hashtag Style | Emoji Use (Y/N) | Optimal Post Days | Optimal Post Times (comma-separated) | Buffer Profile ID | Tone Modifier | Notes
+   Pre-populate:
+   "LinkedIn | 3000 | End | N | Tue,Wed,Thu | 08:00,12:00,17:30 | lk_profile_id | Professional, insight-driven | Long-form OK, hashtags at end"
+   "Twitter | 280 | Inline | Y | Mon,Tue,Wed,Thu,Fri | 09:00,12:00,17:00,20:00 | tw_profile_id | Punchy, direct, conversational | Threads for longer content"
+   "Facebook | 500 | End | Y | Tue,Wed,Thu | 11:00,15:00 | fb_profile_id | Warm, community-oriented | Medium length works best"
+   "Instagram | 2200 | End | Y | Mon,Wed,Fri | 11:00,14:00,19:00 | ig_profile_id | Inspiring, visual-first | Caption + hashtag block"
+
+4. "Posting Calendar" — configures weekly posting schedule per content type
+   Columns: Content Type | Platform | Days After Publish (when to post) | Time Slot | Notes
+   Pre-populate:
+   "Blog Post | LinkedIn | 0 | 08:00 | Day of — main promotional post"
+   "Blog Post | Twitter | 0 | 09:00 | Day of — punchy hook post"
+   "Blog Post | Twitter | 3 | 17:00 | Day 3 — quote post"
+   "Blog Post | LinkedIn | 7 | 12:00 | Day 7 — insight angle post"
+   "Blog Post | Facebook | 1 | 11:00 | Day 1 — community post"
+   "Blog Post | Instagram | 2 | 14:00 | Day 2 — carousel promo"
+
+5. "Asset Tracker" — one row per generated asset
+   Columns: Asset ID | Job ID | Asset Type (LinkedIn Post/Twitter Post/Facebook Post/Instagram Post/Twitter Thread/Newsletter/Video Script/Carousel Outline/Quote Bank) | Platform | Content Preview (first 200 chars) | Status (Draft/Scheduled/Live/Sent) | Buffer Update ID | Mailchimp Campaign ID | Scheduled At | Published At | Notes
+
+6. "Dedup Tracker" — prevents re-running repurpose for same content
+   Columns: Notion Page ID | Job ID | Created At | Status | Notes
+
+7. "Weekly Digest Summary"
+   Columns: Week Of | Jobs Completed | Assets Generated | Social Posts Scheduled | Newsletters Sent | Avg Assets Per Job | Avg Reach Multiplier | Top Content Piece | Notes
+
+===============================================================
+ZAP 1 — CONTENT EXTRACTION & IDEA MINING
+Trigger: Notion "Updated Database Item" in "Content Pipeline" database where Status changes to "Ready to Repurpose"
+===============================================================
+
+PURPOSE: Detect every long-form piece marked ready, retrieve the full content from the linked Google Doc, validate content length and quality, load brand voice rules, use OpenAI to extract the core ideas, key statistics, memorable quotes, and actionable takeaways from the long-form piece — creating the structured idea bank that powers all downstream repurposing — and write the initial job record.
+
+ZAP 1 · STEP 1 — Load Notion page and extract metadata:
+- Notion "Get Page" using trigger page ID
+- Extract: notion_page_id, title, content_type, author, source_url (the live URL if published), google_doc_id (from a "Google Doc" URL property), tags (multi-select), content_pillars (multi-select), target_audience, featured_image_url, published_at
+
+ZAP 1 · STEP 2 — Deduplication check:
+- Google Sheets "Lookup Row" in "Dedup Tracker" where Notion Page ID = notion_page_id AND Status NOT IN ("Failed")
+- Zapier Filter: if match found → Notion "Update Page": Status = "Repurposing — Already Processed" → Slack DM to content_manager_slack_id: "*[title]* was already repurposed (Job ID: [existing_job_id]). Skipping." → stop Zap
+
+ZAP 1 · STEP 3 — Retrieve full content from Google Doc:
+- Google Docs HTTP GET to retrieve document:
+  https://docs.googleapis.com/v1/documents/[google_doc_id]
+  Authorization: Bearer [Google OAuth token]
+- Parse document body: extract all paragraph text from document.body.content array
+  const doc = JSON.parse(gdoc_response_json);
+  const segments = (doc.body?.content || []);
+  let full_text = "";
+  segments.forEach(seg => {
+    if (seg.paragraph?.elements) {
+      seg.paragraph.elements.forEach(el => {
+        if (el.textRun?.content) full_text += el.textRun.content;
+      });
+    }
+  });
+  const word_count = full_text.split(/\s+/).filter(Boolean).length;
+  // Truncate for OpenAI if very long — GPT-4o handles 128k tokens but keep prompts focused
+  const content_for_ai = full_text.length > 12000 ? full_text.substring(0, 12000) + "\n\n[Content truncated for processing — full piece is " + word_count + " words]" : full_text;
+  return { full_text, content_for_ai, word_count };
+- Zapier Filter: if word_count < 300 → flag "Content too short for repurposing (min 300 words)" → update Notion Status = "Failed — Too Short" → stop
+
+ZAP 1 · STEP 4 — Load brand voice config:
+- Google Sheets "Get Many Rows" from "Brand Voice Config"
+- Build brand_voice_prompt from key-value pairs:
+  const brand = JSON.parse(brand_config_json);
+  const bv_map = {};
+  brand.forEach(r => { bv_map[r.fields["Config Key"]] = r.fields["Config Value"]; });
+  const brand_voice_rules = `
+  Brand: ${bv_map["brand_name"]}
+  Tone: ${bv_map["tone"]}
+  Words to USE: ${bv_map["words_to_use"]}
+  Words to AVOID: ${bv_map["words_to_avoid"]}
+  CTA style: ${bv_map["cta_style"]}
+  Writing for: ${bv_map["audience_descriptor"]}
+  Content pillars: ${bv_map["content_pillars"]}`;
+  return { brand_voice_rules, bv_map_json: JSON.stringify(bv_map) };
+
+ZAP 1 · STEP 5 — OpenAI idea extraction and content analysis (GPT-4o):
+- OpenAI Chat Completions:
+  Model: gpt-4o
+  System: "You are an expert content strategist specialising in content repurposing. You extract the most valuable, shareable elements from long-form content. Always respond in valid JSON with no markdown fences."
+  User:
+  "Analyse the following long-form content and extract all elements needed for repurposing. Return ONLY valid JSON.
+
+  CONTENT TITLE: [title]
+  CONTENT TYPE: [content_type]
+  TARGET AUDIENCE: [target_audience || bv_map.audience_descriptor]
+
+  BRAND VOICE:
+  [brand_voice_rules]
+
+  CONTENT:
+  [content_for_ai]
+
+  Return JSON with this exact structure:
+  {
+    'core_message': 'string — the single most important takeaway in one sentence',
+    'key_ideas': [
+      { 'idea': 'string', 'supporting_detail': 'string', 'hook_potential': 'high/medium/low' }
+    ],
+    'memorable_quotes': ['string array — 6 direct quotes or paraphrased standout lines, each under 180 chars'],
+    'statistics_and_facts': ['string array — all specific data points, percentages, or numbers mentioned'],
+    'actionable_tips': ['string array — 5-8 specific, actionable pieces of advice from the content'],
+    'content_angles': [
+      { 'angle': 'string — a unique angle to cover this topic', 'platform': 'LinkedIn/Twitter/Facebook/Instagram', 'format': 'string' }
+    ],
+    'newsletter_hook': 'string — compelling opening line for a newsletter about this content',
+    'video_hook': 'string — first 5-10 seconds script for a short-form video',
+    'thread_hook': 'string — opening tweet for a Twitter thread about this content',
+    'carousel_concept': 'string — one-sentence description of the carousel narrative arc',
+    'estimated_reach_multiplier': 'integer — estimated number of additional content pieces this generates'
+  }"
+- Parse JSON response
+- Store: extracted_ideas_json = full parsed object
+
+ZAP 1 · STEP 6 — Create job record and Notion assets page:
+- Generate: job_id = "RPR-" + Date.now().toString().slice(-10)
+- Google Sheets "Create Row" in "Repurpose Master Log":
+  Job ID = job_id, Notion Page ID = notion_page_id, Content Title = title, Content Type = content_type, Word Count = word_count, Source URL = source_url, Google Doc ID = google_doc_id, Status = "Generating", Created At = today ISO, Reach Multiplier Estimate = estimated_reach_multiplier
+- Google Sheets "Create Row" in "Dedup Tracker": Notion Page ID, Job ID, Created At = today ISO, Status = "Processing"
+
+- Notion HTTP POST to create a "Repurposed Assets" page linked to the source:
+  https://api.notion.com/v1/pages
+  Parent: your repurpose library database ID
+  Properties: Title = "[title] — Repurposed Assets", Job ID = job_id, Source Page = relation to notion_page_id, Status = "Generating"
+  Children blocks:
+  "# [title] — Repurposed Assets\n\n**Core message:** [core_message]\n\n**Key ideas:** [key_ideas.length] extracted\n**Quotes:** [memorable_quotes.length] | **Tips:** [actionable_tips.length]\n\n---\n\n*Generating repurposed assets below...*"
+- Store: notion_assets_page_id, notion_assets_page_url
+
+- Post to Slack #content-ops: "🔄 Repurposing started: *[title]* | [word_count] words | ~[estimated_reach_multiplier] assets to generate | Job ID: [job_id] | Notion: [notion_assets_page_url]"
+- Notion "Update Page" on source: Status = "Repurposing", Job ID = job_id
+
+===============================================================
+ZAP 2 — SOCIAL POST GENERATION & BUFFER SCHEDULING
+Trigger: Google Sheets "New Row" in "Repurpose Master Log" where Status = "Generating"
+===============================================================
+
+PURPOSE: Use OpenAI to generate 5 platform-specific social posts — one each for LinkedIn, Twitter, Facebook, and Instagram, plus a bonus angle for LinkedIn — applying platform character limits, tone guidelines, hashtag rules, and brand voice per platform; schedule each post in Buffer at optimised times from the posting calendar; and store each asset in Notion and the Asset Tracker.
+
+ZAP 2 · STEP 1 — Load job data and extracted ideas:
+From trigger row: job_id, notion_page_id, content_title, content_type, google_doc_id, notion_assets_page_id, word_count
+- Load extracted_ideas from the Notion assets page (or pass via a staging tab — store extracted_ideas_json in a "Job Staging" Google Sheets tab keyed by job_id)
+- Load brand voice config from Google Sheets
+- Load Platform Config: all rows from "Platform Config"
+- Load Posting Calendar: all rows from "Posting Calendar" where Content Type = content_type
+
+ZAP 2 · STEP 2 — OpenAI generate all 5 social posts in one call (GPT-4o):
+- OpenAI Chat Completions:
+  System: "You are an expert social media copywriter. You write platform-native content that drives high engagement. You deeply understand each platform's culture, format, and audience expectations. Return ONLY valid JSON."
+  User:
+  "Generate 5 social media posts repurposing the following content. Each post must be completely unique in angle, format, and hook.
+
+  ORIGINAL CONTENT:
+  Title: [content_title]
+  Core message: [core_message]
+  Key ideas: [key_ideas.map(k=>k.idea).join(' | ')]
+  Memorable quotes: [memorable_quotes.slice(0,4).join(' | ')]
+  Actionable tips: [actionable_tips.slice(0,4).join(' | ')]
+  Statistics: [statistics_and_facts.slice(0,3).join(' | ')]
+
+  BRAND VOICE:
+  [brand_voice_rules]
+
+  PLATFORM RULES:
+  - LinkedIn: max 3000 chars, professional tone, use line breaks for readability, 3-5 hashtags at END, NO emojis, open with a bold insight or question, end with a thought-provoking question or CTA
+  - Twitter: max 270 chars (leave room for link), punchy and direct, 1-2 hashtags INLINE, emojis OK, hook must be irresistible in first 6 words
+  - Facebook: max 500 chars, warm and community-oriented, 2-3 hashtags at END, emojis OK, end with an engaging question
+  - Instagram: max 300 chars for caption body, then hashtag block on separate lines, visual-first language, emojis encouraged, storytelling hook
+
+  Return JSON:
+  {
+    'linkedin_post_1': {
+      'copy': 'string — full post text with hashtags at end',
+      'angle': 'string — one-word angle (e.g. Insight/Story/Listicle/Question/Quote)',
+      'hook': 'string — first line only'
+    },
+    'linkedin_post_2': {
+      'copy': 'string — completely different angle from linkedin_post_1',
+      'angle': 'string',
+      'hook': 'string'
+    },
+    'twitter_post': {
+      'copy': 'string — 270 chars max with hashtags',
+      'angle': 'string',
+      'hook': 'string'
+    },
+    'facebook_post': {
+      'copy': 'string — full post with hashtags',
+      'angle': 'string',
+      'hook': 'string'
+    },
+    'instagram_post': {
+      'copy': 'string — caption body (no hashtags)',
+      'hashtag_block': 'string — 20-30 hashtags separated by spaces',
+      'angle': 'string',
+      'hook': 'string'
+    }
+  }"
+- Parse JSON response: extract all 5 posts
+
+ZAP 2 · STEP 3 — Calculate Buffer schedule times from Posting Calendar (Code — JavaScript):
+const calendar = JSON.parse(posting_calendar_json);
+const platforms_config = JSON.parse(platforms_config_json);
+const today = new Date();
+const base_date = new Date(today);
+
+// Map content type calendar entries to schedule datetimes
+const schedule_map = {};
+calendar.filter(r => r.fields["Content Type"] === content_type).forEach(entry => {
+  const platform = entry.fields["Platform"];
+  const days_after = parseInt(entry.fields["Days After Publish"] || 0);
+  const time_slot = entry.fields["Time Slot"] || "09:00";
+  const [hours, minutes] = time_slot.split(":").map(Number);
+  const post_date = new Date(base_date);
+  post_date.setDate(post_date.getDate() + days_after);
+  post_date.setHours(hours, minutes, 0, 0);
+  if (!schedule_map[platform]) schedule_map[platform] = [];
+  schedule_map[platform].push(Math.floor(post_date.getTime() / 1000)); // Unix timestamp for Buffer
+});
+
+// Get Buffer profile IDs per platform
+const buffer_profiles = {};
+platforms_config.forEach(p => {
+  buffer_profiles[p.fields["Platform"]] = p.fields["Buffer Profile ID"];
+});
+
+return { schedule_map_json: JSON.stringify(schedule_map), buffer_profiles_json: JSON.stringify(buffer_profiles) };
+
+ZAP 2 · STEP 4 — Schedule posts in Buffer (Zapier Paths — one per platform):
+
+Path A — LinkedIn Post 1:
+  - Buffer HTTP POST:
+    https://api.bufferapp.com/1/updates/create.json
+    Authorization: Bearer [Buffer access token]
+    Form-encoded: text=[linkedin_post_1.copy]&profile_ids[]=[buffer_profiles.LinkedIn]&scheduled_at=[schedule_map.LinkedIn[0]]&shorten=true
+  - Store: buffer_linkedin_1_id = response.updates[0].id
+
+Path B — LinkedIn Post 2 (scheduled 7 days later):
+  - Buffer HTTP POST same structure, scheduled_at = schedule_map.LinkedIn[1] || (schedule_map.LinkedIn[0] + 604800)
+  - Store: buffer_linkedin_2_id
+
+Path C — Twitter Post:
+  - Buffer HTTP POST: profile_ids = buffer_profiles.Twitter, scheduled_at = schedule_map.Twitter[0]
+  - Twitter copy: twitter_post.copy (already 270 chars)
+  - Store: buffer_twitter_id
+
+Path D — Facebook Post:
+  - Buffer HTTP POST: profile_ids = buffer_profiles.Facebook, scheduled_at = schedule_map.Facebook[0]
+  - Store: buffer_facebook_id
+
+Path E — Instagram Post:
+  - Combine instagram caption + hashtag block for Buffer:
+    instagram_full = instagram_post.copy + "\n.\n.\n.\n" + instagram_post.hashtag_block
+  - Buffer HTTP POST: profile_ids = buffer_profiles.Instagram, scheduled_at = schedule_map.Instagram[0]
+  - Store: buffer_instagram_id
+
+ZAP 2 · STEP 5 — Store all social posts in Notion assets page and Asset Tracker:
+For each post (5 posts via Zapier Looping):
+  - Notion HTTP PATCH to append blocks to notion_assets_page_id:
+    Add heading_2 "📱 [Platform] — [angle]"
+    Add paragraph with full post copy
+    Add callout with hook: "[hook]"
+  - Google Sheets "Create Row" in "Asset Tracker":
+    Asset ID = "AST-" + job_id + "-" + platform + "-" + index, Job ID, Asset Type = platform + " Post", Platform, Content Preview = post_copy.substring(0,200), Status = "Scheduled", Buffer Update ID = buffer_id, Scheduled At = schedule_datetime
+
+ZAP 2 · STEP 6 — Update Repurpose Master Log and notify:
+- Google Sheets "Update Row" in "Repurpose Master Log": Social Posts Created = "Y", Buffer Post IDs = [all 5 buffer IDs joined], Social Posts Scheduled = "5"
+- Post to Slack #content-ops: "📱 Social posts scheduled: *[content_title]* | LinkedIn ×2, Twitter ×1, Facebook ×1, Instagram ×1 — all queued in Buffer | Job: [job_id]"
+
+===============================================================
+ZAP 3 — NEWSLETTER GENERATION & MAILCHIMP CAMPAIGN
+Trigger: Google Sheets "Row Updated" in "Repurpose Master Log" where Social Posts Created = "Y"
+===============================================================
+
+PURPOSE: Transform the long-form piece into a complete newsletter edition — with three OpenAI-generated subject line variants, a personalised intro, a curated highlights section with key takeaways, a quote of the week, a CTA, and a preview section — create the Mailchimp campaign with the content, and schedule or draft it for the configured send day.
+
+ZAP 3 · STEP 1 — Load job and extracted content:
+From trigger row: job_id, notion_page_id, content_title, source_url, notion_assets_page_id
+- Load extracted ideas from Job Staging tab (keyed by job_id): core_message, key_ideas, memorable_quotes, actionable_tips, newsletter_hook, statistics_and_facts
+- Load brand voice config
+- Load Mailchimp config: list_id, from_name, reply_to, template_id (from Brand Voice Config or a dedicated Mailchimp Config tab)
+
+ZAP 3 · STEP 2 — OpenAI generate full newsletter content (GPT-4o):
+- OpenAI Chat Completions:
+  System: "You are an expert email newsletter writer who creates highly engaging newsletters that readers actually look forward to. You write in a conversational but authoritative voice. Return ONLY valid JSON."
+  User:
+  "Write a complete email newsletter edition repurposing the following content. Make it feel personal, valuable, and worth reading — not a content dump.
+
+  ORIGINAL CONTENT:
+  Title: [content_title]
+  Core message: [core_message]
+  Newsletter hook: [newsletter_hook]
+  Key ideas: [key_ideas.map(k=>k.idea+': '+k.supporting_detail).join('\n')]
+  Memorable quotes: [memorable_quotes.join('\n')]
+  Actionable tips: [actionable_tips.join('\n')]
+  Statistics: [statistics_and_facts.join('\n')]
+  Source URL: [source_url]
+
+  BRAND VOICE:
+  [brand_voice_rules]
+
+  Return JSON:
+  {
+    'subject_line_1': 'string — curiosity-gap subject line (40-50 chars)',
+    'subject_line_2': 'string — benefit-driven subject line (40-50 chars)',
+    'subject_line_3': 'string — question-based subject line (40-50 chars)',
+    'preview_text': 'string — 85-100 char preview/preheader text',
+    'greeting': 'string — personalised greeting using merge tag {{first_name|there}}',
+    'intro_paragraph': 'string — 60-80 word conversational intro that hooks the reader',
+    'main_section_title': 'string — H2 headline for the main content section',
+    'main_section_body': 'string — 150-200 words covering the core insight in depth',
+    'key_takeaways': ['string array — 4 bullet-point takeaways (each under 60 words)'],
+    'quote_of_the_week': 'string — the most memorable quote from the content',
+    'quote_attribution': 'string — author or source of the quote',
+    'action_item': 'string — one specific, immediately actionable item the reader can do today',
+    'cta_headline': 'string — CTA section headline',
+    'cta_body': 'string — 30-40 word CTA body encouraging click to full piece',
+    'cta_button_text': 'string — CTA button label (3-5 words)',
+    'closing_line': 'string — warm, human closing line',
+    'ps_line': 'string — optional P.S. line with a teaser or bonus insight'
+  }"
+- Parse JSON response
+
+ZAP 3 · STEP 3 — Build HTML email template (Code — JavaScript):
+// Build clean, inline-styled HTML for Mailchimp
+const nl = JSON.parse(newsletter_json);
+const html_email = `
+
+
+
+
+
+
+  
+
+      
+${bv_map.brand_name}
+
+    
+
+      
+
+${nl.greeting}
+
+
+      
+
+${nl.intro_paragraph}
+
+
+      
+${nl.main_section_title}
+
+      
+
+${nl.main_section_body}
+
+
+      
+      
+
+        
+KEY TAKEAWAYS
+
+        
+
+          ${nl.key_takeaways.map(t=>'
+'+t+'
+').join('')}
+        
+
+      
+
+      
+      
+
+        
+
+"${nl.quote_of_the_week}"
+
+
+        — ${nl.quote_attribution}
+      
+
+      
+      
+
+        
+
+✅ THIS WEEK'S ACTION ITEM
+
+
+        
+
+${nl.action_item}
+
+
+      
+
+      
+      
+
+        
+${nl.cta_headline}
+
+        
+
+${nl.cta_body}
+
+
+        ${nl.cta_button_text}
+      
+
+      
+      
+
+${nl.closing_line}
+
+
+      ${nl.ps_line ? '
+
+P.S. ' + nl.ps_line + '
+
+' : ''}
+    
+
+      
+
+*|UNSUB|*
+
+
+    
+
+
+
+
+`;
+return { html_email, subject_lines: JSON.stringify([nl.subject_line_1, nl.subject_line_2, nl.subject_line_3]), preview_text: nl.preview_text };
+
+ZAP 3 · STEP 4 — Create Mailchimp campaign:
+- Mailchimp HTTP POST to create campaign:
+  https://[server].api.mailchimp.com/3.0/campaigns
+  Authorization: Basic [base64 "apikey:[mc_api_key]"]
+  Content-Type: application/json
+  Body:
+  {
+    "type": "regular",
+    "recipients": { "list_id": "[mailchimp_list_id — from Brand Voice Config or constant]" },
+    "settings": {
+      "subject_line": "[nl.subject_line_1]",
+      "preview_text": "[nl.preview_text]",
+      "title": "[content_title] — Newsletter [today formatted YYYY-MM-DD]",
+      "from_name": "[bv_map.brand_name]",
+      "reply_to": "[reply_to_email — constant]",
+      "use_conversation": false
+    }
+  }
+- Extract: campaign_id, archive_url
+
+ZAP 3 · STEP 5 — Set Mailchimp campaign content:
+- Mailchimp HTTP PUT to set campaign content:
+  https://[server].api.mailchimp.com/3.0/campaigns/[campaign_id]/content
+  Body: { "html": "[html_email]" }
+
+ZAP 3 · STEP 6 — Schedule Mailchimp campaign (or save as draft):
+- Mailchimp HTTP POST to schedule campaign:
+  https://[server].api.mailchimp.com/3.0/campaigns/[campaign_id]/actions/schedule
+  Body: { "schedule_time": "[next Tuesday 10:00 AM ISO — calculate from today]" }
+  Note: If auto-scheduling is not preferred, use /actions/test to send a preview first, or leave as draft (skip this step and notify manually)
+
+ZAP 3 · STEP 7 — Store newsletter in Notion and update all logs:
+- Notion HTTP PATCH to append newsletter blocks to notion_assets_page_id:
+  Append heading_2 "📧 Newsletter Edition", then subheadings for each subject line variant, then the intro paragraph and key sections
+- Google Sheets "Create Row" in "Asset Tracker": Asset Type = "Newsletter", Content Preview = nl.intro_paragraph.substring(0,200), Status = "Scheduled", Mailchimp Campaign ID = campaign_id
+- Google Sheets "Update Row" in "Repurpose Master Log": Newsletter Created = "Y", Mailchimp Campaign ID = campaign_id
+- Post to Slack #content-ops: "📧 Newsletter created: *[content_title]* | 3 subject lines generated | Campaign: [campaign_id] | Scheduled for next Tuesday | Job: [job_id]"
+
+===============================================================
+ZAP 4 — SHORT-FORM CLIPS, THREAD & CAROUSEL GENERATION
+Trigger: Google Sheets "Row Updated" in "Repurpose Master Log" where Newsletter Created = "Y"
+===============================================================
+
+PURPOSE: Generate the remaining repurposed asset formats — a Twitter/X thread with 8-10 tweets, a short-form video script with hook/body/CTA structure, a carousel slide outline with a narrative arc, and a standalone quote bank of 10 branded quotes — store everything in Notion and the Asset Tracker, archive the complete bundle to a Google Doc, and finalize the job.
+
+ZAP 4 · STEP 1 — Load job data and extracted ideas:
+From trigger row: job_id, content_title, source_url, notion_assets_page_id, google_doc_id, social_posts_scheduled
+- Load extracted ideas from Job Staging tab
+
+ZAP 4 · STEP 2 — OpenAI generate Twitter thread (GPT-4o):
+- OpenAI Chat Completions:
+  System: "You are a master Twitter/X thread writer. Your threads always go viral because they deliver massive value with perfect pacing. Each tweet must stand alone AND lead naturally to the next. Return ONLY valid JSON."
+  User:
+  "Write a high-value Twitter/X thread repurposing this content. 8-10 tweets. Each tweet max 270 characters.
+
+  Content: [content_title]
+  Core message: [core_message]
+  Key ideas: [key_ideas.map(k=>k.idea).join(', ')]
+  Tips: [actionable_tips.join(', ')]
+  Thread hook: [thread_hook]
+
+  BRAND VOICE: [brand_voice_rules]
+
+  Rules:
+  - Tweet 1: IRRESISTIBLE hook that makes people stop scrolling (use number or bold claim)
+  - Tweets 2-8: One idea per tweet, clear and specific, add value with every tweet
+  - Tweet 9: Summary or 'the big takeaway'
+  - Tweet 10: CTA — follow, retweet, or link to full piece
+  - Each tweet must be under 270 characters
+  - NO thread filler — every tweet must earn its place
+
+  Return JSON: { 'tweets': ['string array — each tweet as a separate string, in order'] }"
+
+ZAP 4 · STEP 3 — OpenAI generate video script (GPT-4o):
+- OpenAI Chat Completions:
+  User:
+  "Write a short-form video script (60-90 seconds when spoken) for a social media video repurposing this content.
+
+  Content: [content_title]
+  Core message: [core_message]
+  Video hook: [video_hook]
+  Target audience: [target_audience || bv_map.audience_descriptor]
+  BRAND VOICE: [brand_voice_rules]
+
+  Return JSON:
+  {
+    'hook_script': 'string — first 5-7 seconds, pattern interrupt, spoken aloud (max 25 words)',
+    'problem_setup': 'string — 10-15 seconds, the pain point this content solves (max 50 words)',
+    'main_content': ['string array — 3-4 key points, each 10-15 seconds (max 40 words each)'],
+    'payoff': 'string — the big insight or revelation (15-20 seconds, max 65 words)',
+    'cta': 'string — 5-7 second call to action (max 25 words)',
+    'on_screen_text_suggestions': ['string array — 4-6 text overlays for the video'],
+    'b_roll_suggestions': ['string array — 4 suggested B-roll or visual concepts'],
+    'total_estimated_seconds': 'integer'
+  }"
+
+ZAP 4 · STEP 4 — OpenAI generate carousel outline (GPT-4o):
+- OpenAI Chat Completions:
+  User:
+  "Create a 7-10 slide carousel outline for Instagram/LinkedIn based on this content.
+
+  Content: [content_title]
+  Core message: [core_message]
+  Carousel concept: [carousel_concept]
+  Tips: [actionable_tips.join(', ')]
+  BRAND VOICE: [brand_voice_rules]
+
+  Return JSON:
+  {
+    'carousel_title': 'string — carousel series title',
+    'slides': [
+      {
+        'slide_number': integer,
+        'headline': 'string — bold 4-7 word slide headline',
+        'body': 'string — 20-40 word body text',
+        'design_note': 'string — brief design or visual suggestion'
+      }
+    ],
+    'cover_slide': {
+      'headline': 'string — attention-grabbing cover text',
+      'subheadline': 'string — supporting line',
+      'design_note': 'string'
+    },
+    'cta_slide': {
+      'headline': 'string',
+      'cta_text': 'string',
+      'design_note': 'string'
+    }
+  }"
+
+ZAP 4 · STEP 5 — OpenAI generate quote bank (GPT-4o):
+- OpenAI Chat Completions:
+  User:
+  "Create 10 shareable branded quotes from this content. Each quote should be standalone, punchy, and perfectly represent the brand voice.
+
+  Content: [content_title]
+  Memorable quotes from the piece: [memorable_quotes.join(' | ')]
+  Core ideas: [key_ideas.map(k=>k.idea).join(' | ')]
+  BRAND VOICE: [brand_voice_rules]
+
+  Rules:
+  - Each quote under 140 characters
+  - Mix of: direct wisdom, statistics reframed, contrarian takes, how-to insight
+  - All must feel original and shareable
+  - Attribute to brand: '— [bv_map.brand_name]'
+
+  Return JSON: { 'quotes': ['string array — 10 quotes each with attribution'] }"
+
+ZAP 4 · STEP 6 — Schedule Twitter thread in Buffer:
+- For each tweet in thread.tweets (Zapier Looping — up to 10):
+  Note: Buffer schedules each tweet of a thread separately with short intervals. For the thread effect on Twitter/X, use Twitter's native reply threading via the API — Buffer handles this natively with their thread scheduling feature.
+  - Buffer HTTP POST for tweet 1 (the hook): with linked thread flag
+  - Store: buffer_thread_ids array
+  Note: Alternatively, add all thread tweets to a single Google Doc section and manually post as a thread — flag in Slack for manual thread posting if Buffer doesn't support native threading on your plan.
+
+ZAP 4 · STEP 7 — Store all new assets in Notion assets page:
+- Notion HTTP PATCH to append to notion_assets_page_id:
+  Append: "## 🧵 Twitter Thread ([tweets.length] tweets)" + each tweet as a numbered list item
+  Append: "## 🎥 Video Script ([total_estimated_seconds]s)" + hook_script + problem_setup + main_content sections + cta
+  Append: "## 📊 Carousel Outline ([slides.length] slides)" + each slide as heading_3 + body
+  Append: "## 💬 Quote Bank (10 quotes)" + each quote as a blockquote
+
+ZAP 4 · STEP 8 — Create Google Doc bundle archive:
+- Google Docs HTTP POST to create new document:
+  Title: "[content_title] — Full Repurpose Bundle — [today formatted]"
+- Google Docs API batchUpdate to populate:
+  Insert full bundle: title, core message, all 5 social posts, newsletter copy, all thread tweets, video script, carousel outline, all 10 quotes
+  Use proper heading hierarchy (H1 for sections, H2 for sub-assets)
+- Store: bundle_doc_id, bundle_doc_url
+
+ZAP 4 · STEP 9 — Finalize all records:
+- Notion "Update Page" on notion_assets_page_id: Status = "Complete", Google Doc Bundle URL = bundle_doc_url
+- Notion "Update Page" on source page: Status = "Repurposed", Bundle URL = bundle_doc_url
+- Google Sheets "Update Row" in "Repurpose Master Log":
+  Status = "Complete", Thread Created = "Y", Script Created = "Y", Carousel Created = "Y", Quote Bank Created = "Y", Notion Assets Page URL = notion_assets_page_url, Google Doc Bundle URL = bundle_doc_url, Completed At = today ISO
+- Google Sheets "Update Row" in "Dedup Tracker": Status = "Complete"
+- Post to Slack #content-ops:
+  "✅ *Repurposing complete: [content_title]*
+  Assets generated:
+  📱 5 social posts (scheduled in Buffer)
+  📧 Newsletter (Mailchimp campaign created)
+  🧵 Twitter thread ([tweets.length] tweets)
+  🎥 Video script ([total_estimated_seconds]s)
+  📊 Carousel outline ([slides.length] slides)
+  💬 10 branded quotes
+  ──────────────────────
+  📋 Notion library: [notion_assets_page_url]
+  📄 Full bundle: [bundle_doc_url]
+  Job: [job_id]"
+
+===============================================================
+ZAP 5 — WEEKLY CONTENT ROI DIGEST
+Trigger: Schedule — every Monday at 7:30 AM
+===============================================================
+
+PURPOSE: Aggregate the week's repurposing activity, calculate content ROI metrics including assets generated per piece, reach multiplier, and scheduling completion rate, surface top-performing content types, and deliver a structured digest to the content team showing exactly how far each piece of long-form content was stretched.
+
+ZAP 5 · STEP 1 — Load week's repurposing data:
+- Google Sheets "Get Many Rows" from "Repurpose Master Log" where Created At >= last Monday
+- Google Sheets "Get Many Rows" from "Asset Tracker" where Asset Tracker timestamps >= last Monday
+
+ZAP 5 · STEP 2 — Calculate ROI metrics (Code — JavaScript):
+const jobs = JSON.parse(jobs_json);
+const assets = JSON.parse(assets_json);
+const today = new Date();
+const week_label = "Week of " + new Date(today - 7 * 86400000).toLocaleDateString("en-US",{month:"long",day:"numeric"});
+
+const completed = jobs.filter(j => j.fields["Status"] === "Complete");
+const total_jobs = jobs.length;
+const social_posts = assets.filter(a => a.fields["Asset Type"]?.includes("Post")).length;
+const newsletters = assets.filter(a => a.fields["Asset Type"] === "Newsletter").length;
+const threads = assets.filter(a => a.fields["Asset Type"] === "Twitter Thread").length;
+const scripts = assets.filter(a => a.fields["Asset Type"] === "Video Script").length;
+const carousels = assets.filter(a => a.fields["Asset Type"] === "Carousel Outline").length;
+const quotes = assets.filter(a => a.fields["Asset Type"] === "Quote Bank").length;
+const total_assets = assets.length;
+const avg_assets = total_jobs > 0 ? (total_assets / total_jobs).toFixed(1) : 0;
+const scheduled = assets.filter(a => a.fields["Status"] === "Scheduled" || a.fields["Status"] === "Live").length;
+const schedule_rate = total_assets > 0 ? Math.round(scheduled/total_assets*100) : 0;
+
+// Reach multiplier: avg of per-job estimates
+const avg_reach = completed.length > 0
+  ? Math.round(completed.reduce((s,j)=>s+parseInt(j.fields["Reach Multiplier Estimate"]||0),0)/completed.length)
+  : 0;
+
+// By content type
+const by_type = {};
+jobs.forEach(j => {const t=j.fields["Content Type"]||"Unknown";by_type[t]=(by_type[t]||0)+1;});
+const type_breakdown = Object.entries(by_type).map(([k,v])=>k+": "+v).join(" | ");
+
+const top_piece = completed.sort((a,b)=>parseInt(b.fields["Reach Multiplier Estimate"]||0)-parseInt(a.fields["Reach Multiplier Estimate"]||0))[0];
+
+return { week_label, total_jobs, completed_count: completed.length, total_assets, avg_assets, social_posts, newsletters, threads, scripts, carousels, quotes, schedule_rate, avg_reach, type_breakdown, top_piece_title: top_piece?.fields["Content Title"] || "N/A" };
+
+ZAP 5 · STEP 3 — Update Weekly Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Weekly Digest Summary": all metrics
+
+ZAP 5 · STEP 4 — Post digest to Slack #content-ops:
+- Slack post:
+  "*Content Repurposing ROI Digest — [week_label]*
+  ─────────────────────────────
+  Pieces repurposed: [total_jobs] | Completed: [completed_count]
+  Total assets generated: [total_assets] (avg [avg_assets] per piece)
+  ─────────────────────────────
+  📱 Social posts: [social_posts] scheduled | 🧵 Threads: [threads]
+  📧 Newsletters: [newsletters] | 🎥 Scripts: [scripts]
+  📊 Carousels: [carousels] | 💬 Quote banks: [quotes]
+  ─────────────────────────────
+  Scheduling completion: [schedule_rate]%
+  Avg reach multiplier: [avg_reach]× per piece
+  By content type: [type_breakdown]
+  🏆 Top piece: [top_piece_title]"
+
+ZAP 5 · STEP 5 — Send Gmail digest to content leadership:
+- Gmail "Send Email" to content_team_email (constant):
+  Subject: "Weekly Content ROI Report — [total_assets] assets from [total_jobs] pieces — [week_label]"
+  Body: full digest + links to Notion repurpose library and Google Sheets log
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every OpenAI API call, check for a valid message content in the response; if empty or error → wait 10 seconds and retry once; if retry fails → set job Status = "Failed — AI Error", post to Slack #content-ops: "OpenAI call failed for [content_title] at [Zap name]. Job: [job_id]. Manual retry required." → stop
+- JSON parsing of OpenAI responses: always wrap JSON.parse() in try-catch; if parse fails (OpenAI occasionally returns markdown fences despite instructions) → strip fences: const clean = response.replace(/```json/g,"").replace(/```/g,"").trim(); try JSON.parse(clean) again; if still fails → log raw response to Job Staging tab for debugging and alert Slack
+- After every Buffer API call, check for success: true in the response; if false → log "Buffer scheduling failed for [platform]: [error_message]" to Asset Tracker; continue to next platform (one platform failure should not block the rest); alert Slack only if 3+ platforms fail
+- After every Mailchimp API call, check HTTP status; if 400 → "Mailchimp campaign creation failed — check list_id and from_email settings"; if 403 → "Mailchimp API key invalid"; log full error to Repurpose Master Log Notes; skip newsletter scheduling but continue the rest of the pipeline
+- After every Notion API write, check HTTP status; if 400 → "Notion property mismatch — check database schema matches config"; if 409 (conflict) → wait 3 seconds and retry once; Notion write failures should not stop asset generation — the Google Doc bundle and Google Sheets logs are sufficient fallbacks
+- After every Google Docs API call, confirm document_id in response; if empty → log "Google Doc creation failed for bundle" to Repurpose Master Log; continue — the Notion assets page is the primary asset store; the Google Doc is a convenience archive
+- Job Staging pattern: to pass extracted_ideas_json between Zap 1 and downstream Zaps without relying on Airtable or Notion retrieval in each Zap, create a "Job Staging" Google Sheets tab with one row per job_id storing the extracted_ideas JSON as a single column value (truncated to Google Sheets 50,000 char cell limit). Each downstream Zap reads from this tab by job_id. This avoids repeated Notion API calls and reduces latency across the pipeline
+- Twitter thread scheduling: Buffer's native API (v1) does not fully support Twitter thread creation via API on all plan levels. If Buffer does not support thread scheduling, use the Google Doc bundle as the thread source and post to Slack with the full thread content for manual scheduling. Flag this in the Slack #content-ops notification: "🧵 Thread ready for manual posting: [bundle_doc_url]"
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the content operations owner's email address
+
+n8n Prompt
+< to be filled later >
+-------------------------------------

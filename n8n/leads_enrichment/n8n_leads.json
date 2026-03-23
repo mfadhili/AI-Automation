@@ -1,0 +1,105 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "path": "lead-enrichment-upload",
+        "options": {}
+      },
+      "id": "Webhook",
+      "name": "Upload CSV",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "fileFormat": "csv"
+      },
+      "id": "ReadCSV",
+      "name": "Read CSV",
+      "type": "n8n-nodes-base.spreadsheetFile",
+      "typeVersion": 1,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "function titleCase(str=''){\n return str.toLowerCase().split(' ').filter(Boolean).map(w=>w[0].toUpperCase()+w.slice(1)).join(' ');\n}\n\nfunction splitName(full=''){\n const p=full.trim().split(/\\s+/);\n return {first:p[0]||'', last:p.slice(1).join(' ')||''};\n}\n\nreturn items.map(item=>{\n const r=item.json;\n let first=r.firstName||'';\n let last=r.lastName||'';\n if(!first||!last){\n   const s=splitName(r.fullName||'');\n   first=first||s.first;\n   last=last||s.last;\n }\n const domain=(r.companyDomain||r.companyWebsite||'').replace(/https?:\\/\\//,'').replace(/\\/.*/,'');\n return {json:{\n   firstName:titleCase(first),\n   lastName:titleCase(last),\n   linkedinUrl:r.linkedinUrl,\n   company:r.company,\n   companyDomain:domain\n }};\n});"
+      },
+      "id": "Normalize",
+      "name": "Normalize Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [650, 300]
+    },
+    {
+      "parameters": {
+        "operation": "removeDuplicates",
+        "fieldsToCompare": ["linkedinUrl"]
+      },
+      "id": "Dedup",
+      "name": "Deduplicate",
+      "type": "n8n-nodes-base.itemLists",
+      "typeVersion": 1,
+      "position": [860, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anymailfinder.com/v5/find-email",
+        "jsonParameters": true,
+        "options": {},
+        "bodyParametersJson": "{\n \"first_name\": \"{{$json.firstName}}\",\n \"last_name\": \"{{$json.lastName}}\",\n \"domain\": \"{{$json.companyDomain}}\"\n }",
+        "headerParametersJson": "{\n \"Authorization\": \"Bearer YOUR_ANYMAILFINDER_API_KEY\"\n }"
+      },
+      "id": "AnyMailFinder",
+      "name": "Find Email",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 2,
+      "position": [1080, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.neverbounce.com/v4/single/check",
+        "responseFormat": "json",
+        "queryParametersJson": "{\n \"key\": \"YOUR_NEVERBOUNCE_API_KEY\",\n \"email\": \"{{$json.email}}\"\n }"
+      },
+      "id": "NeverBounce",
+      "name": "Verify Email",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 2,
+      "position": [1300, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(i=>{\n const r=i.json;\n const status=r.result||r.status;\n return {json:{\n   ...r,\n   verificationStatus:status,\n   outreach_ready: status === 'valid'\n }};\n});"
+      },
+      "id": "Flag",
+      "name": "Flag Outreach Ready",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [1520, 300]
+    }
+  ],
+  "connections": {
+    "Upload CSV": {
+      "main": [[{ "node": "Read CSV", "type": "main", "index": 0 }]]
+    },
+    "Read CSV": {
+      "main": [[{ "node": "Normalize Data", "type": "main", "index": 0 }]]
+    },
+    "Normalize Data": {
+      "main": [[{ "node": "Deduplicate", "type": "main", "index": 0 }]]
+    },
+    "Deduplicate": {
+      "main": [[{ "node": "Find Email", "type": "main", "index": 0 }]]
+    },
+    "Find Email": {
+      "main": [[{ "node": "Verify Email", "type": "main", "index": 0 }]]
+    },
+    "Verify Email": {
+      "main": [[{ "node": "Flag Outreach Ready", "type": "main", "index": 0 }]]
+    }
+  }
+}

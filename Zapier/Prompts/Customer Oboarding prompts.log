@@ -1,0 +1,2251 @@
+
+---------------------------------------
+Automation Name
+Welcome Flows
+
+Zapier Prompt
+Build a welcome flow automation called "Welcome Flows" that triggers the moment a new customer signs up, automatically segments them by persona and plan tier, enrols them into the correct timed email sequence via Mailchimp or ActiveCampaign, fires contextual in-app messages via Intercom, tracks activation milestones, detects users who stall before reaching their first value moment, and re-engages them automatically — reducing time-to-value and cutting early churn.
+
+ZAPIER APPS TO USE:
+- Mailchimp (add subscriber, add to audience, add tag, remove tag, add to customer journey, get member info)
+- ActiveCampaign (create/update contact, add to automation, add tag, create deal, get contact)
+- HubSpot (create/update contact, update lifecycle stage, create task, log activity, get contact, get company)
+- Intercom (create/update user, add tag, send in-app message, create conversation, get user, add note)
+- Slack (DM to CS rep, post to #new-signups, post to #churn-risk)
+- Google Sheets (welcome flow log, persona routing rules, activation milestone definitions, sequence timing config, CS rep directory)
+- Gmail (send personal welcome email from CS rep for enterprise/high-value signups)
+
+BUILD AS SIX SEPARATE ZAPS. All write to a shared Google Sheets master log. All update HubSpot as the system of record.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Welcome Flow Engine" with the following tabs:
+
+1. "Welcome Flow Log" — one row per signup event, all Zaps append here
+   Columns: Timestamp | User ID | Email | First Name | Last Name | Company | Plan Tier | Persona | Signup Source | Country | Sequence Enrolled | Intercom Tagged | HubSpot Contact ID | ActiveCampaign Contact ID | Mailchimp Subscriber ID | Activation Milestone Reached | Activation Date | Days to Activate | Re-engagement Triggered (Y/N) | Re-engagement Date | CS Rep Assigned | Churned Early (Y/N) | Notes
+
+2. "Persona Routing Rules" — maps signup attributes to persona segments and sequences
+   Columns: Rule ID | Plan Tier | Company Size | Job Role Keywords | Industry | Persona Label | Mailchimp Audience ID | Mailchimp Tag | ActiveCampaign Automation ID | ActiveCampaign Tag | Intercom Tag | Sequence Name | Welcome Email Template | Day 3 Email Template | Day 7 Email Template | Day 14 Email Template | CS Rep Required (Y/N) | Notes
+   Pre-populate with your personas. Example rows:
+   "1 | Free | 1-10 | founder,solo,indie | Any | Solo Founder | mc_free_audience | solo-founder | ac_auto_free | free-user | intercom_free | Free Starter Flow | tmpl_welcome_solo | tmpl_d3_solo | tmpl_d7_solo | tmpl_d14_solo | No"
+   "2 | Pro | 11-200 | manager,head,lead,director | Any | SMB Power User | mc_pro_audience | smb-pro | ac_auto_pro | pro-user | intercom_pro | Pro Growth Flow | tmpl_welcome_smb | tmpl_d3_smb | tmpl_d7_smb | tmpl_d14_smb | No"
+   "3 | Enterprise | 201+ | vp,cto,coo,chief,executive | Any | Enterprise Buyer | mc_ent_audience | enterprise | ac_auto_ent | enterprise-user | intercom_ent | Enterprise White Glove | tmpl_welcome_ent | tmpl_d3_ent | tmpl_d7_ent | tmpl_d14_ent | Yes"
+
+3. "Activation Milestone Definitions" — defines what counts as "activated" per plan tier
+   Columns: Plan Tier | Milestone Name | Description | Check Method | Expected Days to Activate | Warning Threshold Days | Critical Threshold Days
+   Example:
+   "Free | First Action | User completed their first core action in-product | HubSpot property 'First Action Completed' = true | 3 | 5 | 7"
+   "Pro | Integration Connected | User connected at least one integration | HubSpot property 'Integration Count' >= 1 | 5 | 7 | 10"
+   "Enterprise | Team Member Invited | User invited at least one teammate | HubSpot property 'Team Members Invited' >= 1 | 7 | 10 | 14"
+
+4. "Sequence Timing Config" — defines the send schedule per persona
+   Columns: Persona | Email Number | Delay After Signup (hours) | Subject Line | Template ID (Mailchimp) | Automation ID (ActiveCampaign) | Send Time Preference | Day of Week Restriction | Notes
+   Example: "Solo Founder | 1 | 0 | Welcome! Here's how to get started | mc_tmpl_01 | ac_tmpl_01 | Any | Any | Send immediately on signup"
+   "Solo Founder | 2 | 72 | Your first 3 days checklist | mc_tmpl_02 | ac_tmpl_02 | 9AM local | Mon-Fri | Delay 3 days"
+
+5. "CS Rep Directory" — maps plan tier and region to assigned CS rep
+   Columns: Plan Tier | Region | CS Rep Name | Rep Email | Rep Slack ID | Rep HubSpot Owner ID | Calendly Link | Max Signups Per Day
+
+6. "Re-engagement Rules" — defines re-engagement triggers by stall type
+   Columns: Plan Tier | Stall Type | Trigger Condition | Day to Fire | Email Template | Intercom Message | Slack Alert (Y/N) | CS Rep Outreach Required | Notes
+
+===============================================================
+ZAP 1 — SIGNUP CAPTURE & INITIAL PROFILE CREATION
+Trigger: new user signs up
+===============================================================
+
+PURPOSE: Detect every new signup from any source, normalise the data, create or update records in HubSpot, ActiveCampaign, Mailchimp, and Intercom simultaneously, and hand off to Zap 2 by writing a "Segmentation Pending" status to HubSpot.
+
+TRIGGER OPTIONS (build separate versions per source or combine with Zapier Paths):
+  Version A — Webhook (Catch Hook): your product backend POSTs a signup event payload to a Zapier webhook URL containing: user_id, email, first_name, last_name, company_name, company_size, job_title, plan_tier, signup_source, country, timezone, referral_source, utm_source, utm_medium, utm_campaign, utm_content, signup_timestamp, trial_end_date (if applicable)
+  Version B — HubSpot Form Submission: new form submission on your signup form; extract all available contact fields
+  Version C — Typeform: new entry on your signup or onboarding questionnaire; map all question fields by ID to named variables
+
+For all trigger versions, normalise these fields before proceeding:
+  email (lowercase, trimmed), first_name (capitalised), last_name (capitalised), company_name (trimmed), plan_tier (normalise to "Free" / "Pro" / "Enterprise" / "Trial"), signup_timestamp (ISO 8601), country (ISO 3166-1 alpha-2 if possible)
+
+ZAP 1 · STEP 1 — Deduplicate check (HubSpot + ActiveCampaign):
+- HubSpot "Find Contact" by email
+  - If found: store hs_contact_id, check hs_lifecyclestage — if already "customer" → this is a re-signup or plan change, not a new user; update the existing record, add a note "Re-signup or plan upgrade detected", skip Mailchimp/AC new subscriber creation, and stop Zap (handle upgrades separately)
+  - If not found: proceed to create new records
+- ActiveCampaign "Get Contact by Email"
+  - If found: store ac_contact_id
+  - If not found: flag for creation in Step 2
+
+ZAP 1 · STEP 2 — Create contact records in all four platforms simultaneously:
+
+HubSpot "Create or Update Contact":
+  email, firstname, lastname, company, jobtitle, hs_lead_source = signup_source, lifecyclestage = "customer", plan_tier (custom property), signup_timestamp (custom property), country, timezone, trial_end_date (custom property), utm_source, utm_campaign, hs_analytics_source_data_1 = utm_source, hs_analytics_source_data_2 = utm_campaign
+  Store returned hs_contact_id
+
+ActiveCampaign "Create or Update Contact":
+  email, first_name, last_name, phone (if available), organisation = company_name
+  Set custom fields: Plan Tier = plan_tier, Signup Source = signup_source, Signup Date = signup_timestamp, UTM Source = utm_source, UTM Campaign = utm_campaign, Country = country
+  Store returned ac_contact_id
+
+Mailchimp "Add or Update Subscriber":
+  email_address, status = "subscribed", merge_fields: FNAME = first_name, LNAME = last_name, COMPANY = company_name, PLAN = plan_tier, SOURCE = signup_source, COUNTRY = country, SIGNUPDATE = signup_timestamp
+  Store returned mailchimp_id
+  Note: Do NOT add to any audience yet — Zap 2 handles audience assignment after segmentation
+
+Intercom "Create or Update User":
+  email, name = first_name + " " + last_name, user_id = user_id (from your product backend), company_id = company_name (Intercom will create a company record), plan = plan_tier, signed_up_at = signup_timestamp, custom_attributes: job_title, country, signup_source, utm_source, utm_campaign, trial_end_date
+  Store returned intercom_user_id
+
+ZAP 1 · STEP 3 — Write initial HubSpot status to trigger Zap 2:
+- HubSpot "Update Contact": set custom property "Welcome Flow Status" = "Segmentation Pending"
+- HubSpot "Update Contact": set custom property "User ID" = user_id (your product's internal user ID, needed for activation tracking later)
+
+ZAP 1 · STEP 4 — Post new signup notification to Slack #new-signups:
+- Post message: "New signup: [first_name] [last_name] | [company_name] | Plan: [plan_tier] | Source: [signup_source] | Country: [country] | UTM: [utm_campaign]"
+- If plan_tier = "Enterprise" → additionally post to #sales-pipeline: "Enterprise signup: [first_name] at [company_name] — CS assignment needed."
+
+ZAP 1 · STEP 5 — Append initial row to "Welcome Flow Log" Google Sheet:
+  Timestamp = signup_timestamp, User ID, Email, First Name, Last Name, Company, Plan Tier, Signup Source, Country, all other available fields, Sequence Enrolled = "Pending", HubSpot Contact ID, ActiveCampaign Contact ID, Mailchimp Subscriber ID
+
+===============================================================
+ZAP 2 — PERSONA SEGMENTATION & SEQUENCE ENROLMENT
+Trigger: HubSpot "Contact Property Updated" where "Welcome Flow Status" changes to "Segmentation Pending"
+===============================================================
+
+PURPOSE: Classify the new user into a persona segment using job title, plan tier, company size, and industry signals, look up the correct sequence configuration, enrol them into the right Mailchimp audience and ActiveCampaign automation, tag them in Intercom, and assign a CS rep if required.
+
+ZAP 2 · STEP 1 — Retrieve full contact from HubSpot:
+- HubSpot "Get Contact" using hs_contact_id: retrieve all properties including jobtitle, company, plan_tier, country, signup_source, user_id, utm_campaign, hs_analytics_source
+
+ZAP 2 · STEP 2 — Classify persona (Zapier Code — JavaScript):
+const title = (job_title || "").toLowerCase();
+const size = parseInt(company_size) || 0;
+const plan = (plan_tier || "").toLowerCase();
+const industry_raw = (industry || "").toLowerCase();
+
+// Seniority detection
+let seniority = "individual";
+if (["ceo","cto","coo","cfo","founder","owner","president","vp","vice president","chief"].some(k => title.includes(k))) seniority = "executive";
+else if (["director","head of","principal","lead"].some(k => title.includes(k))) seniority = "director";
+else if (["manager","senior","sr."].some(k => title.includes(k))) seniority = "manager";
+
+// Role detection
+let role = "other";
+if (["engineer","developer","dev","technical","architect","data"].some(k => title.includes(k))) role = "technical";
+else if (["marketing","growth","demand","content","seo","brand"].some(k => title.includes(k))) role = "marketing";
+else if (["sales","account","revenue","bdr","sdr","ae"].some(k => title.includes(k))) role = "sales";
+else if (["ops","operations","process","product","pm"].some(k => title.includes(k))) role = "ops";
+else if (["founder","solo","indie","freelance"].some(k => title.includes(k))) role = "founder";
+
+// Company size tier
+let size_tier = "solo";
+if (size >= 201) size_tier = "enterprise";
+else if (size >= 51) size_tier = "mid-market";
+else if (size >= 11) size_tier = "smb";
+
+// Persona assignment
+let persona = "General User";
+if (plan === "enterprise" || (size >= 201 && seniority === "executive")) persona = "Enterprise Buyer";
+else if (plan === "pro" && seniority === "director") persona = "SMB Power User";
+else if (plan === "pro" && role === "technical") persona = "Technical Pro";
+else if (plan === "pro" && role === "marketing") persona = "Marketing Pro";
+else if (plan === "free" && role === "founder") persona = "Solo Founder";
+else if (plan === "free" || plan === "trial") persona = "Free Explorer";
+
+return { persona, seniority, role, size_tier };
+
+ZAP 2 · STEP 3 — Look up sequence configuration (Google Sheets "Persona Routing Rules"):
+- Google Sheets "Lookup Row" matching Persona Label = persona AND Plan Tier = plan_tier
+- Extract: mailchimp_audience_id, mailchimp_tag, ac_automation_id, ac_tag, intercom_tag, sequence_name, welcome_email_template, cs_rep_required
+- If no match → use default row where Persona Label = "General User"
+
+ZAP 2 · STEP 4 — Enrol in Mailchimp audience and tag:
+- Mailchimp "Add Subscriber to Audience": audience_id = mailchimp_audience_id, email = contact_email, status = "subscribed", tags = [mailchimp_tag, plan_tier, persona, signup_source]
+- Mailchimp "Add Tag to Subscriber": add tag = persona (normalised, lowercase-hyphenated)
+- If plan_tier = "Trial": also add tag "trial-user" and set merge field TRIALEND = trial_end_date
+- If the subscriber already exists in this audience (from dedup in Zap 1) → use "Update Subscriber" instead of "Add Subscriber"
+
+ZAP 2 · STEP 5 — Enrol in ActiveCampaign automation:
+- ActiveCampaign "Add Contact to Automation": automation_id = ac_automation_id, contact_id = ac_contact_id
+- ActiveCampaign "Add Tag": tag = ac_tag, also add persona tag and plan_tier tag
+- ActiveCampaign "Create Deal" (for Pro and Enterprise only):
+  - Pipeline: "Onboarding Pipeline"
+  - Stage: "Just Signed Up"
+  - Title: "[company_name] — [plan_tier] Onboarding"
+  - Value: 0 (populate later when LTV is known)
+  - Owner: assign using CS Rep Directory lookup in Step 7
+
+ZAP 2 · STEP 6 — Tag user in Intercom:
+- Intercom "Add Tag to User": tag = intercom_tag from routing rules; also add persona tag and plan_tier tag
+- Intercom "Update User": set custom attributes: persona = persona, seniority = seniority, role = role, size_tier = size_tier, sequence_enrolled = sequence_name, segment = mailchimp_tag
+- If plan_tier = "Enterprise": Intercom "Create Conversation" — create an outbound message from CS rep to the user: "Hi [first_name], I'm [cs_rep_name] and I'll be your dedicated point of contact. I'd love to set up a quick onboarding call — here's my calendar: [rep_calendly_link]. Looking forward to connecting!"
+
+ZAP 2 · STEP 7 — Assign CS rep (for Enterprise and cs_rep_required = "Yes"):
+- Google Sheets "Lookup Row" in "CS Rep Directory" matching Plan Tier = plan_tier AND Region = country (or continent group)
+- Extract: cs_rep_name, rep_email, rep_slack_id, rep_hubspot_owner_id, rep_calendly_link
+- HubSpot "Update Contact": set hubspot_owner_id = rep_hubspot_owner_id, set custom property "CS Rep Assigned" = cs_rep_name
+- ActiveCampaign "Update Contact": set owner to matched rep
+- Slack DM to rep_slack_id: "New [plan_tier] signup assigned to you: [first_name] [last_name] at [company_name]. Persona: [persona]. Email: [email]. Signup source: [signup_source]. HubSpot: [hs_contact_link]. Please send your intro message within 2 hours."
+- Gmail "Send Email" (for Enterprise only): from rep_email, to contact_email:
+  Subject: "Welcome to [Product] — I'm your dedicated onboarding contact"
+  Body: "Hi [first_name], Welcome to [Product Name]! I'm [cs_rep_name] and I'll be personally supporting your team at [company_name] as you get started. I'd love to schedule a quick 30-minute onboarding call to make sure you get the most out of [Product] from day one. Here's my calendar: [rep_calendly_link]. Talk soon, [cs_rep_name]"
+
+ZAP 2 · STEP 8 — Update HubSpot and hand off to Zap 3:
+- HubSpot "Update Contact":
+  "Welcome Flow Status" = "Sequence Enrolled"
+  "Persona" = persona (custom property)
+  "Sequence Name" = sequence_name
+  "Seniority" = seniority
+  "Role" = role
+  "CS Rep Assigned" = cs_rep_name (if applicable)
+  "Segmentation Date" = today
+- Update "Welcome Flow Log" row: Persona = persona, Sequence Enrolled = sequence_name, Intercom Tagged = "Yes", CS Rep Assigned = cs_rep_name
+
+===============================================================
+ZAP 3 — TIMED EMAIL WELCOME SEQUENCE
+Trigger: HubSpot "Contact Property Updated" where "Welcome Flow Status" changes to "Sequence Enrolled"
+===============================================================
+
+PURPOSE: Deliver a timed, persona-specific multi-email welcome sequence via Mailchimp or ActiveCampaign with personalised content, behavioural suppression (stop if user activates), and engagement tracking at each step.
+
+Note: If you are using ActiveCampaign's native automation builder, Zap 2 Step 5 (enrolment in AC automation) already handles the full email sequence natively — in that case Zap 3 should be used only for Mailchimp sequences OR as a supplementary layer for HubSpot logging and Intercom sync at each send event. If you rely entirely on ActiveCampaign automations, skip building Zap 3 and instead connect AC's automation events back to Zapier via AC webhook at each email step.
+
+For Mailchimp-based sequences or hybrid setups, build Zap 3 as follows:
+
+ZAP 3 · STEP 1 — Retrieve persona and sequence config from HubSpot:
+- HubSpot "Get Contact": retrieve persona, sequence_name, plan_tier, mailchimp_audience_id, mailchimp_tag, activation_milestone_reached (custom property, starts as false), welcome_flow_status, email, first_name, company_name
+
+ZAP 3 · STEP 2 — Load sequence timing from Google Sheets:
+- Google Sheets "Get Many Rows" from "Sequence Timing Config" where Persona = persona, ordered by Email Number ascending
+- Store the full sequence schedule as a list: [{email_number, delay_hours, subject, mailchimp_template_id, send_time_pref, day_restriction}, ...]
+
+ZAP 3 · STEP 3 — Send Email 1 — Immediate welcome (delay = 0 hours):
+- Before sending, run suppression check: HubSpot "Get Contact" — check "Unsubscribed" = false AND "Welcome Flow Status" != "Activated" AND "Welcome Flow Status" != "Churned"
+- Mailchimp "Send Campaign to Single Subscriber" OR use Mailchimp "Customer Journeys" by tagging the subscriber with a journey-trigger tag:
+  - Tag = "send-welcome-email-1-[persona]" (configure a Mailchimp Customer Journey that triggers on this tag being applied and sends Email 1 immediately)
+  - Alternatively: use a Mailchimp transactional email (Mandrill) to send the welcome template directly if you need precise timing control
+- Email 1 content tokens: {{first_name}}, {{company_name}}, {{plan_tier}}, {{product_name}}, {{getting_started_url}}, {{cs_rep_name}} (if assigned), {{rep_calendly_link}} (if Enterprise)
+- Log email send event to HubSpot: HubSpot "Create Engagement — Email" associated with contact, subject = email_subject, direction = OUTBOUND, timestamp = now
+- Intercom "Add Note to User": "Welcome Email 1 sent — [sequence_name] — [timestamp]"
+
+ZAP 3 · STEP 4 — Schedule Email 2 (Day 3 check-in):
+- Zapier Delay "Wait" step: delay 72 hours (3 days) from signup_timestamp
+- After delay, run suppression check again: HubSpot "Get Contact" — if "activation_milestone_reached" = true → skip this email (user is activated, switch to activation celebration sequence instead); if "Unsubscribed" = true → stop Zap
+- If not suppressed: apply Mailchimp tag "send-welcome-email-2-[persona]" OR send via Mandrill
+- Email 2 subject and template: retrieved from Sequence Timing Config row where Email Number = 2
+- Content focus: Day 3 check-in — highlight one key feature, link to a how-to guide or video relevant to persona role, include a CTA to complete the activation milestone specific to their plan tier
+- Log to HubSpot and Intercom as in Step 3
+
+ZAP 3 · STEP 5 — Schedule Email 3 (Day 7 value deepening):
+- Zapier Delay "Wait": delay 168 hours (7 days) from signup_timestamp
+- Run suppression check: if activated → send activation-specific email instead of standard Day 7; if unsubscribed → stop
+- Email 3 content focus: share a case study or success story relevant to persona industry; include social proof (customer quote or metric); CTA = book a live demo or join a group onboarding webinar
+- Log to HubSpot and Intercom
+
+ZAP 3 · STEP 6 — Schedule Email 4 (Day 14 commitment moment):
+- Zapier Delay "Wait": delay 336 hours (14 days) from signup_timestamp
+- Run suppression check: if activated AND plan_tier = "Free" → send upgrade prompt email; if activated AND plan_tier = "Pro" or "Enterprise" → send "What's next" expansion email; if NOT activated → do NOT send this email (Zap 6 handles re-engagement for non-activated users); if unsubscribed → stop
+- For activated Free users — upgrade prompt email:
+  Subject: "[first_name], you're outgrowing the free plan"
+  Body: personalised upgrade benefits based on their usage pattern (look up HubSpot custom property "Feature Usage Score" if available), with a link to upgrade page and a limited-time offer tag if applicable
+- For activated Pro/Enterprise users — expansion email:
+  Subject: "What [company_name]'s team can do next with [Product]"
+  Body: highlight advanced features, team collaboration capabilities, integration options relevant to their tech stack; CTA = book an advanced features walkthrough
+- Log to HubSpot and Intercom; update "Welcome Flow Log" with final sequence status
+
+ZAP 3 · STEP 7 — Mark sequence complete in HubSpot:
+- HubSpot "Update Contact": "Welcome Flow Status" = "Sequence Complete", "Welcome Sequence Completed Date" = today
+- Mailchimp "Remove Tag": remove the sequence trigger tags to prevent duplicate sends
+- ActiveCampaign "Add Tag": "welcome-sequence-complete"
+- Intercom "Add Note": "Welcome email sequence complete — [sequence_name] — [date]"
+- Update "Welcome Flow Log" row with Sequence Enrolled = sequence_name + " (Complete)"
+
+===============================================================
+ZAP 4 — IN-APP MESSAGE SEQUENCE (INTERCOM)
+Trigger: HubSpot "Contact Property Updated" where "Welcome Flow Status" changes to "Sequence Enrolled"
+Runs in parallel with Zap 3 — both trigger on the same status change
+===============================================================
+
+PURPOSE: Complement the email sequence with timed, contextual in-app messages via Intercom that guide the user through the product interface at exactly the right moment in their onboarding journey.
+
+ZAP 4 · STEP 1 — Retrieve user context from HubSpot and Intercom:
+- HubSpot "Get Contact": persona, plan_tier, first_name, company_name, user_id, sequence_name, cs_rep_name (if assigned)
+- Intercom "Get User" by email: intercom_user_id, last_seen_at, session_count, custom attributes
+
+ZAP 4 · STEP 2 — Send In-App Message 1 (immediate — triggered on first login after signup):
+Note: Because Intercom triggers on first session natively, this step uses an Intercom "Send In-App Message" action triggered by Zapier immediately on signup, with Intercom's delivery logic ensuring the message appears on first login.
+- Intercom "Send In-App Message" to intercom_user_id:
+  - Message type: "chat" (appears as a chat bubble in-app)
+  - Message body (personalised by persona):
+    - Solo Founder: "Hi [first_name]! Welcome — I know you're busy so I'll keep this quick. The fastest way to see value is to [specific first action for this persona]. It takes about 2 minutes. Want me to walk you through it?"
+    - SMB Power User: "Hey [first_name], welcome to [Product]! Your team at [company_name] is going to love this. To get started, I'd recommend [specific action]. Need any help?"
+    - Enterprise Buyer: "Welcome, [first_name]! Your dedicated onboarding specialist [cs_rep_name] will be reaching out shortly. In the meantime, here's your personalised setup guide: [setup_guide_url]."
+    - Technical Pro: "Hey [first_name], welcome! If you want to dive straight in, check out our API docs and [integration_name] integration. Let me know if you hit any snags."
+    - Free Explorer: "Hi [first_name]! Welcome — you're on the free plan which gives you [X key feature]. Here's a 90-second walkthrough to help you get started: [video_url]."
+  - From: cs_rep_name (if assigned) OR "The [Product] Team"
+  - Open in: the most relevant product section for this persona's first action
+
+ZAP 4 · STEP 3 — Schedule In-App Message 2 (Day 2 — feature spotlight):
+- Zapier Delay "Wait": 48 hours
+- Suppression check: Intercom "Get User" — if session_count = 0 (user has never logged in since signup) → skip this in-app message and instead fire an email re-engagement trigger (post to a "Dormant Users" Slack channel and set HubSpot "Never Logged In" = true)
+- Intercom "Send In-App Message":
+  - Content: highlight one specific feature relevant to persona that delivers a "wow moment"
+  - Include a direct deep-link to that feature in the CTA button
+  - For Technical Pro: show a code snippet or API call example
+  - For Marketing Pro: show a metrics/analytics screenshot or template library link
+  - For Solo Founder: show a time-saving automation or template
+
+ZAP 4 · STEP 4 — Schedule In-App Message 3 (Day 5 — activation nudge):
+- Zapier Delay "Wait": 120 hours (5 days)
+- Check HubSpot "activation_milestone_reached" property: if true → send a congratulatory in-app message instead (see Step 5 below); if false → send activation nudge
+- Activation nudge message (persona-specific):
+  - Solo Founder: "Quick check-in, [first_name] — have you had a chance to [activation action]? Most founders see their first results within [X] minutes of doing this. Want a hand?"
+  - SMB Power User: "Hey [first_name] — [activation action] is the single most impactful thing you can do in your first week. Your peers at similar companies typically do it by day 3. Ready to try?"
+  - Enterprise Buyer: "[first_name], your team setup is the key milestone in your first 2 weeks. Have you been able to invite any teammates yet? Your CS rep [cs_rep_name] can jump on a quick call to help."
+  - Include a CTA button: "Do it now →" linking directly to the activation step in-product
+
+ZAP 4 · STEP 5 — Activation celebration message (triggered when HubSpot "activation_milestone_reached" = true):
+- This step is triggered by a separate HubSpot property change (connect Zap 5 to fire this):
+- Intercom "Send In-App Message": "You did it, [first_name]! You've completed your first [milestone name] — you're officially set up. Here's what to explore next: [next feature link]. Keep going!"
+- Intercom "Add Tag": "activated"
+- Intercom "Remove Tag": any "onboarding-pending" or "not-activated" tags
+
+ZAP 4 · STEP 6 — Log all Intercom messages to HubSpot:
+After each Intercom message send, use HubSpot "Create Engagement — Note" on the contact record:
+"In-app message sent via Intercom: [message summary] — [timestamp] — Persona: [persona]"
+This keeps a unified activity timeline in HubSpot regardless of which channel the touchpoint came from.
+
+===============================================================
+ZAP 5 — ACTIVATION MILESTONE TRACKER
+Trigger: Schedule — runs every day at 6:00 AM
+===============================================================
+
+PURPOSE: Check every user who has been in the welcome flow for more than 2 days but has not yet reached their activation milestone, classify their activation health, alert CS reps for at-risk accounts, and update all platforms.
+
+ZAP 5 · STEP 1 — Pull non-activated contacts from HubSpot:
+- HubSpot "Search Contacts" with filters:
+  - "Welcome Flow Status" = "Sequence Enrolled" OR "Sequence Complete"
+  - "activation_milestone_reached" = false OR is unknown
+  - "Signup Date" is more than 2 days ago
+  - "Unsubscribed" = false
+  - "lifecyclestage" = "customer"
+- For each contact retrieve: hs_contact_id, email, first_name, company_name, plan_tier, persona, signup_timestamp, cs_rep_name, rep_slack_id, user_id
+
+ZAP 5 · STEP 2 — Load activation milestone definitions (Google Sheets lookup per plan tier):
+- Google Sheets "Lookup Row" on "Activation Milestone Definitions" where Plan Tier = plan_tier
+- Extract: milestone_name, expected_days_to_activate, warning_threshold_days, critical_threshold_days, check_method
+
+ZAP 5 · STEP 3 — Calculate days since signup and classify activation health (Zapier Code — JavaScript):
+For each contact:
+  const signup = new Date(signup_timestamp);
+  const today = new Date();
+  const days_since_signup = Math.floor((today - signup) / (1000 * 60 * 60 * 24));
+  const warning = parseInt(warning_threshold_days) || 5;
+  const critical = parseInt(critical_threshold_days) || 7;
+
+  let activation_health = "";
+  if (days_since_signup >= critical) activation_health = "Critical — At Risk of Churn";
+  else if (days_since_signup >= warning) activation_health = "Warning — Stalling";
+  else activation_health = "On Track";
+
+  return { days_since_signup, activation_health };
+
+ZAP 5 · STEP 4 — Check activation milestone status from product data:
+Note: The most reliable method is to have your product backend write activation events directly to HubSpot via your own integration or Zapier webhook. The check here reads the HubSpot custom property that your product backend should be updating:
+- HubSpot "Get Contact": read custom property matching check_method (e.g. "First Action Completed", "Integration Count", "Team Members Invited")
+- Use a Zapier Filter: if the milestone property satisfies the activation condition → update HubSpot "activation_milestone_reached" = true, "Activation Date" = today, "Days to Activate" = days_since_signup; stop processing this contact (they are activated)
+- If milestone not yet reached → continue to Step 5
+
+ZAP 5 · STEP 5 — Route by activation health (Zapier Paths):
+
+Path A — "Critical — At Risk of Churn" (days_since_signup >= critical_threshold):
+- HubSpot "Update Contact": "Activation Health" = "Critical", "Churn Risk Flag" = true
+- ActiveCampaign "Add Tag": "churn-risk-activation"
+- Intercom "Add Tag": "churn-risk"; remove "onboarding-pending" tag; "Create Conversation" (outbound from CS rep): "Hi [first_name], I noticed you haven't [milestone_name] yet — I want to make sure you're getting the most out of [Product]. Can we jump on a quick 10-minute call? Here's my calendar: [rep_calendly_link]."
+- Slack DM to rep_slack_id: "CHURN RISK: [first_name] at [company_name] ([plan_tier]) has been signed up [days_since_signup] days without completing [milestone_name]. Please reach out personally today. HubSpot: [hs_contact_link]."
+- Post to Slack #churn-risk: "Activation failure: [first_name] | [company_name] | [plan_tier] | Day [days_since_signup] | No [milestone_name]. Rep: [cs_rep_name]."
+- Gmail "Send Email" from rep_email to contact_email (for Pro and Enterprise only):
+  Subject: "Having trouble getting started, [first_name]?"
+  Body: "Hi [first_name], I noticed you haven't [milestone_description] yet and I want to make sure you get there. A lot of our [persona] users find it helpful to [specific tip]. Happy to walk you through it on a call — here's my link: [rep_calendly_link]. [cs_rep_name]"
+
+Path B — "Warning — Stalling" (days_since_signup >= warning_threshold):
+- HubSpot "Update Contact": "Activation Health" = "Warning"
+- Intercom "Send In-App Message": persona-specific nudge (same templates as Zap 4 Step 4)
+- Slack DM to rep_slack_id (if cs_rep_required = "Yes"): "Stalling: [first_name] at [company_name] is day [days_since_signup] without activating. Keep an eye on this one."
+- No email yet — save email outreach for Critical threshold
+
+Path C — "On Track":
+- No action — log the check result to "Welcome Flow Log" Notes column only
+- HubSpot "Update Contact": "Activation Health" = "On Track", "Last Activation Check" = today
+
+ZAP 5 · STEP 6 — Update "Welcome Flow Log" for every processed contact:
+Append or update the relevant row: Activation Milestone Reached = false, Days to Activate = days_since_signup, Re-engagement Triggered = "Yes" if Critical path fired.
+
+===============================================================
+ZAP 6 — RE-ENGAGEMENT SEQUENCE FOR DORMANT USERS
+Trigger: HubSpot "Contact Property Updated" where "Churn Risk Flag" changes to true
+===============================================================
+
+PURPOSE: Launch a targeted multi-channel re-engagement sequence for users who have not activated, combining personalised email, in-app messaging, and direct CS outreach — with the goal of getting them to their first value moment before they churn.
+
+ZAP 6 · STEP 1 — Retrieve full user context from HubSpot and Intercom:
+- HubSpot "Get Contact": all welcome flow properties, plan_tier, persona, days_since_signup, activation_health, cs_rep_name, rep_email, rep_slack_id, rep_calendly_link, company_name, first_name, email, milestone_name
+- Intercom "Get User" by email: session_count, last_seen_at, last_request_at
+- Use a Zapier Code step to classify re-engagement strategy:
+  const sessions = parseInt(session_count) || 0;
+  const daysSeen = last_seen_at ? Math.floor((new Date() - new Date(last_seen_at)) / 86400000) : 999;
+  let strategy = "";
+  if (sessions === 0) strategy = "Never Logged In — Email Focus";
+  else if (daysSeen > 5) strategy = "Logged In But Gone — Email + In-App";
+  else strategy = "Active But Stuck — In-App Focus";
+  return { sessions, days_since_last_seen: daysSeen, re_engagement_strategy: strategy };
+
+ZAP 6 · STEP 2 — Load re-engagement rules (Google Sheets "Re-engagement Rules" lookup):
+- Lookup by Plan Tier + Stall Type matching re_engagement_strategy
+- Extract: email_template, intercom_message, slack_alert, cs_rep_outreach_required
+
+ZAP 6 · STEP 3 — Send re-engagement Email 1 immediately via Mailchimp/ActiveCampaign:
+Route by re_engagement_strategy:
+
+Strategy "Never Logged In — Email Focus":
+  Subject: "[first_name], you haven't logged in yet — here's how to get started"
+  Body: "Hi [first_name], you signed up for [Product] [days_since_signup] days ago but haven't logged in yet. I'd love to help you get started. [Product] is designed to [key benefit for their persona]. Here's your login link: [login_url]. Takes less than 5 minutes to set up. [cs_rep_name or 'The Team']"
+  - Mailchimp: add tag "re-engagement-never-logged-in" and trigger re-engagement journey
+  - ActiveCampaign: add tag "re-engagement-never-logged-in"; enrol in "Re-Engagement: Never Logged In" automation
+
+Strategy "Logged In But Gone — Email + In-App":
+  Subject: "[first_name], we miss you — here's what's new"
+  Body: "Hi [first_name], we noticed you haven't been back to [Product] in a while. Since you signed up, [brief update or new feature relevant to persona]. We don't want you to miss out — here's a quick link to pick up where you left off: [login_url]. Still need help getting started? Book a call with me: [rep_calendly_link]. [cs_rep_name]"
+
+Strategy "Active But Stuck — In-App Focus":
+  - Skip re-engagement email (user is logging in; email would feel redundant)
+  - Rely on Intercom in-app message (Step 4) and CS rep outreach only
+
+ZAP 6 · STEP 4 — Send re-engagement in-app message via Intercom:
+- Intercom "Create Conversation" (for Active But Stuck) or "Send In-App Message" (for Logged In But Gone):
+  - "Hey [first_name], I can see you've logged in a few times but haven't [milestone_name] yet. A lot of our users get stuck at exactly this step — here's the most common fix: [specific_fix_url]. Want me to show you live? Here's my calendar: [rep_calendly_link]."
+  - From: cs_rep_name if assigned, otherwise "Support Team"
+  - Include a "Schedule a call" CTA button linking to rep_calendly_link
+
+ZAP 6 · STEP 5 — Schedule re-engagement Email 2 (Day 3 of re-engagement):
+- Zapier Delay "Wait": 72 hours after re-engagement trigger
+- Suppression check: HubSpot "Get Contact" — if "activation_milestone_reached" = true → stop (user activated during re-engagement); if "Unsubscribed" = true → stop
+- Send second re-engagement email:
+  Subject: "One last thing, [first_name]"
+  Body: "Hi [first_name], I've reached out a couple of times because I genuinely think [Product] can help [company_name] with [specific pain point for persona]. If now isn't the right time, no worries at all — your account will be here when you're ready. But if you'd like to give it one more shot, I'm happy to help personally: [rep_calendly_link]. [cs_rep_name]"
+  - This is the final automated re-engagement email; further outreach is manual rep-led
+
+ZAP 6 · STEP 6 — Update all platforms after re-engagement sequence:
+- HubSpot "Update Contact":
+  "Welcome Flow Status" = "Re-Engagement Complete"
+  "Re-engagement Triggered" = true
+  "Re-engagement Date" = today
+  "Re-engagement Strategy" = re_engagement_strategy
+- ActiveCampaign "Add Tag": "re-engagement-complete"
+- Mailchimp "Add Tag": "re-engaged-[date]"
+- Intercom "Add Tag": "re-engagement-sent"
+- Update "Welcome Flow Log": Re-engagement Triggered = "Yes", Re-engagement Date = today, Notes = re_engagement_strategy
+- Post to Slack #churn-risk: "Re-engagement sequence complete for [first_name] at [company_name] ([plan_tier]). Strategy: [re_engagement_strategy]. Rep [cs_rep_name] — please follow up manually if no activation in next 48 hours."
+
+===============================================================
+SHARED MASTER LOG — GOOGLE SHEETS SUMMARY
+===============================================================
+After every Zap run (all 6 Zaps), the "Welcome Flow Log" should reflect the full current state of each user's onboarding journey. The log serves as the single source of truth for CS team reporting.
+
+Create a 7th tab named "Cohort Summary" updated by a separate scheduled Zap:
+TRIGGER: Schedule — every Monday at 7:00 AM
+- Read "Welcome Flow Log" filtered to users who signed up in the last 30 days
+- Calculate per-cohort metrics (grouped by week of signup):
+  - Total signups
+  - Breakdown by persona and plan tier
+  - Activation rate (% who reached milestone_reached = true)
+  - Average days to activation for activated users
+  - Re-engagement rate (% triggered re-engagement)
+  - Re-engagement success rate (% of re-engaged who then activated)
+  - Estimated early churn rate (% with Churn Risk Flag = true AND still not activated after 14 days)
+  - Breakdown by signup source and UTM campaign
+- Post cohort summary to Slack #growth-metrics
+- Send formatted Gmail digest to product and CS leadership
+
+===============================================================
+GLOBAL ERROR HANDLING (all six Zaps):
+===============================================================
+- After every Mailchimp action, use a Zapier Filter to confirm a valid subscriber ID was returned; if empty or error code 400 (already subscribed) → handle gracefully by switching to "Update Subscriber" action; if error code 214 (unsubscribed) → mark HubSpot "Unsubscribed" = true and stop all email actions for this contact
+- After every ActiveCampaign action, confirm a valid contact ID; if not found → re-run "Create Contact" before retrying the failed action
+- After every Intercom action, confirm a valid user ID; if Intercom returns "not found" → re-run "Create User" with current contact data before retrying
+- If HubSpot write fails → log to a "Flow Errors" tab in "Welcome Flow Engine" (Timestamp | Zap Name | User Email | Step Failed | Error Message | Raw Input); continue to remaining platform writes without stopping
+- If Slack DM fails → fall back to posting in #new-signups with user's email as identifier
+- If Gmail send fails → log error; Slack alert to CS rep with the message body so they can send manually
+- All six Zaps must have Zapier's built-in error notification emails enabled and directed to the automation owner
+- Add a Zapier Filter at the start of every Zap confirming that the contact email is non-empty and contains "@" before proceeding to any platform write — a missing email will cascade failures across all four platforms simultaneously
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Setup Automation
+
+Zapier Prompt
+Build a setup automation called "Setup Automation" that triggers the moment a customer converts or is marked ready for onboarding — automatically provisioning their account configuration in HubSpot, creating a structured setup project in Asana and a visual progress board in Trello, delivering personalised configuration guides and checklists via Gmail and Intercom, tracking completion of each setup milestone, alerting CS reps when customers stall, and confirming go-live — all with zero manual effort from the team.
+
+ZAPIER APPS TO USE:
+- Intercom (create/update user, send in-app message, create conversation, add tag, add note, get user)
+- HubSpot (create/update contact, update deal stage, update lifecycle stage, create task, log activity, get contact, get deal, get company, update custom properties)
+- Asana (create project, create task, create section, add task to project, update task, get task, create subtask, add follower)
+- Trello (create board, create list, create card, add checklist to card, update card, move card to list, add member to board, add label to card, get card)
+- Gmail (send email, create draft, send with attachment)
+- Slack (DM to CS rep, DM to manager, post to #onboarding-ops, post to #go-live-alerts)
+- Google Sheets (setup master log, plan tier config, checklist templates, CS rep directory, milestone definitions, setup guide library)
+- Google Drive (store generated config guides, share folder with customer)
+
+BUILD AS SIX SEPARATE ZAPS chained by HubSpot property changes. All six write to a shared Google Sheets master log. HubSpot is the system of record for all setup status.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Setup Automation Engine" with the following tabs:
+
+1. "Setup Master Log" — one row per customer setup event
+   Columns: Timestamp | Customer ID | Email | First Name | Last Name | Company | Plan Tier | CS Rep | Setup Status | Asana Project ID | Asana Project URL | Trello Board ID | Trello Board URL | Config Guide Sent (Y/N) | Checklist Created (Y/N) | Milestones Completed | Total Milestones | % Complete | Go-Live Date | Days to Go-Live | Stalled (Y/N) | Stall Date | HubSpot Contact ID | HubSpot Deal ID | Intercom User ID | Notes
+
+2. "Plan Tier Config" — defines setup requirements and defaults per plan
+   Columns: Plan Tier | Setup Complexity (Simple/Standard/Complex) | Estimated Setup Days | Asana Template Project ID | Trello Board Template ID | Required Milestones (comma-separated) | Optional Milestones | Config Guide Template ID (Google Doc) | Welcome Email Template | Day 2 Email Template | Day 5 Email Template | CS Rep Required (Y/N) | Dedicated Onboarding Call Required (Y/N) | Max Parallel Customers Per Rep
+   Example rows:
+   "Free | Simple | 3 | asana_tmpl_free | trello_tmpl_free | Account Created,First Action,Profile Complete | Integration | gdoc_free | tmpl_welcome_free | tmpl_d2_free | tmpl_d5_free | No | No | 50"
+   "Pro | Standard | 7 | asana_tmpl_pro | trello_tmpl_pro | Account Created,Integration Connected,Team Invited,Workflow Created,First Run | Custom Domain,API Key | gdoc_pro | tmpl_welcome_pro | tmpl_d2_pro | tmpl_d5_pro | Yes | Yes | 20"
+   "Enterprise | Complex | 14 | asana_tmpl_ent | trello_tmpl_ent | Account Created,SSO Configured,Admin Users Set,Data Migration,Integration Suite,UAT Complete,Training Done,Go-Live Sign-off | Custom Branding,Webhook Config | gdoc_ent | tmpl_welcome_ent | tmpl_d2_ent | tmpl_d5_ent | Yes | Yes | 5"
+
+3. "Checklist Templates" — defines setup checklist items per plan tier
+   Columns: Plan Tier | Step Number | Step Title | Step Description | Estimated Minutes | Category (Account/Integration/Team/Configuration/Testing) | Required (Y/N) | Help Doc URL | Video Tutorial URL | Dependencies (step numbers that must complete first)
+   Example:
+   "Pro | 1 | Create your account profile | Upload your logo, set timezone and language preferences | 5 | Account | Y | docs.product.com/profile | youtube.com/embed/xxx | none"
+   "Pro | 2 | Connect your first integration | Link your CRM, email tool, or data source | 15 | Integration | Y | docs.product.com/integrations | youtube.com/embed/yyy | 1"
+
+4. "CS Rep Directory" — maps plan tier and region to CS rep
+   Columns: Plan Tier | Region | CS Rep Name | Rep Email | Rep Slack ID | Rep HubSpot Owner ID | Rep Asana User ID | Rep Trello Username | Calendly Link | Current Customer Load | Max Customer Load
+
+5. "Milestone Definitions" — defines setup milestones and completion criteria per plan tier
+   Columns: Plan Tier | Milestone ID | Milestone Name | Description | Check Method | HubSpot Property to Check | Expected Completion Day | Warning Day | Critical Day | Trello List Name | Asana Section Name
+
+6. "Setup Guide Library" — maps plan tier and persona to the correct config guide
+   Columns: Plan Tier | Persona | Guide Title | Google Doc Template ID | Google Drive Folder ID | Sections Included | Last Updated
+
+7. "Stall Tracker" — populated by Zap 5 for monitoring
+   Columns: Customer Email | Company | Plan Tier | CS Rep | Current Milestone | Days Stalled | Stall Severity | Last Contact | Resolution Status | Notes
+
+===============================================================
+ZAP 1 — ACCOUNT PROVISIONING & INITIAL SETUP TRIGGER
+Trigger: customer is marked ready for setup
+===============================================================
+
+PURPOSE: Detect when a customer converts or is manually marked as ready for onboarding, assemble all required data from HubSpot, validate completeness, assign a CS rep, create the customer's initial records across all platforms, and hand off to Zap 2 by setting "Setup Status" = "Provisioning Complete" in HubSpot.
+
+TRIGGER OPTIONS (build as separate Zap versions or use Paths):
+  Version A — HubSpot "Deal Property Updated": dealstage changes to "Closed Won" or "Onboarding" stage
+  Version B — HubSpot "Contact Property Updated": lifecyclestage changes to "customer"
+  Version C — Webhook (POST): your payment processor (Stripe, Paddle, Chargebee) fires a webhook on successful payment, containing: customer_email, plan_tier, customer_id, payment_amount, subscription_id, trial_end_date
+  Version D — Gmail trigger: email received matching subject pattern "New customer — [plan_tier]" in a monitored CS inbox (use "New Email Matching Search" trigger with appropriate filter)
+
+For all versions, extract and normalise:
+  customer_email (lowercase, trimmed), first_name (capitalised), last_name (capitalised), company_name, plan_tier (normalise to Free/Pro/Enterprise), customer_id (your internal ID or subscription ID), payment_amount, subscription_id, signup_date (ISO 8601), country, timezone, referral_source
+
+ZAP 1 · STEP 1 — Retrieve full customer profile from HubSpot:
+- HubSpot "Find Contact" by email: retrieve hs_contact_id, firstname, lastname, company, jobtitle, phone, country, plan_tier (custom property), persona (custom property), lifecyclestage, hubspot_owner_id, associated_deal_id
+- HubSpot "Get Deal" using associated_deal_id: retrieve dealname, amount, closedate, deal_description, hs_deal_stage_probability, num_associated_contacts
+- HubSpot "Get Company" associated with contact: retrieve company_name, industry, numberofemployees, annualrevenue, domain, hs_lead_status
+- Use a Zapier Code step (JavaScript) to validate data completeness:
+  const required = [
+    { field: "email", value: customer_email },
+    { field: "first_name", value: first_name },
+    { field: "company_name", value: company_name },
+    { field: "plan_tier", value: plan_tier }
+  ];
+  const missing = required.filter(f => !f.value || f.value.toString().trim() === "");
+  return { is_complete: missing.length === 0, missing_fields: missing.map(f => f.field).join(", ") };
+- Zapier Filter: if is_complete = false → Slack alert to #onboarding-ops: "Setup blocked for [email] — missing fields: [missing_fields]. Manual intervention required." → stop Zap and log to Setup Master Log with Setup Status = "Blocked — Missing Data"
+
+ZAP 1 · STEP 2 — Load plan tier configuration (Google Sheets "Plan Tier Config" lookup):
+- Google Sheets "Lookup Row" where Plan Tier = plan_tier
+- Extract: setup_complexity, estimated_setup_days, asana_template_project_id, trello_board_template_id, required_milestones, config_guide_template_id, welcome_email_template, cs_rep_required, dedicated_call_required
+- Calculate target go-live date: today + estimated_setup_days (excluding weekends — use a Zapier Code step):
+  function addBusinessDays(start, days) {
+    let date = new Date(start);
+    let added = 0;
+    while (added < days) {
+      date.setDate(date.getDate() + 1);
+      const dow = date.getDay();
+      if (dow !== 0 && dow !== 6) added++;
+    }
+    return date.toISOString().split("T")[0];
+  }
+  const target_go_live = addBusinessDays(new Date(), parseInt(estimated_setup_days));
+  return { target_go_live };
+
+ZAP 1 · STEP 3 — Assign CS rep (Google Sheets "CS Rep Directory" lookup):
+- Google Sheets "Lookup Row" matching Plan Tier = plan_tier AND Region = country (or continent group)
+- Extract: cs_rep_name, rep_email, rep_slack_id, rep_hubspot_owner_id, rep_asana_user_id, rep_trello_username, rep_calendly_link, current_customer_load, max_customer_load
+- Zapier Filter: if current_customer_load >= max_customer_load → look up the next row in the CS Rep Directory with the same Plan Tier but lower load; use that rep instead and flag "Overflow Assignment" in the log
+- If cs_rep_required = "No" (Free plan) → set cs_rep_name = "Automated Onboarding", rep_email = your generic onboarding email alias
+
+ZAP 1 · STEP 4 — Update HubSpot with setup metadata:
+- HubSpot "Update Contact":
+  "Setup Status" = "Provisioning"
+  "CS Rep Assigned" = cs_rep_name
+  "Plan Tier" = plan_tier
+  "Setup Complexity" = setup_complexity
+  "Target Go-Live Date" = target_go_live
+  "Setup Start Date" = today
+  "Customer ID" = customer_id
+  "Subscription ID" = subscription_id
+  hubspot_owner_id = rep_hubspot_owner_id
+  lifecyclestage = "customer"
+- HubSpot "Update Deal" (if deal exists):
+  dealstage → advance to "Onboarding" stage
+  "Target Go-Live Date" (custom property) = target_go_live
+  "Setup Complexity" = setup_complexity
+
+ZAP 1 · STEP 5 — Create Intercom user record and initial conversation:
+- Intercom "Create or Update User":
+  email, name = first_name + " " + last_name, user_id = customer_id, company_id = company_name, plan = plan_tier, signed_up_at = signup_date
+  custom_attributes: cs_rep = cs_rep_name, setup_complexity = setup_complexity, target_go_live = target_go_live, plan_tier = plan_tier, customer_id = customer_id
+- Intercom "Add Tag": add tags = [plan_tier, "setup-in-progress", setup_complexity]
+- If cs_rep_required = "Yes": Intercom "Create Conversation" (outbound from CS rep):
+  "Hi [first_name], I'm [cs_rep_name] and I'll be your dedicated setup specialist for [company_name]'s account. I'm getting everything configured for you right now. You'll receive your personalised setup guide and checklist shortly. In the meantime, feel free to reply here with any questions — I'm here to make this as smooth as possible. Talk soon!"
+  - From: cs_rep_name
+- Store returned intercom_user_id
+
+ZAP 1 · STEP 6 — Create Google Drive folder for this customer:
+- Google Drive "Create Folder": folder name = "[company_name] — [plan_tier] Setup — [signup_date]", inside parent folder = your master "Customer Setup Guides" Drive folder ID
+- Google Drive "Share Folder": share with contact_email as "viewer" and rep_email as "editor"
+- Store returned gdrive_folder_id and gdrive_folder_url
+
+ZAP 1 · STEP 7 — Set "Setup Status" to trigger Zap 2 and Zap 3:
+- HubSpot "Update Contact": "Setup Status" = "Provisioning Complete"
+  (This single property change triggers both Zap 2 and Zap 3 simultaneously since both listen for the same status)
+- Post to Slack #onboarding-ops: "New customer setup started: [first_name] [last_name] | [company_name] | Plan: [plan_tier] | Complexity: [setup_complexity] | Target go-live: [target_go_live] | CS Rep: [cs_rep_name]"
+- Slack DM to rep_slack_id: "New setup assigned: [company_name] ([plan_tier]). Customer: [first_name] [last_name] ([customer_email]). Target go-live: [target_go_live]. Setup guide and checklist are being sent automatically. Your action: send your intro message within 2 hours and schedule the onboarding call. HubSpot: [hs_contact_link]."
+
+ZAP 1 · STEP 8 — Append initial row to "Setup Master Log" Google Sheet:
+  Timestamp, Customer ID, Email, First Name, Last Name, Company, Plan Tier, CS Rep, Setup Status = "Provisioning Complete", Config Guide Sent = "No", Checklist Created = "No", Milestones Completed = 0, Total Milestones = count(required_milestones), % Complete = 0, Go-Live Date = target_go_live, HubSpot Contact ID, Intercom User ID, Drive Folder URL
+
+===============================================================
+ZAP 2 — SETUP CHECKLIST CREATION (Asana + Trello)
+Trigger: HubSpot "Contact Property Updated" where "Setup Status" changes to "Provisioning Complete"
+Runs in parallel with Zap 3
+===============================================================
+
+PURPOSE: Create a structured, milestone-driven setup project in Asana for the CS team's internal tracking and a visual customer-facing progress board in Trello — both populated with plan-tier-specific tasks, due dates, assignees, and dependencies.
+
+ZAP 2 · STEP 1 — Retrieve setup context from HubSpot:
+- HubSpot "Get Contact": email, first_name, last_name, company_name, plan_tier, cs_rep_name, rep_asana_user_id, rep_trello_username, target_go_live, setup_complexity, customer_id, setup_start_date, hs_contact_id
+
+ZAP 2 · STEP 2 — Load checklist items for this plan tier (Google Sheets "Checklist Templates"):
+- Google Sheets "Get Many Rows" filtered by Plan Tier = plan_tier, ordered by Step Number ascending
+- Store full checklist array: [{step_number, step_title, step_description, estimated_minutes, category, required, help_doc_url, video_url, dependencies}, ...]
+
+ZAP 2 · STEP 3 — Load milestone definitions (Google Sheets "Milestone Definitions"):
+- Google Sheets "Get Many Rows" filtered by Plan Tier = plan_tier
+- Store milestones array: [{milestone_id, milestone_name, expected_completion_day, warning_day, critical_day, trello_list_name, asana_section_name}, ...]
+- Use a Zapier Code step to calculate due dates for each milestone relative to setup_start_date using the business day calculator from Zap 1 Step 2
+
+ZAP 2 · STEP 4 — Create Asana project for CS team:
+- Asana "Create Project":
+  - Name: "[company_name] — [plan_tier] Setup — [signup_date]"
+  - Team: your CS team's Asana team ID (store as a constant in the Zapier step)
+  - Color: map by complexity — Simple = "light-green", Standard = "light-blue", Complex = "light-orange"
+  - Notes: "Customer: [first_name] [last_name] | Email: [customer_email] | Plan: [plan_tier] | Target Go-Live: [target_go_live] | CS Rep: [cs_rep_name] | HubSpot: [hs_contact_link]"
+  - Privacy: "private_to_team"
+  - Due Date: target_go_live
+  - Store returned asana_project_id, asana_project_url
+
+- Asana "Add Follower to Project": add rep_asana_user_id as follower
+- If plan_tier = "Enterprise": also add your onboarding manager's Asana user ID as follower
+
+ZAP 2 · STEP 5 — Create Asana sections (one per milestone category):
+Create one section per unique category from the Checklist Templates (Account, Integration, Team, Configuration, Testing, Go-Live):
+- Asana "Create Section in Project" for each category: section name = category label
+- Store section IDs mapped by category name: { "Account": asana_section_id_1, "Integration": asana_section_id_2, ... }
+
+ZAP 2 · STEP 6 — Create Asana tasks from checklist (Zapier Looping):
+Use Zapier "Looping by Zapier" to iterate over each checklist item:
+For each item:
+  - Asana "Create Task":
+    - Name: "Step [step_number]: [step_title]"
+    - Notes: "[step_description]\n\nEstimated time: [estimated_minutes] minutes\nHelp: [help_doc_url]\nVideo: [video_url]\nDependencies: Steps [dependencies]"
+    - Project: asana_project_id
+    - Section: section ID matching item.category
+    - Assignee: rep_asana_user_id
+    - Due Date: milestone due date for this item's category (from Step 3 calculations)
+    - Tags: ["setup-task", plan_tier, required = "Y" ? "required" : "optional"]
+  - If step required = "Y": set task as a milestone in Asana by marking it as a milestone task
+  - Store each returned asana_task_id
+
+ZAP 2 · STEP 7 — Create Trello board for visual customer-facing progress:
+- Trello "Create Board":
+  - Name: "[company_name] Setup Progress"
+  - Description: "Your personalised setup board for [Product Name]. Track your progress through each setup step and mark tasks complete as you go. Need help? Reach out to [cs_rep_name] at [rep_email]."
+  - Store returned trello_board_id, trello_board_url
+
+- Trello "Add Member to Board": add rep_trello_username to the board with "admin" permission
+- Note for Zapier AI: To share the board with the customer, use a Trello "Add Member to Board" action with the customer's email if they have a Trello account. If not, include the public board URL in the setup emails.
+
+ZAP 2 · STEP 8 — Create Trello lists (one per setup phase):
+Create the following lists in order on the Trello board:
+  1. "To Do" — all setup tasks start here
+  2. "In Progress" — tasks the customer is currently working on
+  3. "Needs Help" — tasks where customer is blocked
+  4. "Done" — completed tasks
+  5. "Resources" — reference cards with links and docs (never moved, always visible)
+Use Trello "Create List" action for each, storing returned list IDs: trello_todo_list_id, trello_inprogress_list_id, trello_needshelp_list_id, trello_done_list_id, trello_resources_list_id
+
+ZAP 2 · STEP 9 — Create Trello cards from checklist (Zapier Looping):
+For each checklist item (loop same array as Step 6):
+  - Trello "Create Card":
+    - Name: "Step [step_number]: [step_title]"
+    - Description: "[step_description]\n\nTime needed: [estimated_minutes] mins\n[required = 'Y' ? '** Required step **' : 'Optional step']\n\nHelp docs: [help_doc_url]\nVideo walkthrough: [video_url]"
+    - List: trello_todo_list_id (all cards start in To Do)
+    - Due Date: milestone due date for this item's category
+    - Position: "bottom"
+  - Trello "Add Checklist to Card": create a mini-checklist inside the card with sub-steps if the step has dependencies. Checklist name = "Sub-steps", items = [dependency step titles]
+  - Trello "Add Label to Card": color-code by category — Account = green, Integration = blue, Team = purple, Configuration = orange, Testing = yellow, Go-Live = red
+  - If required = "Y": add a red "Required" label
+  - Store returned trello_card_id for each step
+
+ZAP 2 · STEP 10 — Create Trello resource cards in the Resources list:
+Create three permanent resource cards in trello_resources_list_id:
+  Card 1: "Your Setup Guide" — link to Google Drive guide URL (populated in Zap 3)
+  Card 2: "Contact Your CS Rep — [cs_rep_name]" — rep_email, rep_calendly_link, Intercom chat link
+  Card 3: "Help Documentation" — link to your product docs homepage
+These cards are never moved between lists — they stay in Resources as permanent reference.
+
+ZAP 2 · STEP 11 — Update HubSpot and master log with board/project links:
+- HubSpot "Update Contact":
+  "Asana Project ID" = asana_project_id
+  "Asana Project URL" = asana_project_url
+  "Trello Board ID" = trello_board_id
+  "Trello Board URL" = trello_board_url
+  "Checklist Created" = true
+  "Setup Status" = "Checklist Ready"
+- Update "Setup Master Log": Asana Project ID, Asana Project URL, Trello Board ID, Trello Board URL, Checklist Created = "Yes"
+
+===============================================================
+ZAP 3 — CONFIGURATION GUIDE DELIVERY (Gmail + Intercom)
+Trigger: HubSpot "Contact Property Updated" where "Setup Status" changes to "Provisioning Complete"
+Runs in parallel with Zap 2
+===============================================================
+
+PURPOSE: Generate a personalised configuration guide from a Google Doc template, save it to the customer's Google Drive folder, and deliver it alongside a structured setup welcome email via Gmail and a contextual in-app message via Intercom.
+
+ZAP 3 · STEP 1 — Retrieve setup context and guide template:
+- HubSpot "Get Contact": first_name, last_name, company_name, plan_tier, persona, cs_rep_name, rep_email, rep_calendly_link, target_go_live, gdrive_folder_url, gdrive_folder_id, customer_id, trello_board_url (may not be set yet — retrieve after a 2-minute delay if needed)
+- Google Sheets "Lookup Row" on "Setup Guide Library" matching Plan Tier = plan_tier AND Persona = persona
+  - If no persona match → fall back to Plan Tier match only
+- Extract: guide_title, gdoc_template_id, sections_included
+
+ZAP 3 · STEP 2 — Generate personalised config guide from Google Doc template:
+- Google Drive "Copy File": copy gdoc_template_id to gdrive_folder_id
+  - New file name: "[company_name] — [guide_title] — [today's date]"
+- Google Docs "Replace Text": batch-replace all template placeholders:
+  {{customer_name}} → first_name + " " + last_name
+  {{company_name}} → company_name
+  {{plan_tier}} → plan_tier
+  {{cs_rep_name}} → cs_rep_name
+  {{rep_email}} → rep_email
+  {{rep_calendly_link}} → rep_calendly_link
+  {{target_go_live}} → target_go_live (formatted as "Monday, March 30, 2026")
+  {{product_name}} → your product name (constant)
+  {{trello_board_url}} → trello_board_url
+  {{setup_date}} → today formatted as "March 21, 2026"
+  {{customer_id}} → customer_id
+  Run one Zapier "Google Docs Replace Text" action per placeholder, or batch using a Code step that calls the Google Docs batchUpdate API with all replacements in a single request to reduce step count.
+- Google Drive "Share File": share the generated doc with contact_email as "viewer" and rep_email as "editor"
+- Store returned gdoc_guide_url
+
+ZAP 3 · STEP 3 — Send personalised welcome email via Gmail:
+- Gmail "Send Email":
+  - To: customer_email
+  - From: rep_email (CS rep's Gmail account, connected via their Google account in Zapier)
+  - Reply-To: rep_email
+  - Subject: "Your [company_name] setup is ready — here's everything you need, [first_name]"
+  - Body (plain text, personalised by plan_tier):
+
+    For Free plan:
+    "Hi [first_name],
+
+    Welcome to [Product]! Your account is all set up. Here's your personalised setup guide to get you started: [gdoc_guide_url]
+
+    The fastest way to get value is to follow the steps in order — most free accounts are fully set up in under 15 minutes.
+
+    Your setup checklist is here: [trello_board_url]
+
+    If you get stuck at any point, just reply to this email and we'll help.
+
+    The [Product] Team"
+
+    For Pro plan:
+    "Hi [first_name],
+
+    Welcome to [Product] Pro — I'm [cs_rep_name] and I'll be your dedicated setup specialist for [company_name].
+
+    I've put together your personalised configuration guide here: [gdoc_guide_url]
+
+    Your interactive setup checklist is here: [trello_board_url]
+
+    I'd love to walk you through the key setup steps on a call — here's my calendar to book a time that works: [rep_calendly_link]
+
+    We're targeting your go-live for [target_go_live]. I'll check in with you along the way to make sure we hit that date.
+
+    Talk soon,
+    [cs_rep_name]"
+
+    For Enterprise plan:
+    "Hi [first_name],
+
+    Welcome to [Product] Enterprise! I'm [cs_rep_name], your dedicated onboarding specialist for [company_name].
+
+    I've prepared a fully customised setup guide for your team: [gdoc_guide_url]
+
+    Your team's setup project board (for tracking all milestones): [trello_board_url]
+
+    Given the scope of your setup, I'd like to schedule a kickoff call right away to walk through the full implementation plan and make sure your team is set up for success. Here's my calendar: [rep_calendly_link]
+
+    Your target go-live date is [target_go_live]. I'll be with you every step of the way.
+
+    [cs_rep_name]
+    [rep_title]
+    [rep_email]"
+
+  - Apply Gmail label "Setup Guide Sent — [plan_tier]"
+  - Log sent email as HubSpot activity: HubSpot "Create Engagement — Email" associated with contact and deal
+
+ZAP 3 · STEP 4 — Send Day 2 follow-up email (Zapier Delay):
+- Zapier Delay "Wait": 48 hours
+- Suppression check: HubSpot "Get Contact" — check "Setup Status"; if "Go-Live Confirmed" → stop (customer is done); if "Unsubscribed" → stop
+- Gmail "Send Email": Day 2 check-in
+  Subject: "How's setup going, [first_name]? Here's what to do next"
+  Body (persona-aware, reference their plan tier's key Day 2 milestone from Milestone Definitions):
+  "Hi [first_name], just checking in on day 2 of your setup. By now you should have [Day 2 milestone description]. If you're on track, great — here's what to tackle next: [Day 3 milestone description with link]. If you're stuck on anything, reply here or visit your setup board: [trello_board_url]. [cs_rep_name or 'The Team']"
+- Log to HubSpot as email activity
+
+ZAP 3 · STEP 5 — Send Day 5 check-in email (Zapier Delay):
+- Zapier Delay "Wait": 120 hours (5 days from signup — adjust if day 2 email already consumed 48 hrs)
+- Suppression check: HubSpot "Get Contact" — if "Setup Status" = "Go-Live Confirmed" OR "% Complete" >= 80 → send a "almost there" encouragement email instead; if "Setup Status" = "Stalled" → defer to Zap 5 (stall handler); if "Unsubscribed" → stop
+- Gmail "Send Email": Day 5 progress check
+  Subject: "You're [X]% of the way there, [first_name] — let's finish strong"
+  Body: "Hi [first_name], you've made great progress on your [company_name] setup! Based on your checklist, here's where things stand. The next critical step is [next_incomplete_milestone]. Your target go-live is [target_go_live] — we're on track. [Any blocker? Book a call: rep_calendly_link]. [cs_rep_name]"
+
+ZAP 3 · STEP 6 — Update HubSpot and master log:
+- HubSpot "Update Contact":
+  "Config Guide Sent" = true
+  "Config Guide URL" = gdoc_guide_url
+  "Welcome Email Sent Date" = today
+- Update "Setup Master Log": Config Guide Sent = "Yes", Google Doc URL = gdoc_guide_url
+- Intercom "Add Note to User": "Config guide sent via Gmail on [date]. Guide URL: [gdoc_guide_url]. Trello board: [trello_board_url]."
+- Intercom "Send In-App Message": "Hi [first_name]! Your personalised setup guide is ready — check your email for the full guide, or access it directly here: [gdoc_guide_url]. Your setup checklist is also live: [trello_board_url]. Let me know if you have any questions!"
+
+===============================================================
+ZAP 4 — SETUP TASK MANAGEMENT & PROGRESS SYNC
+Trigger: Trello "Card Moved to List" — fires when a customer moves a card to "Done" or "Needs Help"
+===============================================================
+
+PURPOSE: Sync customer-driven progress on the Trello board back to HubSpot and Asana in real time — updating milestone completion percentages, marking corresponding Asana tasks complete, and alerting the CS rep when a customer is blocked.
+
+ZAP 4 · STEP 1 — Extract card movement context:
+From the Trello trigger extract: card_id, card_name, destination_list_name, board_id, move_timestamp
+- Trello "Get Card": retrieve card_name, card_description, due_date, labels, checklist_items (to extract which step number and category this card represents)
+- Use a Zapier Code step to parse the step number from card_name: extract the integer after "Step " using a regex: const match = card_name.match(/Step (\d+)/); const step_number = match ? parseInt(match[1]) : null;
+- Use a Zapier Code step to map trello_board_id back to a customer: look up "Setup Master Log" Google Sheet where Trello Board ID = board_id; retrieve customer_email, hs_contact_id, asana_project_id, plan_tier, cs_rep_name, rep_slack_id
+
+ZAP 4 · STEP 2 — Route by destination list (Zapier Paths):
+
+Path A — Card moved to "Done":
+  - Asana "Update Task": find the Asana task for this step (search by name "Step [step_number]:" within asana_project_id); mark task as completed = true, completion date = today
+  - HubSpot "Get Contact" using hs_contact_id: retrieve current "Milestones Completed" count
+  - HubSpot "Update Contact": increment "Milestones Completed" by 1; recalculate "% Complete" = (milestones_completed + 1) / total_milestones * 100; store updated value
+  - Intercom "Add Note to User": "Setup step completed: Step [step_number] — [card_name] — [move_timestamp]"
+  - Update "Setup Master Log": Milestones Completed += 1, % Complete = updated value
+  - If % Complete >= 100 → set HubSpot "Setup Status" = "Setup Complete — Awaiting Go-Live" (triggers Zap 6)
+  - Slack DM to rep_slack_id: "[first_name] at [company_name] just completed Step [step_number]: [card_name]. Progress: [% Complete]% complete. [% Complete >= 80 ? 'Almost at go-live!' : 'Keep it up!']"
+
+Path B — Card moved to "Needs Help":
+  - Asana "Update Task": find corresponding Asana task; add comment: "Customer marked as BLOCKED on Step [step_number]: [card_name]. Immediate CS rep action required."
+  - Asana "Update Task": add a custom field or tag "Blocked — Customer Help Needed"
+  - HubSpot "Update Contact": set custom property "Currently Blocked Step" = "Step [step_number]: [card_name]", "Blocked Since" = today, "Setup Status" = "Blocked — Customer Needs Help"
+  - Intercom "Create Conversation" (outbound from CS rep to customer):
+    "Hi [first_name], I saw you hit a snag on Step [step_number]. Don't worry — this is one of the steps where a quick call makes all the difference. Here's my calendar: [rep_calendly_link]. Alternatively, reply here and I'll walk you through it right now."
+  - Slack DM to rep_slack_id (urgent): "CUSTOMER BLOCKED: [first_name] at [company_name] is stuck on Step [step_number]: [card_name]. They moved their Trello card to 'Needs Help'. Please reach out immediately — Intercom conversation has been started automatically."
+  - Post to Slack #onboarding-ops: "Blocked: [company_name] ([plan_tier]) — Step [step_number]: [card_name]. CS Rep: [cs_rep_name]. Action needed now."
+  - Update "Setup Master Log" Notes: "Blocked on Step [step_number] as of [today]"
+
+Path C — Card moved to "In Progress":
+  - Asana "Add Comment to Task": "Customer started working on this step — [move_timestamp]"
+  - HubSpot "Update Contact": set "Currently Active Step" = "Step [step_number]: [card_name]"
+  - No Slack alert needed — log to master log only
+  - Update "Setup Master Log" Notes: "Step [step_number] in progress"
+
+ZAP 4 · STEP 3 — Check for milestone gate completion (Zapier Code):
+After any "Done" card move, check if all required steps in a milestone category are now complete:
+- Google Sheets "Get Many Rows" from "Checklist Templates" where Plan Tier = plan_tier AND Category = card_category AND Required = "Y"
+- Count total required steps in this category; compare against how many Asana tasks in this section are marked complete (via Asana "Get Tasks in Section" — filter by completed = true)
+- If all required steps in the category are complete → this milestone is achieved:
+  - HubSpot "Update Contact": set the corresponding milestone property to true (e.g. "Integration Milestone Complete" = true)
+  - Intercom "Send In-App Message": "[first_name], you've completed the [category] phase of your setup! Here's what's next: [next category name]. You're [% Complete]% of the way to go-live."
+  - Slack DM to rep_slack_id: "Milestone achieved: [company_name] completed the [category] phase. Progress: [% Complete]%."
+
+===============================================================
+ZAP 5 — SETUP MILESTONE TRACKER & STALL DETECTOR
+Trigger: Schedule — runs every weekday at 7:30 AM
+===============================================================
+
+PURPOSE: Scan all active customer setups, calculate progress against target milestones, detect stalls and at-risk go-live dates, alert CS reps with specific intervention prompts, and escalate overdue setups to managers.
+
+ZAP 5 · STEP 1 — Pull all active setups from HubSpot:
+- HubSpot "Search Contacts" with filters:
+  "Setup Status" is one of: "Provisioning Complete", "Checklist Ready", "Blocked — Customer Needs Help"
+  "lifecyclestage" = "customer"
+  "Setup Start Date" is known
+- Retrieve for each: hs_contact_id, email, first_name, company_name, plan_tier, cs_rep_name, rep_slack_id, target_go_live, setup_start_date, milestones_completed, total_milestones, percent_complete, currently_blocked_step, setup_status, asana_project_id, trello_board_id
+
+ZAP 5 · STEP 2 — Load milestone definitions and stall thresholds (Google Sheets per plan):
+- For each active customer's plan_tier, look up "Milestone Definitions" to get expected_completion_day, warning_day, critical_day for their current incomplete milestone
+
+ZAP 5 · STEP 3 — Calculate setup health per customer (Zapier Code — JavaScript):
+For each customer:
+  const today = new Date();
+  const start = new Date(setup_start_date);
+  const goLive = new Date(target_go_live);
+  const days_in_setup = Math.floor((today - start) / 86400000);
+  const days_until_go_live = Math.floor((goLive - today) / 86400000);
+  const pct = parseFloat(percent_complete) || 0;
+  const total = parseInt(total_milestones) || 1;
+  const completed = parseInt(milestones_completed) || 0;
+
+  // Expected progress at this point in time
+  const total_days = Math.floor((goLive - start) / 86400000);
+  const expected_pct = Math.min(100, (days_in_setup / total_days) * 100);
+  const progress_gap = expected_pct - pct; // positive = behind schedule
+
+  let setup_health = "";
+  let stall_severity = "";
+  if (pct >= 100) { setup_health = "Complete"; stall_severity = "None"; }
+  else if (days_until_go_live < 0) { setup_health = "Overdue"; stall_severity = "Critical"; }
+  else if (days_until_go_live <= 2 && pct < 80) { setup_health = "At Risk — Imminent Go-Live"; stall_severity = "Critical"; }
+  else if (progress_gap >= 30) { setup_health = "Significantly Behind"; stall_severity = "Serious"; }
+  else if (progress_gap >= 15) { setup_health = "Slightly Behind"; stall_severity = "Moderate"; }
+  else { setup_health = "On Track"; stall_severity = "None"; }
+
+  return { days_in_setup, days_until_go_live, expected_pct: Math.round(expected_pct), progress_gap: Math.round(progress_gap), setup_health, stall_severity };
+
+- Zapier Filter: skip customers where setup_health = "On Track" or "Complete" — only process those needing intervention
+
+ZAP 5 · STEP 4 — Load CS rep contact details (Google Sheets lookup per customer):
+- Google Sheets "Lookup Row" on "CS Rep Directory" by rep_email
+- Extract: rep_slack_id, manager_name, manager_email, manager_slack_id, rep_calendly_link
+
+ZAP 5 · STEP 5 — Route by stall severity (Zapier Paths):
+
+Path A — stall_severity = "Critical" (overdue OR imminent go-live risk):
+  - HubSpot "Update Contact": "Setup Status" = "At Risk — Critical", "Stalled" = true, "Stall Date" = today
+  - Asana "Create Task" in asana_project_id: "URGENT: [company_name] setup is [days_until_go_live < 0 ? abs(days_until_go_live) + ' days OVERDUE' : 'at risk of missing go-live in ' + days_until_go_live + ' days']. Progress: [percent_complete]%. Immediate intervention required.", assigned to rep_asana_user_id, due today, priority = High
+  - Intercom "Create Conversation": "Hi [first_name], I want to make sure we get you to go-live on time. Your target date is [target_go_live] and I want to make sure we close out the remaining steps together. Can we jump on a quick call? [rep_calendly_link]. What's the best time for you today or tomorrow?"
+  - Gmail from rep_email to customer_email:
+    Subject: "Let's get you to go-live, [first_name] — [company_name]"
+    Body: "Hi [first_name], I wanted to reach out personally because I want to make sure [company_name] goes live on [target_go_live] as planned. You've made great progress ([percent_complete]% complete!) and we just need to close out the remaining steps. Would you be available for a quick 20-minute call to work through the rest together? Here's my calendar: [rep_calendly_link]. Happy to jump on at short notice. [cs_rep_name]"
+  - Slack DM to rep_slack_id: "CRITICAL: [company_name] ([plan_tier]) is [setup_health]. Progress: [percent_complete]%. [days_until_go_live < 0 ? abs(days_until_go_live) + ' days overdue.' : 'Go-live in ' + days_until_go_live + ' days.'] Intercom message and email sent automatically. Please follow up with a call today."
+  - Slack DM to manager_slack_id: "Escalation: [cs_rep_name]'s customer [company_name] ([plan_tier]) setup is [setup_health]. Go-live: [target_go_live]. Progress: [percent_complete]%. Recommend manager check-in with rep today."
+  - Post to Slack #onboarding-ops: "Critical stall: [company_name] | [plan_tier] | [percent_complete]% | [setup_health] | Rep: [cs_rep_name]"
+  - Update "Stall Tracker" Google Sheet
+
+Path B — stall_severity = "Serious" (significantly behind):
+  - HubSpot "Update Contact": "Setup Status" = "Behind Schedule — Serious", "Stalled" = true
+  - Intercom "Send In-App Message": "Hi [first_name], quick check-in on your [company_name] setup — you're [percent_complete]% done and your go-live is [target_go_live]. Let's pick up the pace on the remaining steps! Your next task is [next_incomplete_step]. Need help? Book a call: [rep_calendly_link]."
+  - Asana: add comment to project "Customer behind schedule — [progress_gap]% behind expected progress. Rep action: send targeted check-in."
+  - Slack DM to rep_slack_id: "Behind schedule: [company_name] ([plan_tier]) is [progress_gap]% behind expected progress. [percent_complete]% complete vs expected [expected_pct]%. Go-live: [target_go_live]. Please send a personal check-in today."
+  - Update "Stall Tracker"
+
+Path C — stall_severity = "Moderate" (slightly behind):
+  - Intercom "Add Note to User": "Slightly behind schedule — [progress_gap]% gap. Monitoring."
+  - Slack DM to rep_slack_id: "Heads up: [company_name] is slightly behind on setup ([percent_complete]% vs expected [expected_pct]%). Worth a friendly check-in if you haven't connected this week."
+  - No email — rep discretion for outreach
+  - Update "Stall Tracker"
+
+ZAP 5 · STEP 6 — Update master log for all processed customers:
+Append or update "Setup Master Log" row: Stalled = "Yes" (for Serious and Critical), Stall Date = today, current % Complete, Setup Health
+
+===============================================================
+ZAP 6 — GO-LIVE CONFIRMATION & HANDOFF
+Trigger: HubSpot "Contact Property Updated" where "Setup Status" changes to "Setup Complete — Awaiting Go-Live"
+===============================================================
+
+PURPOSE: Confirm go-live readiness with the customer, send a go-live confirmation email, archive the setup project in Asana and Trello, transition the customer to the post-onboarding lifecycle, and celebrate the win internally.
+
+ZAP 6 · STEP 1 — Retrieve full setup summary from HubSpot:
+- HubSpot "Get Contact": first_name, last_name, company_name, plan_tier, cs_rep_name, rep_email, target_go_live, setup_start_date, milestones_completed, total_milestones, percent_complete, asana_project_id, trello_board_id, trello_board_url, gdoc_guide_url, hs_contact_id, hs_deal_id
+- Use a Zapier Code step to calculate actual setup duration:
+  const start = new Date(setup_start_date);
+  const today = new Date();
+  const actual_days = Math.floor((today - start) / 86400000);
+  const planned_days = parseInt(estimated_setup_days);
+  const on_time = actual_days <= planned_days;
+  return { actual_days, on_time, days_delta: planned_days - actual_days };
+
+ZAP 6 · STEP 2 — Send go-live confirmation email via Gmail:
+- Gmail "Send Email" from rep_email to customer_email:
+  Subject: "[company_name] is live! Here's everything you need to know"
+  Body (plan-tier-aware):
+
+  For Free and Pro:
+  "Hi [first_name],
+
+  Congratulations — [company_name] is officially live on [Product]!
+
+  You completed all [total_milestones] setup steps [on_time ? 'ahead of schedule' : 'and you're up and running']. Here's a quick summary of what's been set up:
+  — [list key milestones completed, from Milestone Definitions]
+
+  Your setup materials are saved here for reference: [gdoc_guide_url]
+
+  What's next:
+  — Invite any remaining team members
+  — Explore [top 3 features relevant to their persona]
+  — Check out [relevant help doc or getting started guide URL]
+
+  If you ever need help, you can reach us via the chat in the app or at [rep_email].
+
+  Welcome to the [Product] community, [first_name]!
+  [cs_rep_name or 'The Team']"
+
+  For Enterprise:
+  "Hi [first_name],
+
+  This is a big moment — [company_name] is officially live on [Product] Enterprise!
+
+  Your dedicated setup is complete and your team is ready to go. Here's what was configured:
+  — [list all milestone completions]
+
+  Your full implementation documentation: [gdoc_guide_url]
+  Your setup board (archived for reference): [trello_board_url]
+
+  As your dedicated CS contact, I'll be checking in with you at the 30-day mark to review usage and make sure your team is getting maximum value. In the meantime, I'm always reachable at [rep_email] or via the in-app chat.
+
+  Congratulations to you and the [company_name] team — it's been a pleasure getting you set up.
+
+  [cs_rep_name]
+  [rep_title]
+  [rep_email]"
+
+ZAP 6 · STEP 3 — Send Intercom in-app go-live message:
+- Intercom "Send In-App Message":
+  "Congratulations, [first_name]! Your [company_name] account is fully set up and live. You've completed all [total_milestones] steps — fantastic work! Here's what to explore next: [top_3_next_features_url]. Welcome to [Product]!"
+- Intercom "Remove Tag": remove "setup-in-progress", add "setup-complete", add "live"
+- Intercom "Update User": set custom attribute "go_live_date" = today, "setup_complete" = true, "days_to_go_live" = actual_days
+
+ZAP 6 · STEP 4 — Archive Asana project:
+- Asana "Update Project": set project to archived = true; add a final comment to the project: "Setup complete. Customer [company_name] went live on [today]. Actual duration: [actual_days] days vs planned [planned_days] days. [on_time ? 'On time.' : 'Delayed by ' + abs(days_delta) + ' days.']"
+- Asana "Create Task" in your CS team's "Post-Onboarding" project (if it exists): "30-day check-in: [company_name] ([plan_tier])", due date = today + 30 days, assigned to rep_asana_user_id, notes = "Customer went live on [today]. Review usage, satisfaction, and expansion opportunities."
+
+ZAP 6 · STEP 5 — Archive Trello board and add completion card:
+- Trello "Create Card" in trello_done_list_id: "Setup Complete — [company_name] is LIVE!", description = "Went live on [today]. All [total_milestones] milestones completed. Duration: [actual_days] days.", add a green "Complete" label
+- Trello "Update Board": close = true (archives the board; it remains accessible but is no longer active)
+
+ZAP 6 · STEP 6 — Update HubSpot for lifecycle transition:
+- HubSpot "Update Contact":
+  lifecyclestage = "customer" (already set, but confirm)
+  "Setup Status" = "Go-Live Confirmed"
+  "Go-Live Date" = today
+  "Actual Setup Days" = actual_days
+  "Setup On Time" = on_time
+  "Setup Complete" = true
+- HubSpot "Update Deal" (if exists): dealstage → advance to "Customer — Post-Onboarding", close_date = today if not already set
+- HubSpot "Create Task": "30-day success check-in: [company_name]", due today + 30 days, Priority = Medium, assigned to rep_hubspot_owner_id, notes = "Review product usage, NPS score, and any expansion opportunities. Check if all integration milestones are working correctly."
+
+ZAP 6 · STEP 7 — Internal celebration and reporting:
+- Post to Slack #go-live-alerts: "CUSTOMER LIVE: [company_name] ([plan_tier]) went live today! [actual_days] days from signup to go-live ([on_time ? 'on time' : actual_days - planned_days + ' days late']). CS Rep: [cs_rep_name]. Milestones: [total_milestones]/[total_milestones] complete."
+- Slack DM to rep_slack_id: "Congrats [cs_rep_name] — [company_name] is live! [actual_days] days from signup to go-live. Great work. Your 30-day check-in task is set in HubSpot and Asana."
+- If on_time = true AND plan_tier = "Enterprise": post to Slack #wins channel: "Enterprise go-live on time: [company_name] — [actual_days] days. Shout-out to [cs_rep_name]!"
+- Update "Setup Master Log": Setup Status = "Go-Live Confirmed", Go-Live Date = today, Days to Go-Live = actual_days, % Complete = 100, Stalled = "No"
+
+===============================================================
+GLOBAL ERROR HANDLING (all six Zaps):
+===============================================================
+- After every Asana "Create Project" or "Create Task" action, use a Zapier Filter to confirm a valid Asana GID was returned; if empty → log to a "Setup Errors" tab in "Setup Automation Engine" (Timestamp | Zap Name | Customer Email | Step Failed | Error Message) and send Slack alert to #onboarding-ops; continue to Trello without stopping
+- After every Trello "Create Board" or "Create Card" action, confirm a valid Trello ID was returned; if empty → log error; continue without stopping
+- If Gmail send fails → log error to Setup Errors tab; Slack DM to rep with the email body text so they can send manually; do not stop Zap
+- If Intercom action fails ("user not found") → re-run Intercom "Create User" using contact data from HubSpot before retrying the failed action
+- If HubSpot property update fails → log to Setup Errors tab; Slack alert to #onboarding-ops; continue remaining platform actions without stopping
+- If Google Drive folder creation fails → use a fallback Drive folder ID defined as a constant ("General Customer Setup Folder") and flag "Fallback Folder Used" in the Setup Master Log Notes column
+- If Google Sheets lookup returns no matching row for plan_tier → use the row where Plan Tier = "Pro" as the universal fallback and flag "Default Config Used" in the log
+- All six Zaps must have Zapier's built-in error notification emails enabled, directed to the automation owner's email address
+- Add a Zapier Filter at the start of every Zap confirming that hs_contact_id is non-empty before proceeding; a missing HubSpot contact ID will cause all downstream CRM writes and lookups to fail simultaneously
+- For all scheduled Zaps (Zap 5): add a startup check confirming the "Setup Master Log" sheet has at least one active customer row before running the milestone scan; if empty → stop gracefully with no alerts
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Document Delivery
+
+Zapier Prompt
+Build a document delivery automation called "Document Delivery" that triggers on a customer event or deal milestone, automatically classifies which documents are required, generates personalised contracts via PandaDoc, welcome packs and compliance documents via Google Drive, routes them for eSignature via DocuSign where required, delivers everything to the recipient via Gmail with a personalised cover email, archives all signed and delivered documents to both Google Drive and Dropbox in organised folder structures, tracks signature status in real time, sends expiry reminders, and logs every document event to a Google Sheets master audit trail — eliminating delays and manual errors across the entire document lifecycle.
+
+ZAPIER APPS TO USE:
+- PandaDoc (create document from template, send document, get document status, get document activity, list document recipients, void document)
+- DocuSign (create envelope from template, send envelope, get envelope status, get signing URL, void envelope)
+- Google Drive (create folder, copy file, share file, get file as PDF, move file, create file from template)
+- Google Docs (replace text in document, get document content)
+- Gmail (send email, create draft, apply label, search emails)
+- Dropbox (create folder, upload file, move file, get file link, list folder)
+- Google Sheets (document master log, template routing rules, recipient directory, compliance trigger rules, expiry tracker, archive index)
+- Slack (DM to owner, post to #docs-ops, post to #compliance-alerts)
+
+BUILD AS SIX SEPARATE ZAPS chained by a Google Sheets status column and HubSpot/CRM property updates. All six write to a shared Google Sheets master log. Google Sheets is the coordination layer across all Zaps.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Document Delivery Engine" with the following tabs:
+
+1. "Document Master Log" — one row per document delivery event
+   Columns: Timestamp | Doc ID | Doc Type (Contract/Welcome Pack/Compliance/Other) | Recipient Name | Recipient Email | Company | Deal Value | Currency | Template Used | Generation Tool (PandaDoc/Google Drive) | Signature Required (Y/N) | Signature Tool (PandaDoc/DocuSign/None) | PandaDoc Doc ID | DocuSign Envelope ID | Google Drive File URL | Dropbox File URL | Dropbox Shared Link | Delivery Status (Generated/Sent/Opened/Signed/Declined/Expired/Archived) | Date Generated | Date Sent | Date Opened | Date Signed | Expiry Date | Days Until Expiry | Reminder Sent (Y/N) | Owner Name | Owner Email | Archive Status (Y/N) | Google Drive Archive URL | Dropbox Archive URL | Notes
+
+2. "Template Routing Rules" — maps trigger context to required document set
+   Columns: Rule ID | Trigger Type | Customer Segment | Plan Tier | Deal Value Min | Deal Value Max | Region | Documents Required (comma-separated) | Contract Template (PandaDoc ID) | Welcome Pack Template (Google Doc ID) | Compliance Doc Template (Google Doc ID) | NDA Template (PandaDoc ID) | DPA Template (Google Doc ID) | MSA Template (PandaDoc ID) | Signature Required For (comma-separated doc types) | Signature Tool | Validity Days | Notes
+   Example rows:
+   "1 | New Customer | SMB | Pro | 0 | 9999 | Any | Contract,Welcome Pack | pd_tmpl_smb_contract | gdoc_tmpl_smb_welcome | gdoc_tmpl_gdpr_lite | | | | Contract | PandaDoc | 30 | Standard SMB bundle"
+   "2 | New Customer | Enterprise | Enterprise | 10000 | 999999 | Any | MSA,DPA,NDA,Welcome Pack,Compliance | pd_tmpl_ent_msa | gdoc_tmpl_ent_welcome | gdoc_tmpl_gdpr_full | pd_tmpl_nda | gdoc_tmpl_dpa | pd_tmpl_msa | MSA,NDA,DPA | DocuSign | 60 | Full enterprise doc suite"
+   "3 | Renewal | Any | Any | 0 | 999999 | Any | Renewal Agreement | pd_tmpl_renewal | | | | | | Renewal Agreement | PandaDoc | 14 | Renewal only"
+   "4 | Compliance Trigger | Any | Any | 0 | 999999 | EU | GDPR Notice,DPA | | | gdoc_tmpl_gdpr_full | | gdoc_tmpl_dpa | | GDPR Notice,DPA | DocuSign | 30 | EU compliance bundle"
+
+3. "Recipient Directory" — maps email to owner, team, and doc preferences
+   Columns: Recipient Email | Recipient Name | Company | Segment | Plan Tier | Region | Preferred Doc Format (PDF/Word/Link) | Owner Name | Owner Email | Owner Slack ID | Legal Contact Name | Legal Contact Email | Compliance Officer Email | Default Signature Tool | Language | Notes
+
+4. "Compliance Trigger Rules" — defines when compliance docs must fire automatically
+   Columns: Rule ID | Trigger Condition | Region | Regulation | Documents Required | Delivery Deadline Days | Signature Required | Escalation Email | Notes
+   Example:
+   "1 | New EU Customer | EU | GDPR | GDPR Notice,DPA | 3 | Yes | compliance@yourcompany.com | Must deliver within 3 days of signup for GDPR compliance"
+   "2 | Annual Renewal | Any | Internal Policy | Policy Acknowledgement | 14 | Yes | legal@yourcompany.com | Annual policy sign-off"
+
+5. "Expiry Tracker" — monitored daily by a scheduled sub-Zap
+   Columns: Doc ID | Doc Type | Recipient Email | Recipient Name | Company | Sent Date | Expiry Date | Days Until Expiry | Status | Reminder 7d Sent (Y/N) | Reminder 3d Sent (Y/N) | Reminder 1d Sent (Y/N) | Expired Notification Sent (Y/N) | Owner Email | Notes
+
+6. "Archive Index" — maps every archived document to its storage locations
+   Columns: Doc ID | Doc Type | Recipient Email | Company | Date Signed/Delivered | Google Drive Folder URL | Google Drive File URL | Dropbox Folder Path | Dropbox File URL | Dropbox Shared Link | Retention Period (years) | Auto-Delete Date | Archive Status | Notes
+
+7. "Token Map" — all merge tokens and their sources, used by all Zaps
+   Columns: Token Name | Source System | Source Field | Notes
+   Pre-populate with all tokens used across all templates. Example:
+   "{{recipient_name}} | Trigger Payload | first_name + last_name"
+   "{{company_name}} | Trigger Payload | company"
+   "{{effective_date}} | Calculated | today formatted as Month DD, YYYY"
+   "{{expiry_date}} | Calculated | today + validity_days"
+   "{{deal_value}} | Trigger Payload | amount formatted with currency symbol"
+   "{{governing_law}} | Recipient Directory | Region → mapped to jurisdiction"
+   "{{owner_name}} | Recipient Directory | owner_name"
+   "{{owner_title}} | Recipient Directory | owner_title"
+   "{{signature_block}} | Recipient Directory | owner_name + title + email"
+
+===============================================================
+ZAP 1 — TRIGGER CLASSIFICATION & DATA ASSEMBLY
+Trigger: document delivery event detected from any source
+===============================================================
+
+PURPOSE: Detect a document delivery trigger from any upstream system, assemble all required recipient and deal data, validate completeness, load the correct document bundle from the Template Routing Rules, build the full token map, and write a "Delivery Initiated" row to the Document Master Log — handing off to Zaps 2, 3, and 4 simultaneously.
+
+TRIGGER OPTIONS (build as separate Zap versions or use Zapier Paths to handle all):
+  Version A — Webhook (POST): any upstream system (CRM, payment processor, HR platform, contract management tool) fires a POST request on a triggering event. Accept payload fields: trigger_type, recipient_email, recipient_name, company_name, plan_tier, customer_segment, deal_value, currency, region, owner_email, additional_notes, custom_fields (JSON object for any extra token values)
+  Version B — Google Sheets "New Row": a row is added to a "Pending Deliveries" intake sheet with the same fields as above — useful for manual triggering by sales or ops teams
+  Version C — Gmail trigger: new email received in a monitored inbox matching subject pattern "Doc Request:" — parse the email body to extract recipient_email, doc_type, company_name from structured fields in the email body using a Zapier Formatter step
+  Version D — HubSpot "Deal Property Updated": dealstage changes to a defined trigger stage (e.g. "Closed Won", "Contract Sent", "Renewal Due") — retrieve all recipient data from the associated contact and company records
+
+For all versions, normalise:
+  recipient_email (lowercase, trimmed), recipient_name (capitalised first and last), company_name (trimmed), plan_tier (Free/Pro/Enterprise), deal_value (numeric, strip currency symbols and commas), region (classify as "EU", "US", "APAC", "Other" using country code), trigger_type (New Customer/Renewal/Compliance Trigger/One-Off)
+
+ZAP 1 · STEP 1 — Validate incoming data (Zapier Code — JavaScript):
+const required = [
+  { field: "recipient_email", value: recipient_email },
+  { field: "recipient_name", value: recipient_name },
+  { field: "company_name", value: company_name },
+  { field: "trigger_type", value: trigger_type }
+];
+const missing = required.filter(f => !f.value || f.value.toString().trim() === "");
+const email_valid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient_email || "");
+const is_valid = missing.length === 0 && email_valid;
+const errors = [...missing.map(f => "Missing: " + f.field), ...(!email_valid ? ["Invalid email format"] : [])];
+return { is_valid, validation_errors: errors.join(", ") };
+- Zapier Filter: if is_valid = false → post to Slack #docs-ops: "Document delivery blocked for [recipient_email]: [validation_errors]. Manual fix required." → append row to Document Master Log with Delivery Status = "Blocked — Validation Failed" → stop Zap
+
+ZAP 1 · STEP 2 — Load recipient profile (Google Sheets "Recipient Directory" lookup):
+- Google Sheets "Lookup Row" where Recipient Email = recipient_email
+- If match found: extract owner_name, owner_email, owner_slack_id, legal_contact_email, compliance_officer_email, preferred_doc_format, default_signature_tool, language, governing_law_region
+- If no match: use defaults — owner from trigger payload owner_email, preferred_doc_format = "PDF", default_signature_tool = "PandaDoc", language = "English"
+- Store governing_law: map region to jurisdiction: EU → "the laws of England and Wales", US → "the laws of the State of Delaware", APAC → "the laws of Singapore", Other → "applicable local laws"
+
+ZAP 1 · STEP 3 — Load template routing rules (Google Sheets "Template Routing Rules" lookup):
+- Google Sheets "Lookup Row" matching:
+  Trigger Type = trigger_type
+  AND (Customer Segment = customer_segment OR Customer Segment = "Any")
+  AND (Plan Tier = plan_tier OR Plan Tier = "Any")
+  AND deal_value >= Deal Value Min AND deal_value <= Deal Value Max
+  AND (Region = region OR Region = "Any")
+- Extract: documents_required (split comma-separated string into array), contract_template_pd_id, welcome_pack_gdoc_id, compliance_gdoc_id, nda_pd_id, dpa_gdoc_id, msa_pd_id, signature_required_for (array), signature_tool, validity_days
+- If no match found: use fallback rule (Rule ID = 1 — SMB standard) and flag "Default Template Used" in log
+
+ZAP 1 · STEP 4 — Build full token map (Zapier Code — JavaScript):
+Calculate all dynamic token values for template population:
+const today = new Date();
+const months = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+const effective_date = months[today.getMonth()] + " " + today.getDate() + ", " + today.getFullYear();
+const expiry = new Date(today);
+expiry.setDate(expiry.getDate() + parseInt(validity_days || 30));
+const expiry_date = months[expiry.getMonth()] + " " + expiry.getDate() + ", " + expiry.getFullYear();
+const expiry_iso = expiry.toISOString().split("T")[0];
+const doc_id = "DOC-" + Date.now().toString().slice(-8);
+const deal_formatted = new Intl.NumberFormat("en-US", { style: "currency", currency: currency || "USD" }).format(parseFloat(deal_value) || 0);
+const name_parts = (recipient_name || "").trim().split(" ");
+const first_name = name_parts[0] || "";
+const last_name = name_parts.slice(1).join(" ") || "";
+return {
+  doc_id, effective_date, expiry_date, expiry_iso, deal_formatted, first_name, last_name,
+  token_recipient_name: recipient_name,
+  token_company_name: company_name,
+  token_plan_tier: plan_tier,
+  token_deal_value: deal_formatted,
+  token_effective_date: effective_date,
+  token_expiry_date: expiry_date,
+  token_governing_law: governing_law,
+  token_owner_name: owner_name,
+  token_owner_email: owner_email,
+  token_owner_title: owner_title || "Account Manager",
+  token_product_name: "YOUR_PRODUCT_NAME",
+  token_company_legal_name: "YOUR_COMPANY_LEGAL_NAME",
+  token_company_address: "YOUR_COMPANY_ADDRESS"
+};
+
+ZAP 1 · STEP 5 — Create Google Drive master folder for this delivery:
+- Google Drive "Create Folder": name = "[company_name] — [doc_id] — [today's date]", inside parent folder = your master "Document Deliveries" Drive folder ID
+- Google Drive "Create Folder" inside the above: create three sub-folders named "Drafts", "Signed", "Compliance"
+- Store: gdrive_master_folder_id, gdrive_drafts_folder_id, gdrive_signed_folder_id, gdrive_compliance_folder_id, gdrive_master_folder_url
+
+ZAP 1 · STEP 6 — Create Dropbox mirror folder:
+- Dropbox "Create Folder": path = "/Document Deliveries/[company_name] — [doc_id]"
+- Dropbox "Create Folder": sub-folders "Drafts", "Signed", "Compliance" inside the above path
+- Store: dropbox_master_folder_path, dropbox_drafts_path, dropbox_signed_path, dropbox_compliance_path
+
+ZAP 1 · STEP 7 — Write initial row to Document Master Log and hand off to parallel Zaps:
+- Google Sheets "Create Row" in "Document Master Log":
+  Timestamp = today, Doc ID = doc_id, Recipient Name, Recipient Email, Company, Deal Value = deal_formatted, Template Used = rule matched, Generation Tool = "Pending", Signature Required = signature_required_for length > 0 ? "Y" : "N", Delivery Status = "Initiated", Date Generated = today, Expiry Date = expiry_iso, Archive Status = "No"
+- Google Sheets "Create Row" in "Expiry Tracker":
+  Doc ID, Doc Type = documents_required joined, Recipient Email, Recipient Name, Company, Sent Date = today, Expiry Date = expiry_iso, Days Until Expiry = validity_days, Status = "Pending", all Reminder Sent fields = "No", Owner Email
+- Post to Slack #docs-ops: "Document delivery initiated: [recipient_name] | [company_name] | Docs: [documents_required joined] | Trigger: [trigger_type] | Owner: [owner_name] | Doc ID: [doc_id]"
+- Slack DM to owner_slack_id: "Document bundle initiated for [company_name] ([recipient_name]). Docs required: [documents_required joined]. Generation starting now — you'll be notified when ready to send. Doc ID: [doc_id]."
+Note: Zaps 2, 3, and 4 are triggered by a new row appearing in the Document Master Log with Delivery Status = "Initiated" AND specific Doc Type flags — use a Google Sheets "New Row" trigger on each downstream Zap with a Zapier Filter to check which document types are in the documents_required field.
+
+===============================================================
+ZAP 2 — CONTRACT GENERATION & DELIVERY
+Trigger: Google Sheets "New Row" in Document Master Log where Delivery Status = "Initiated" AND documents_required contains "Contract" OR "MSA" OR "NDA" OR "Renewal Agreement"
+===============================================================
+
+PURPOSE: Generate the correct contract document(s) in PandaDoc using the template and token map from Zap 1, send for eSignature, deliver via Gmail with a personalised cover email, and update the master log.
+
+ZAP 2 · STEP 1 — Retrieve token map and template IDs from the trigger row:
+From the Google Sheets trigger row, extract all token_ fields, template IDs (contract_template_pd_id, nda_pd_id, msa_pd_id), signature_tool, validity_days, gdrive_drafts_folder_id, dropbox_drafts_path, owner_email, owner_slack_id, doc_id, recipient_email, recipient_name, company_name, deal_formatted, effective_date, expiry_date, governing_law
+
+ZAP 2 · STEP 2 — Generate contract in PandaDoc (Zapier Paths by contract type):
+
+Path A — Standard Contract (contract_template_pd_id is populated):
+  - PandaDoc "Create Document from Template":
+    - Template ID: contract_template_pd_id
+    - Document Name: "[company_name] — Service Agreement — [effective_date] — [doc_id]"
+    - Recipients: role "Client" → name = recipient_name, email = recipient_email, signing_order = 1; role "Company Signatory" → name = owner_name, email = owner_email, signing_order = 2
+    - Tokens: map all token_ variables from Step 1 exactly to PandaDoc token field names ({{recipient_name}}, {{company_name}}, {{deal_value}}, {{effective_date}}, {{expiry_date}}, {{governing_law}}, {{owner_name}}, {{owner_title}}, {{product_name}}, {{company_legal_name}}, {{company_address}})
+    - Tags: [doc_id, "contract", plan_tier, trigger_type]
+    - Folder: "Contracts" folder ID in PandaDoc (store as a constant)
+  - Store: pd_contract_id, pd_contract_url, pd_contract_status
+
+Path B — MSA (msa_pd_id is populated AND documents_required contains "MSA"):
+  - PandaDoc "Create Document from Template": same structure as Path A but using msa_pd_id
+  - Document Name: "[company_name] — Master Service Agreement — [effective_date] — [doc_id]"
+  - Store: pd_msa_id, pd_msa_url
+
+Path C — NDA (nda_pd_id is populated AND documents_required contains "NDA"):
+  - PandaDoc "Create Document from Template": same structure using nda_pd_id
+  - Document Name: "[company_name] — Non-Disclosure Agreement — [effective_date] — [doc_id]"
+  - Store: pd_nda_id, pd_nda_url
+
+Path D — Renewal Agreement (trigger_type = "Renewal"):
+  - PandaDoc "Create Document from Template": use renewal_template_pd_id from routing rules
+  - Document Name: "[company_name] — Renewal Agreement — [effective_date] — [doc_id]"
+  - Store: pd_renewal_id, pd_renewal_url
+
+- After each PandaDoc creation, use a Zapier Filter to confirm a valid pd_document_id was returned; if empty → log to Document Master Log Notes, Slack alert to #docs-ops, retry once after 2-minute Delay; if second attempt fails → set Delivery Status = "Generation Failed" and stop
+
+ZAP 2 · STEP 3 — Route to DocuSign if signature_tool = "DocuSign" (Zapier Paths):
+
+Path A — DocuSign:
+  - Note: PandaDoc does not integrate directly with DocuSign. For DocuSign routing, generate the document as a Google Doc first (using the Google Docs template), export it as PDF via Google Drive "Get File as PDF", then:
+  - DocuSign "Create Envelope": upload the PDF as the document, add signer tab with recipient_email and recipient_name as role "Signer 1", add second signer for owner_email as "Company Signatory", set subject = "[company_name] — [doc_type] for signature — [doc_id]", set status = "created" (draft — send in Step 4)
+  - Store: ds_envelope_id, ds_envelope_status
+
+Path B — PandaDoc (default):
+  - PandaDoc will handle sending natively in Step 4
+  - No additional DocuSign steps needed
+
+ZAP 2 · STEP 4 — Send document for signature:
+
+If signature_tool = "PandaDoc":
+  - PandaDoc "Send Document" using pd_contract_id (or pd_msa_id / pd_nda_id / pd_renewal_id)
+  - This changes PandaDoc status from "draft" to "sent" and fires PandaDoc's native signing email
+  - PandaDoc "Get Document": retrieve pd_signing_url for recipient
+
+If signature_tool = "DocuSign":
+  - DocuSign "Send Envelope" using ds_envelope_id
+  - DocuSign "Get Signing URL": retrieve ds_signing_url for recipient_email
+
+If no signature required for this doc type:
+  - Skip signature steps; proceed to Gmail delivery only
+
+ZAP 2 · STEP 5 — Send personalised Gmail cover email with contract:
+- Gmail "Send Email":
+  - To: recipient_email
+  - From: owner_email (connected via owner's Google account in Zapier)
+  - Reply-To: owner_email
+  - Subject (vary by doc type):
+    - Contract: "Your [company_name] service agreement is ready, [first_name]"
+    - MSA: "Your Master Service Agreement — [company_name]"
+    - NDA: "Confidentiality Agreement — [company_name] x [token_company_legal_name]"
+    - Renewal: "Your renewal agreement is ready, [first_name] — action needed"
+  - Body (plain text, personalised):
+    "Hi [first_name],
+
+    Please find your [doc_type] ready for review and signature. [signature_tool = "PandaDoc" OR "DocuSign" ? "You can review and sign it directly using the link below — no account needed:" : "Attached is your document for review:"]
+
+    [signing_url OR document_url]
+
+    Key details:
+    — Effective date: [effective_date]
+    — Valid until: [expiry_date]
+    — Governing law: [governing_law]
+
+    [doc_type = "Renewal Agreement" ? "Please sign before [expiry_date] to ensure uninterrupted service." : "If you have any questions about the terms, reply directly to this email and I'll be happy to help."]
+
+    [owner_name]
+    [owner_title]
+    [owner_email]"
+  - Apply Gmail label: "Contract Sent — [doc_id]"
+  - BCC: owner_email (for internal record)
+
+ZAP 2 · STEP 6 — Save draft copy to Google Drive and Dropbox:
+- Google Drive "Move File" (if the document was generated as a Google Doc): move to gdrive_drafts_folder_id
+- Alternatively for PandaDoc: Google Drive "Upload File" — upload PandaDoc PDF export URL (use PandaDoc "Get Document" to retrieve the download URL) to gdrive_drafts_folder_id; filename = "[doc_id] — [doc_type] — [company_name] — DRAFT.pdf"
+- Store: gdrive_draft_file_url
+- Dropbox "Upload File": upload the same PDF to dropbox_drafts_path; filename = "[doc_id] — [doc_type] — DRAFT.pdf"
+- Store: dropbox_draft_file_url
+- Dropbox "Get File Link": retrieve a shared link for the Dropbox draft file; store: dropbox_shared_link
+
+ZAP 2 · STEP 7 — Update Document Master Log:
+- Google Sheets "Update Row" (find by Doc ID = doc_id):
+  PandaDoc Doc ID = pd_contract_id (or relevant doc ID), DocuSign Envelope ID = ds_envelope_id (if used), Google Drive File URL = gdrive_draft_file_url, Dropbox File URL = dropbox_draft_file_url, Dropbox Shared Link = dropbox_shared_link, Delivery Status = "Sent", Date Sent = today, Generation Tool = "PandaDoc", Signature Tool = signature_tool
+- Slack DM to owner_slack_id: "Contract sent to [recipient_name] at [company_name]. Signing link: [signing_url]. Valid until: [expiry_date]. You'll be notified when they open or sign. Doc ID: [doc_id]."
+
+===============================================================
+ZAP 3 — WELCOME PACK GENERATION & DELIVERY
+Trigger: Google Sheets "New Row" in Document Master Log where Delivery Status = "Initiated" AND documents_required contains "Welcome Pack"
+Runs in parallel with Zap 2
+===============================================================
+
+PURPOSE: Generate a personalised welcome pack from a Google Doc template, export it as a branded PDF, store it in Google Drive and Dropbox, and deliver it via Gmail as an attachment alongside a warm welcome email.
+
+ZAP 3 · STEP 1 — Retrieve token map and welcome pack template ID:
+From the Google Sheets trigger row, extract: welcome_pack_gdoc_id, gdrive_drafts_folder_id, dropbox_drafts_path, all token_ fields, preferred_doc_format, owner_email, owner_name, doc_id, recipient_name, first_name, company_name, plan_tier, effective_date
+
+ZAP 3 · STEP 2 — Generate welcome pack from Google Doc template:
+- Google Drive "Copy File": copy welcome_pack_gdoc_id to gdrive_drafts_folder_id
+  - New file name: "[doc_id] — Welcome Pack — [company_name]"
+- Google Docs "Replace Text": replace each template placeholder with its token value. Run one action per token or batch using a single Zapier Code step calling the Google Docs API batchUpdate with all replacements in one request:
+  Tokens to replace: {{recipient_name}}, {{first_name}}, {{company_name}}, {{plan_tier}}, {{effective_date}}, {{owner_name}}, {{owner_email}}, {{owner_title}}, {{product_name}}, {{deal_value}}, {{company_legal_name}}, {{support_email}} (constant), {{docs_url}} (constant), {{onboarding_url}} (constant)
+  Also replace any plan-tier-specific content blocks: {{pro_features_section}}, {{enterprise_features_section}} — use a Zapier Paths step to determine which block to insert based on plan_tier, replace the unused blocks with empty string
+
+ZAP 3 · STEP 3 — Export welcome pack as PDF:
+- Google Drive "Get File as PDF": pass the Google Doc file ID of the copied welcome pack; retrieve the PDF binary/URL
+- Google Drive "Upload File": upload the PDF to gdrive_drafts_folder_id; filename = "[doc_id] — Welcome Pack — [company_name].pdf"
+- Store: gdrive_welcome_pdf_url
+- Dropbox "Upload File": upload same PDF to dropbox_drafts_path; filename = "[doc_id] — Welcome Pack — [company_name].pdf"
+- Dropbox "Get File Link": retrieve shareable Dropbox link; store: dropbox_welcome_shared_link
+- Google Drive "Share File": share the PDF with recipient_email as "viewer" — this allows recipients who prefer a link over email attachment to access it directly
+
+ZAP 3 · STEP 4 — Send welcome pack via Gmail:
+- Gmail "Send Email":
+  - To: recipient_email
+  - From: owner_email
+  - Reply-To: owner_email
+  - Subject: "Welcome to [product_name], [first_name] — your starter pack is inside"
+  - Body:
+    "Hi [first_name],
+
+    Welcome to [product_name]! We're excited to have [company_name] on board.
+
+    I've put together a personalised welcome pack with everything you need to get started — you'll find it attached to this email, and it's also available here for easy access: [gdrive_welcome_pdf_url]
+
+    Inside your welcome pack:
+    — Your account details and quick-start guide
+    — Key features and how to use them for [plan_tier] accounts
+    — How to reach your support team
+    — Helpful resources and tutorials
+
+    I'll be your main point of contact — feel free to reply to this email any time with questions. We're here to make sure [company_name] gets maximum value from day one.
+
+    [owner_name]
+    [owner_title]
+    [owner_email]"
+  - Attachment: gdrive_welcome_pdf_url (use the Google Drive download link — Gmail can attach files via URL if using Zapier's Gmail attachment field)
+  - If preferred_doc_format = "Link" → omit attachment, keep only the gdrive link in body
+  - Apply Gmail label: "Welcome Pack Sent — [doc_id]"
+
+ZAP 3 · STEP 5 — Update Document Master Log:
+- Google Sheets "Update Row" (find by Doc ID = doc_id):
+  Add to Notes: "Welcome Pack sent [today] — [gdrive_welcome_pdf_url]"
+  If welcome pack is the only doc type: update Delivery Status = "Sent", Date Sent = today
+  Google Drive File URL = gdrive_welcome_pdf_url, Dropbox Shared Link = dropbox_welcome_shared_link
+- Slack DM to owner_slack_id: "Welcome pack delivered to [recipient_name] at [company_name]. Drive: [gdrive_welcome_pdf_url]. Dropbox: [dropbox_welcome_shared_link]. Doc ID: [doc_id]."
+
+===============================================================
+ZAP 4 — COMPLIANCE DOCUMENT GENERATION & DELIVERY
+Trigger: Google Sheets "New Row" in Document Master Log where Delivery Status = "Initiated" AND documents_required contains any of: "GDPR Notice", "DPA", "Compliance", "Policy Acknowledgement"
+Runs in parallel with Zaps 2 and 3
+===============================================================
+
+PURPOSE: Generate compliance documents (GDPR notices, Data Processing Agreements, policy acknowledgements) from Google Doc templates, route to DocuSign for legally-binding eSignature where required, file into compliance sub-folders in both Google Drive and Dropbox, alert the compliance officer, and enforce delivery deadline rules from the Compliance Trigger Rules sheet.
+
+ZAP 4 · STEP 1 — Retrieve compliance document requirements:
+From the trigger row: compliance_gdoc_id, dpa_gdoc_id, documents_required (filter to only compliance doc types), signature_required_for, signature_tool, gdrive_compliance_folder_id, dropbox_compliance_path, compliance_officer_email, legal_contact_email, all token_ fields, region, doc_id, recipient_name, company_name, effective_date, expiry_date
+
+ZAP 4 · STEP 2 — Load compliance deadline rules (Google Sheets "Compliance Trigger Rules" lookup):
+- Google Sheets "Lookup Row" matching Region = region AND Trigger Condition matching trigger_type
+- Extract: delivery_deadline_days, escalation_email, regulation
+- Calculate compliance deadline: today + delivery_deadline_days (using business day calculator)
+- Use a Zapier Filter: if today is already past the deadline for an existing record → flag immediately and post to Slack #compliance-alerts
+
+ZAP 4 · STEP 3 — Generate each compliance document (Zapier Looping — one per compliance doc type):
+For each compliance document type in the documents_required array (filtered to compliance types):
+  - Google Drive "Copy File": copy the relevant template (compliance_gdoc_id for GDPR, dpa_gdoc_id for DPA, etc.) to gdrive_compliance_folder_id
+    - New file name: "[doc_id] — [doc_type] — [company_name] — [regulation]"
+  - Google Docs "Replace Text": replace all token placeholders — same token set as Zap 3 Step 2, plus compliance-specific tokens:
+    {{regulation}} = regulation (GDPR / CCPA / HIPAA / Internal Policy)
+    {{data_controller_name}} = token_company_legal_name
+    {{data_processor_name}} = company_name
+    {{processing_purposes}} = constant from your compliance template
+    {{data_categories}} = constant from your compliance template
+    {{retention_period}} = constant (e.g. "7 years")
+    {{compliance_officer_name}} = compliance officer name from Recipient Directory
+    {{compliance_officer_email}} = compliance_officer_email
+  - Google Drive "Get File as PDF": export as PDF
+  - Google Drive "Upload File": save PDF to gdrive_compliance_folder_id
+  - Dropbox "Upload File": save same PDF to dropbox_compliance_path
+  - Store: gdrive_compliance_url_[n], dropbox_compliance_url_[n] for each document
+
+ZAP 4 · STEP 4 — Route compliance docs to DocuSign for eSignature (if required):
+For each compliance document type where signature_required_for contains the doc type:
+  - DocuSign "Create Envelope":
+    - Document: upload PDF from Google Drive export URL
+    - Signer 1: recipient_name, recipient_email, role = "Data Controller Signatory", signing_order = 1
+    - Signer 2: owner_name, owner_email, role = "Data Processor Signatory", signing_order = 2
+    - CC: compliance_officer_email (observer — receives copy but does not sign)
+    - Envelope Subject: "[regulation] [doc_type] — [company_name] — Action Required"
+    - Envelope Message: "Please review and sign the attached [regulation] [doc_type]. This is a legal requirement and must be signed by [compliance_deadline_date]. If you have questions, contact [compliance_officer_email]."
+    - Status: "created" (draft)
+  - DocuSign "Send Envelope": change status to "sent" to trigger DocuSign's native signing email to all signers
+  - DocuSign "Get Signing URL" for recipient_email: retrieve ds_signing_url
+  - Store: ds_compliance_envelope_id_[n], ds_signing_url_[n]
+
+ZAP 4 · STEP 5 — Send compliance delivery email via Gmail:
+- Gmail "Send Email":
+  - To: recipient_email
+  - CC: compliance_officer_email
+  - From: owner_email
+  - Subject: "Action required: [regulation] [doc_type] — [company_name]"
+  - Body:
+    "Hi [first_name],
+
+    As part of our commitment to data protection and compliance, we are required to provide you with the following documentation under [regulation]:
+
+    [For each compliance doc: list the doc name and its purpose in one sentence]
+
+    [If signature required:] "Please sign the attached [doc_type] at your earliest convenience — this is required by [compliance_deadline_date]. You can sign directly using this link: [ds_signing_url]"
+    [If no signature required:] "Please retain a copy of the attached documents for your records."
+
+    If you have any questions about these documents, please contact our compliance team at [compliance_officer_email].
+
+    [owner_name]
+    [owner_title]
+    [owner_email]"
+  - Attachments: all compliance PDF URLs (include as Gmail attachment links)
+  - Apply Gmail label: "Compliance Docs Sent — [doc_id] — [regulation]"
+
+ZAP 4 · STEP 6 — Alert compliance officer:
+- Gmail "Send Email" to compliance_officer_email:
+  Subject: "Compliance docs delivered: [company_name] — [regulation] — [doc_id]"
+  Body: "This is an automated notification. [regulation] compliance documents have been sent to [recipient_name] ([recipient_email]) at [company_name]. Deadline for signature: [compliance_deadline_date]. DocuSign envelope IDs: [ds_compliance_envelope_ids joined]. Google Drive: [gdrive_compliance_urls joined]. Doc ID: [doc_id]."
+- Post to Slack #compliance-alerts: "Compliance docs sent: [company_name] | [regulation] | Recipient: [recipient_name] | Deadline: [compliance_deadline_date] | Owner: [owner_name] | Doc ID: [doc_id]"
+
+ZAP 4 · STEP 7 — Update Document Master Log:
+- Google Sheets "Update Row" (find by Doc ID = doc_id):
+  DocuSign Envelope ID = ds_compliance_envelope_ids (comma-separated), Google Drive File URL = append compliance URLs, Dropbox File URL = append compliance Dropbox URLs, Delivery Status = "Sent" (if all docs now sent), Notes = "[regulation] compliance bundle delivered [today]. Deadline: [compliance_deadline_date]."
+
+===============================================================
+ZAP 5 — SIGNATURE TRACKING & REAL-TIME STATUS UPDATES
+Trigger: PandaDoc "Document Status Updated" OR DocuSign "Envelope Status Changed"
+===============================================================
+
+PURPOSE: Monitor all documents in real time for opens, views, signatures, declinations, and expirations — updating the master log, alerting owners at each status change, automatically archiving signed documents to the correct folders in Google Drive and Dropbox, and triggering expiry reminders via a daily scheduled sub-Zap.
+
+TRIGGER OPTIONS (build two versions):
+  Version A: PandaDoc "Document Status Updated" — fires on any status change
+  Version B: DocuSign "Envelope Status Changed" — fires on any envelope status change
+From each trigger extract: document_id OR envelope_id, new_status, recipient_email, timestamp, document_name
+
+ZAP 5 · STEP 1 — Identify master log row for this document:
+- Google Sheets "Lookup Row" in "Document Master Log" where PandaDoc Doc ID = pd_document_id OR DocuSign Envelope ID = ds_envelope_id
+- Extract: doc_id, doc_type, recipient_name, company_name, owner_email, owner_slack_id, gdrive_signed_folder_id, dropbox_signed_path, gdrive_compliance_folder_id, dropbox_compliance_path, deal_formatted, expiry_date, plan_tier
+- Zapier Filter: if no matching row found → log to #docs-ops "Unmatched document status update received for ID [document_id]" and stop
+
+ZAP 5 · STEP 2 — Route by new_status (Zapier Paths):
+
+Path A — Status = "document_viewed" / "viewed" / "out_for_signature":
+  - Google Sheets "Update Row": Delivery Status = "Opened", Date Opened = timestamp
+  - Slack DM to owner_slack_id: "[recipient_name] at [company_name] just opened [doc_type]. Timestamp: [timestamp]. Doc ID: [doc_id]. A good time for a follow-up call if you haven't connected yet."
+  - Update Expiry Tracker: Status = "Opened"
+
+Path B — Status = "document_completed" / "completed" / "signed":
+  - Google Sheets "Update Row": Delivery Status = "Signed", Date Signed = timestamp
+  - PandaDoc "Get Document" (or DocuSign equivalent): retrieve the signed PDF download URL; store as signed_pdf_url
+  - Move signed document to signed folder:
+    - Google Drive "Move File": move the draft file from gdrive_drafts_folder_id to gdrive_signed_folder_id; rename to "[doc_id] — [doc_type] — [company_name] — SIGNED — [timestamp date].pdf"
+    - Store: gdrive_signed_file_url
+    - Dropbox "Move File": move from dropbox_drafts_path to dropbox_signed_path; same filename convention
+    - Dropbox "Get File Link": retrieve signed Dropbox shared link; store: dropbox_signed_shared_link
+  - For compliance documents: also copy to the "Compliance" sub-folder:
+    - Google Drive "Copy File": copy signed doc to gdrive_compliance_folder_id
+    - Dropbox "Upload File": copy to dropbox_compliance_path
+  - Update Archive Index (Google Sheets "Archive Index"): append row with Doc ID, Doc Type, Recipient Email, Company, Date Signed, Google Drive Folder URL, Google Drive File URL, Dropbox File URL, Dropbox Shared Link, Retention Period = 7 years, Auto-Delete Date = today + 7 years
+  - Gmail "Send Email" confirmation to recipient_email (from owner_email):
+    Subject: "Signed copy of your [doc_type] — [company_name]"
+    Body: "Hi [first_name], thank you for signing. Here's a permanent link to your signed copy: [gdrive_signed_file_url]. This link is always accessible and will remain available for your records. [owner_name]"
+  - Gmail "Send Email" copy to compliance_officer_email (for compliance docs only):
+    "Signed [doc_type] received from [recipient_name] at [company_name]. Signed copy stored at: [gdrive_signed_file_url]. Dropbox: [dropbox_signed_shared_link]. Doc ID: [doc_id]."
+  - HubSpot "Update Contact" (if HubSpot is connected): set custom property "[doc_type] Signed" = true, "[doc_type] Signed Date" = timestamp
+  - Post to Slack #docs-ops: "SIGNED: [doc_type] signed by [recipient_name] at [company_name]. [deal_formatted]. Drive: [gdrive_signed_file_url]. Doc ID: [doc_id]."
+  - Slack DM to owner_slack_id: "[recipient_name] at [company_name] signed the [doc_type]. Signed copy archived automatically. Drive: [gdrive_signed_file_url]. Dropbox: [dropbox_signed_shared_link]."
+  - Update Expiry Tracker: Status = "Signed"
+
+Path C — Status = "document_declined" / "declined" / "voided":
+  - Google Sheets "Update Row": Delivery Status = "Declined"
+  - Slack DM to owner_slack_id: "[recipient_name] at [company_name] declined or voided the [doc_type]. Please follow up to understand their concerns and re-generate if needed. Doc ID: [doc_id]."
+  - Gmail "Send Email" from owner_email to recipient_email:
+    Subject: "About your [doc_type] — can I help, [first_name]?"
+    Body: "Hi [first_name], I noticed you didn't complete signing the [doc_type]. If you have any questions or concerns about the terms, I'm happy to discuss — just reply here or book a call. [owner_name]"
+  - PandaDoc "Void Document" (if applicable) OR DocuSign "Void Envelope" to clean up the declined document from the signing queue
+  - Post to #docs-ops: "Declined: [doc_type] — [company_name] — [recipient_name]. Owner: [owner_name]. Re-generation may be needed."
+  - Update Expiry Tracker: Status = "Declined"
+
+Path D — Status = "document_expired" / "expired" / "voided by expiry":
+  - Google Sheets "Update Row": Delivery Status = "Expired"
+  - Gmail "Send Email" from owner_email to owner_email (internal alert):
+    Subject: "[doc_type] expired: [company_name] — [doc_id]"
+    Body: "The [doc_type] sent to [recipient_name] at [company_name] expired on [expiry_date] without being signed. Please decide whether to re-generate and resend. Doc ID: [doc_id]."
+  - Slack DM to owner_slack_id: "Document expired unsigned: [doc_type] | [company_name] | [recipient_name] | Expired: [expiry_date] | Doc ID: [doc_id]. Re-send?"
+  - Post to #docs-ops: "Expired unsigned: [doc_type] — [company_name]. Consider re-generation."
+  - Update Expiry Tracker: Status = "Expired", Expired Notification Sent = "Yes"
+
+ZAP 5b — EXPIRY REMINDER SUB-ZAP (Separate Scheduled Zap):
+TRIGGER: Schedule — every morning at 7:00 AM
+
+- Google Sheets "Get Many Rows" from "Expiry Tracker" where Status NOT IN ("Signed", "Declined", "Expired") AND Expiry Date is populated
+- For each row: calculate days_until_expiry = expiry_date - today
+- Route by days_until_expiry (Zapier Paths):
+
+  Path A — days_until_expiry = 7 AND Reminder 7d Sent = "No":
+    - Gmail from owner_email to recipient_email:
+      Subject: "Reminder: your [doc_type] expires in 7 days — [company_name]"
+      Body: "Hi [first_name], just a reminder that your [doc_type] is valid until [expiry_date] — that's 7 days from now. [signature_required ? 'Please sign before then to avoid any disruption: [signing_url]' : 'Please retain your copy for records.']. [owner_name]"
+    - Slack DM to owner_slack_id: "7-day expiry reminder sent for [doc_type] — [company_name]. Expiry: [expiry_date]."
+    - Google Sheets "Update Row": Reminder 7d Sent = "Yes"
+
+  Path B — days_until_expiry = 3 AND Reminder 3d Sent = "No":
+    - Gmail from owner_email to recipient_email:
+      Subject: "URGENT: [doc_type] expires in 3 days — [company_name]"
+    - Slack DM to owner_slack_id (more urgent)
+    - Google Sheets "Update Row": Reminder 3d Sent = "Yes"
+
+  Path C — days_until_expiry = 1 AND Reminder 1d Sent = "No":
+    - Gmail from owner_email to recipient_email:
+      Subject: "Final notice: [doc_type] expires TOMORROW — [company_name]"
+    - Slack DM to owner_slack_id AND manager_slack_id
+    - Google Sheets "Update Row": Reminder 1d Sent = "Yes"
+
+  Path D — days_until_expiry <= 0 AND Expired Notification Sent = "No":
+    - Google Sheets "Update Row": Status = "Expired", Expired Notification Sent = "Yes"
+    - Fire Zap 5 Path D logic manually (post Slack alert, Gmail internal notification)
+
+===============================================================
+ZAP 6 — DOCUMENT ARCHIVING & RETENTION MANAGEMENT
+Trigger: Google Sheets "Row Updated" in Document Master Log where Archive Status changes to "No" AND Delivery Status = "Signed" OR "Delivered"
+===============================================================
+
+PURPOSE: Ensure every completed document (signed or delivery-confirmed) is permanently archived in the correct organised folder structure across both Google Drive and Dropbox, generate sharable links, update the Archive Index, enforce retention policy labelling, and confirm archiving to the owner.
+
+ZAP 6 · STEP 1 — Retrieve full document record:
+From the trigger row: doc_id, doc_type, recipient_email, recipient_name, company_name, plan_tier, deal_formatted, date_signed, date_sent, gdrive_signed_folder_id, gdrive_compliance_folder_id, dropbox_signed_path, dropbox_compliance_path, gdrive_master_folder_url, owner_email, owner_slack_id, compliance_officer_email
+
+ZAP 6 · STEP 2 — Verify files exist in signed/delivered folders:
+- Google Drive "Search Files": search within gdrive_signed_folder_id for files matching doc_id in the filename
+- If no file found in signed folder → check gdrive_drafts_folder_id → if found there, move it to signed folder now
+- Dropbox "List Folder" on dropbox_signed_path: search for file matching doc_id
+- Use a Zapier Filter: if files found in both Google Drive signed and Dropbox signed folders → proceed to Step 3; if missing from either → log to #docs-ops "Archive gap: [doc_id] missing from [platform]" and attempt re-upload
+
+ZAP 6 · STEP 3 — Create permanent archive folder structure:
+Create a standardised year/month sub-folder if it does not already exist:
+- Google Drive "Create Folder": path = "Document Archive / [YYYY] / [MM — Month Name] / [company_name]" inside your master archive parent folder
+- Dropbox "Create Folder": path = "/Document Archive/[YYYY]/[MM]/[company_name]"
+- Store: gdrive_archive_folder_id, dropbox_archive_folder_path
+
+ZAP 6 · STEP 4 — Copy files to permanent archive locations:
+- Google Drive "Copy File": copy the signed file from gdrive_signed_folder_id to gdrive_archive_folder_id
+  - Rename to: "[doc_id] — [doc_type] — [company_name] — ARCHIVED — [date_signed].pdf"
+  - Store: gdrive_archive_file_url
+- Google Drive "Share File": set sharing to "Anyone in your organisation with the link can view" (or "restricted" for compliance docs)
+- Dropbox "Copy File": copy from dropbox_signed_path to dropbox_archive_folder_path with the same filename convention
+- Dropbox "Get File Link": retrieve permanent Dropbox link; store: dropbox_archive_shared_link
+
+ZAP 6 · STEP 5 — Apply retention metadata:
+- Google Drive "Update File": add description to the file = "ARCHIVED — [doc_type] | [company_name] | Signed: [date_signed] | Retain until: [auto_delete_date] | Doc ID: [doc_id] | Regulation: [regulation if compliance doc]"
+- Google Sheets "Update Row" in "Archive Index" (find by Doc ID): update Archive Status = "Archived", Google Drive Archive URL = gdrive_archive_file_url, Dropbox Archive URL = dropbox_archive_shared_link
+
+ZAP 6 · STEP 6 — Update Document Master Log as fully archived:
+- Google Sheets "Update Row" in "Document Master Log" (find by Doc ID):
+  Archive Status = "Yes"
+  Google Drive Archive URL = gdrive_archive_file_url
+  Dropbox Archive URL = dropbox_archive_shared_link
+  Notes = append "Archived [today] to Google Drive and Dropbox. Retain until [auto_delete_date]."
+
+ZAP 6 · STEP 7 — Confirm archiving to owner and compliance officer:
+- Slack DM to owner_slack_id: "Document archived: [doc_type] | [company_name] | Signed: [date_signed] | Archive Drive: [gdrive_archive_file_url] | Archive Dropbox: [dropbox_archive_shared_link] | Retain until: [auto_delete_date]. Doc ID: [doc_id]."
+- For compliance documents only: Gmail "Send Email" to compliance_officer_email:
+  Subject: "[regulation] [doc_type] archived — [company_name] — [doc_id]"
+  Body: "This is an automated archiving confirmation. The signed [regulation] [doc_type] for [company_name] has been permanently archived. Google Drive: [gdrive_archive_file_url]. Dropbox: [dropbox_archive_shared_link]. Retention period: until [auto_delete_date]. Doc ID: [doc_id]."
+
+===============================================================
+WEEKLY DOCUMENT DELIVERY DIGEST (Separate Scheduled Zap):
+===============================================================
+TRIGGER: Schedule — every Monday at 7:30 AM
+
+- Google Sheets "Get Many Rows" from "Document Master Log" filtered to last 7 days
+- Zapier Code step to calculate:
+  total_generated = count all rows
+  total_sent = count rows where Date Sent is populated
+  total_signed = count rows where Date Signed is populated
+  total_declined = count rows where Delivery Status = "Declined"
+  total_expired = count rows where Delivery Status = "Expired"
+  avg_time_to_sign = average of (Date Signed - Date Sent) in hours, for signed rows only
+  by_doc_type = group and count by Doc Type
+  by_owner = group and count by Owner Name, sorted descending by total generated
+  unsigned_approaching_expiry = count from Expiry Tracker where days_until_expiry <= 7 AND Status != "Signed"
+- Post weekly digest to Slack #docs-ops:
+  "WEEKLY DOCUMENT REPORT — [Week of date]
+  ─────────────────────────────
+  Generated: [total_generated] | Sent: [total_sent] | Signed: [total_signed]
+  Declined: [total_declined] | Expired: [total_expired]
+  Avg time to sign: [avg_time_to_sign] hours
+  ─────────────────────────────
+  By doc type: [by_doc_type breakdown]
+  By owner: [top 5 owners by volume]
+  ─────────────────────────────
+  Expiring in 7 days: [unsigned_approaching_expiry] unsigned documents"
+- Send formatted Gmail digest to document operations lead
+
+===============================================================
+GLOBAL ERROR HANDLING (all six Zaps):
+===============================================================
+- After every PandaDoc "Create Document" action, use a Zapier Filter to confirm a valid pd_document_id was returned; if empty → wait 2 minutes (Zapier Delay), retry once; if second attempt fails → log to Document Master Log Delivery Status = "Generation Failed", post to Slack #docs-ops with doc_id and recipient details
+- After every DocuSign action, confirm a valid ds_envelope_id was returned; if empty → log error and alert owner via Slack DM
+- After every Google Drive "Copy File" or "Create Folder" action, confirm a valid file or folder ID was returned; if empty → use a fallback folder (define a constant fallback Google Drive folder ID for each folder type) and flag "Fallback Folder Used" in Document Master Log Notes
+- After every Dropbox action, confirm a non-empty result; if Dropbox fails → log the error, continue Zap, and flag "Dropbox Sync Failed — Manual upload needed" in Document Master Log Notes; do not stop the Zap on Dropbox failure
+- If Gmail send fails → log error to Document Master Log Notes; Slack DM to owner with the full email body so they can send manually; do not stop Zap
+- If Google Sheets lookup returns no matching template rule → use the default fallback rule (Rule ID = 1) and add "Default Template Used" flag to Document Master Log Notes
+- If Google Sheets "Update Row" fails to find a matching doc_id → append a new row instead and flag "Row not found — new row created" in Notes
+- All six Zaps must have Zapier's built-in error notification emails enabled and directed to the automation owner's email address
+- Add a Zapier Filter at the very start of Zaps 2, 3, 4, 5, and 6 confirming that doc_id is non-empty and Delivery Status is a recognised value before proceeding — a missing or malformed doc_id will cascade errors across all downstream lookups and file operations simultaneously
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Progress Tracking
+
+Zapier Prompt
+Build a progress tracking automation called "Progress Tracking" that continuously monitors onboarding milestones across Mixpanel event data, HubSpot contact properties, and Intercom user activity — detecting when customers complete key steps, calculating progress scores in real time, identifying accounts that stall before reaching activation, triggering personalised multi-channel interventions via Intercom and Slack, creating and updating intervention tasks in Asana for the CS team, escalating critical stalls to managers, confirming activation when the final milestone is reached, and delivering weekly cohort progress reports to leadership — ensuring every account reaches activation with zero manual monitoring.
+
+ZAPIER APPS TO USE:
+- Intercom (get user, update user, add tag, remove tag, send in-app message, create conversation, add note, list user events)
+- HubSpot (get contact, update contact, create task, update task, search contacts, create note, update lifecycle stage, get company)
+- Mixpanel (get user profile, get event list for user — via Mixpanel HTTP API using Zapier HTTP action, export events)
+- Asana (create task, update task, create subtask, add comment to task, search tasks, get task, create project if not exists, add follower)
+- Slack (DM to CS rep, DM to manager, post to #onboarding-progress, post to #churn-risk, post to #activation-wins)
+- Google Sheets (progress master log, milestone definitions, intervention playbook, CS rep directory, cohort tracker, activation log)
+- Gmail (send intervention email from CS rep for critical stalls and Pro/Enterprise accounts)
+
+BUILD AS SIX SEPARATE ZAPS. All six write to the same Google Sheets master log. HubSpot is the system of record for all milestone and progress data. Mixpanel is the source of truth for product usage events.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Progress Tracking Engine" with the following tabs:
+
+1. "Progress Master Log" — one row per customer, updated by all Zaps
+   Columns: Customer ID | Email | First Name | Last Name | Company | Plan Tier | Persona | CS Rep | Signup Date | Days Since Signup | Current Milestone | Milestones Completed (count) | Total Milestones | Progress % | Progress Score (0–100) | Activation Status (Not Started/In Progress/Activated/Stalled/Churned) | Last Milestone Date | Last Activity Date | Days Since Last Activity | Stall Severity (None/Moderate/Serious/Critical) | Intervention Count | Last Intervention Date | Last Intervention Type | Activation Date | Days to Activate | HubSpot Contact ID | Intercom User ID | Asana Task ID | Notes
+
+2. "Milestone Definitions" — defines every milestone, its order, weight, and completion criteria
+   Columns: Plan Tier | Milestone ID | Milestone Number | Milestone Name | Description | Completion Property (HubSpot property name to check) | Completion Condition | Points Value | Expected Completion Day | Warning Day | Critical Day | Intercom Tag on Complete | HubSpot Property to Set on Complete | Intervention Required if Missed | Intervention Playbook ID | Next Milestone ID
+   Example rows:
+   "Pro | M1 | 1 | Account Profile Complete | User filled out company profile and uploaded logo | hs_profile_complete | = true | 10 | 1 | 2 | 3 | profile-complete | Profile Complete Date | Yes | P1 | M2"
+   "Pro | M2 | 2 | First Integration Connected | User connected at least one data integration | hs_integration_count | >= 1 | 20 | 3 | 5 | 7 | integration-connected | Integration Connected Date | Yes | P2 | M3"
+   "Pro | M3 | 3 | First Workflow Created | User created and saved their first workflow | hs_workflow_count | >= 1 | 20 | 5 | 7 | 10 | workflow-created | Workflow Created Date | Yes | P3 | M4"
+   "Pro | M4 | 4 | Team Member Invited | User invited at least one teammate | hs_team_members_invited | >= 1 | 15 | 7 | 10 | 14 | team-invited | Team Invited Date | Yes | P4 | M5"
+   "Pro | M5 | 5 | First Successful Run | User executed their first successful workflow run | hs_first_run_complete | = true | 35 | 10 | 14 | 21 | first-run-complete | First Run Date | Yes | P5 | ACTIVATED"
+
+3. "Intervention Playbook" — defines the exact intervention to fire per stall type
+   Columns: Playbook ID | Milestone Missed | Stall Severity | Plan Tier | Channel (Intercom/Slack/Gmail/All) | Intercom Message Template | Slack DM Template | Gmail Subject | Gmail Body Template | Asana Task Title | Asana Task Notes | CS Rep Action Required | Escalate to Manager (Y/N) | Delay Before Send (hours) | Notes
+   Example:
+   "P2 | M2 — Integration | Moderate | Pro | Intercom | Hi {{first_name}}, connecting your first integration is the fastest way to see value. Here's a step-by-step guide: {{integration_guide_url}}. Need help? I'm here! | Integration stall: {{first_name}} at {{company}} — Day {{days}} | | | Review integration setup with {{first_name}} | Check Mixpanel for any failed integration attempts | No | No | 0 | Fire immediately when stall detected"
+   "P2 | M2 — Integration | Critical | Pro | All | | | Stuck on integration setup, {{first_name}}? | Hi {{first_name}}, I noticed you've been trying to set up your integration for {{days}} days... | Integration critical stall — {{company}} | Call customer to diagnose integration blocker | Yes | Yes | 0 | Fire immediately + manager DM"
+
+4. "CS Rep Directory"
+   Columns: Rep Email | Rep Name | Slack User ID | Manager Name | Manager Email | Manager Slack ID | HubSpot Owner ID | Asana User ID | Calendly Link | Max Active Accounts
+
+5. "Cohort Tracker" — tracks weekly cohorts for the digest Zap
+   Columns: Cohort Week | Total Customers | Activated | Stalled | Critical | Avg Progress % | Avg Days to Activate | Activation Rate % | Notes
+
+6. "Activation Log" — append-only record of every activation event
+   Columns: Timestamp | Customer ID | Email | Company | Plan Tier | Persona | CS Rep | Signup Date | Activation Date | Days to Activate | Final Milestone | Progress Score at Activation | Milestones Completed | Intervention Count | Notes
+
+7. "Stall Tracker" — populated by Zap 2 daily
+   Columns: Customer ID | Email | Company | Plan Tier | CS Rep | Current Milestone | Days Stalled on Milestone | Overall Days Since Signup | Progress % | Stall Severity | Last Intervention | Intervention Count | Manager Notified (Y/N) | Resolved (Y/N) | Resolution Date | Notes
+
+===============================================================
+ZAP 1 — MILESTONE COMPLETION CAPTURE
+Trigger: real-time — fires when a customer completes a milestone
+===============================================================
+
+PURPOSE: Detect milestone completion events from HubSpot property changes or Mixpanel event webhooks, update the customer's progress score and milestone count across HubSpot and Intercom, advance the Asana task, and post a celebration or next-step prompt to the customer and CS rep.
+
+TRIGGER OPTIONS (build separate versions per source — all feed into the same downstream steps):
+  Version A — HubSpot "Contact Property Updated": fires when any milestone completion property (e.g. "Profile Complete Date", "Integration Connected Date", "First Run Date") changes from empty to a date value. Build one Zap per milestone property OR use a single Zap with a Zapier Filter that checks which property changed.
+  Version B — Mixpanel Event Webhook: configure Mixpanel to POST a webhook to a Zapier Catch Hook URL whenever a tracked milestone event fires (e.g. "integration_connected", "workflow_created", "first_run_complete"). Extract from payload: distinct_id (Mixpanel user ID), event_name, event_properties (JSON), timestamp.
+  Version C — Webhook (POST) from your product backend: your backend fires a POST on each milestone completion event. Accept: user_id, email, milestone_id, milestone_name, timestamp, properties (JSON).
+
+For all versions, normalise:
+  customer_email (lowercase), milestone_id (match to Milestone Definitions), milestone_name, completion_timestamp (ISO 8601), plan_tier
+
+ZAP 1 · STEP 1 — Retrieve customer profile from HubSpot:
+- HubSpot "Find Contact" by email: retrieve hs_contact_id, firstname, lastname, company, plan_tier, persona, hubspot_owner_id, lifecyclestage, signup_date (custom property), all milestone completion properties (hs_profile_complete, hs_integration_count, hs_workflow_count, hs_team_members_invited, hs_first_run_complete), milestones_completed (custom property, integer), progress_score (custom property, integer), activation_status (custom property), intercom_user_id (custom property), asana_task_id (custom property)
+- Intercom "Get User" by email: retrieve session_count, last_seen_at, tags (array), custom attributes
+- Store: cs_rep_email = hubspot_owner_email (look up from CS Rep Directory by hubspot_owner_id)
+
+ZAP 1 · STEP 2 — Load milestone definition (Google Sheets "Milestone Definitions" lookup):
+- Google Sheets "Lookup Row" where Plan Tier = plan_tier AND Milestone ID = milestone_id
+- Extract: milestone_number, milestone_name, points_value, intercom_tag_on_complete, hubspot_property_to_set, next_milestone_id, expected_completion_day, intervention_playbook_id
+- Load ALL milestone definitions for this plan tier (Google Sheets "Get Many Rows" filtered by Plan Tier = plan_tier) to calculate total milestones and cumulative point values
+- total_milestones = count of all milestone rows for this plan tier
+- max_possible_score = sum of all points_value for this plan tier
+
+ZAP 1 · STEP 3 — Calculate updated progress score (Zapier Code — JavaScript):
+// Count completed milestones from HubSpot properties
+const completedProps = {
+  hs_profile_complete: (hs_profile_complete === "true"),
+  hs_integration_count: (parseInt(hs_integration_count) >= 1),
+  hs_workflow_count: (parseInt(hs_workflow_count) >= 1),
+  hs_team_members_invited: (parseInt(hs_team_members_invited) >= 1),
+  hs_first_run_complete: (hs_first_run_complete === "true")
+};
+// Add current milestone as newly completed
+completedProps[milestone_completion_property] = true;
+
+const milestonePoints = JSON.parse(milestone_points_json); // loaded from Milestone Definitions
+let earned_points = 0;
+let milestones_completed_count = 0;
+Object.entries(completedProps).forEach(([prop, done]) => {
+  if (done && milestonePoints[prop]) {
+    earned_points += milestonePoints[prop];
+    milestones_completed_count++;
+  }
+});
+const progress_score = Math.min(100, Math.round((earned_points / max_possible_score) * 100));
+const progress_pct = Math.round((milestones_completed_count / total_milestones) * 100);
+const is_activated = milestones_completed_count >= total_milestones;
+const days_since_signup = Math.floor((new Date() - new Date(signup_date)) / 86400000);
+
+return {
+  progress_score,
+  progress_pct,
+  milestones_completed_count,
+  is_activated,
+  days_since_signup,
+  earned_points
+};
+
+ZAP 1 · STEP 4 — Update HubSpot with milestone completion:
+- HubSpot "Update Contact":
+  [hubspot_property_to_set] = completion_timestamp (e.g. "Integration Connected Date" = today)
+  "Milestones Completed" = milestones_completed_count
+  "Progress Score" = progress_score
+  "Progress %" = progress_pct
+  "Current Milestone" = next_milestone_id (advance to next milestone)
+  "Last Milestone Date" = completion_timestamp
+  "Last Activity Date" = completion_timestamp
+  "Activation Status" = is_activated ? "Activated" : "In Progress"
+  If is_activated: "Activation Date" = today, "Days to Activate" = days_since_signup
+
+ZAP 1 · STEP 5 — Update Intercom user:
+- Intercom "Add Tag": tag = intercom_tag_on_complete (e.g. "integration-connected")
+- Intercom "Remove Tag": remove any "stalled-[milestone_id]" or "intervention-needed" tags associated with this now-completed milestone
+- Intercom "Update User": set custom attributes: progress_score = progress_score, milestones_completed = milestones_completed_count, current_milestone = next_milestone_id, last_milestone_completed = milestone_name, last_milestone_date = completion_timestamp
+- If is_activated: Intercom "Add Tag" = "activated"; Intercom "Remove Tag" = "onboarding-in-progress"
+- Intercom "Send In-App Message" (milestone celebration + next step nudge):
+  - If NOT yet activated: "You completed [milestone_name]! That's [progress_score]/100 on your progress score. Next up: [next_milestone_name]. Here's how to do it: [next_milestone_guide_url]."
+  - If newly activated: "You did it, [first_name]! You've completed all [total_milestones] onboarding milestones — you're fully activated. Here's what to explore next: [advanced_features_url]."
+
+ZAP 1 · STEP 6 — Update Asana task:
+- Asana "Search Tasks" in the customer's Asana project (use asana_project_id stored in HubSpot or Google Sheets) for a task matching "Step [milestone_number]:" in the task name
+- Asana "Update Task": mark as completed = true, completion_at = completion_timestamp
+- Asana "Add Comment to Task": "Milestone completed by customer: [milestone_name] — [completion_timestamp]. Progress: [progress_pct]%."
+- Asana "Create Subtask" on the NEXT milestone's Asana task: "Customer just completed [milestone_name] — monitor for [next_milestone_name] completion within [next_expected_day] days.", due date = today + (next_expected_completion_day - milestone_number) days
+
+ZAP 1 · STEP 7 — Notify CS rep via Slack and update logs:
+- Look up rep_slack_id from "CS Rep Directory" using hubspot_owner_id
+- Slack DM to rep_slack_id: "[first_name] at [company_name] completed milestone [milestone_number]/[total_milestones]: [milestone_name]. Progress: [progress_pct]% | Score: [progress_score]/100. [is_activated ? 'ACTIVATED!' : 'Next: ' + next_milestone_name + ' (expected by Day ' + next_expected_day + ')']"
+- If is_activated: also post to Slack #activation-wins: "ACTIVATED: [first_name] | [company_name] | [plan_tier] | [days_since_signup] days to activate | [milestones_completed_count]/[total_milestones] milestones | Score: [progress_score]/100 | Rep: [rep_name]"
+- Google Sheets "Update Row" in "Progress Master Log" (find by Customer ID): update all progress fields
+- If is_activated: Google Sheets "Create Row" in "Activation Log" with all activation data
+
+===============================================================
+ZAP 2 — DAILY STALL DETECTION SCAN
+Trigger: Schedule — runs every weekday at 7:00 AM
+===============================================================
+
+PURPOSE: Scan all customers currently in onboarding, calculate how many days each has been stuck on their current milestone vs. the expected completion timeline, classify stall severity, update stall status across all platforms, and hand off to Zap 3 for intervention execution.
+
+ZAP 2 · STEP 1 — Pull all active onboarding customers from HubSpot:
+- HubSpot "Search Contacts" with filters:
+  "Activation Status" is one of: "Not Started", "In Progress"
+  "lifecyclestage" = "customer"
+  "Signup Date" is known and is more than 1 day ago
+- Retrieve for each: hs_contact_id, email, firstname, lastname, company, plan_tier, persona, hubspot_owner_id, signup_date, current_milestone (custom property), last_milestone_date, last_activity_date, milestones_completed, progress_score, progress_pct, stall_severity (custom property), intervention_count, last_intervention_date
+- Cap at 100 contacts per run (ordered by most days in stall, descending) to avoid Zap timeout
+
+ZAP 2 · STEP 2 — Load milestone definitions for stall threshold lookup:
+- Google Sheets "Get Many Rows" from "Milestone Definitions" — load ALL rows into a JavaScript object keyed by "Plan Tier|Milestone ID" for fast lookup in Step 3
+
+ZAP 2 · STEP 3 — Calculate stall metrics per customer (Zapier Code — JavaScript):
+Process as a batch array — loop through all retrieved contacts:
+For each customer:
+  const today = new Date();
+  const signup = new Date(signup_date);
+  const lastMilestone = new Date(last_milestone_date || signup_date);
+  const lastActivity = new Date(last_activity_date || signup_date);
+
+  const days_since_signup = Math.floor((today - signup) / 86400000);
+  const days_on_current_milestone = Math.floor((today - lastMilestone) / 86400000);
+  const days_since_last_activity = Math.floor((today - lastActivity) / 86400000);
+
+  // Load thresholds from milestone definitions
+  const key = plan_tier + "|" + current_milestone;
+  const milestone_def = milestoneDefinitions[key] || {};
+  const warning_day = parseInt(milestone_def.warning_day) || 5;
+  const critical_day = parseInt(milestone_def.critical_day) || 10;
+  const expected_day = parseInt(milestone_def.expected_completion_day) || 3;
+
+  let stall_severity = "None";
+  if (days_on_current_milestone >= critical_day) stall_severity = "Critical";
+  else if (days_on_current_milestone >= warning_day) stall_severity = "Serious";
+  else if (days_on_current_milestone >= expected_day) stall_severity = "Moderate";
+
+  // Boost severity for overall timeline delays
+  if (days_since_signup >= 21 && progress_pct < 40) stall_severity = "Critical";
+  else if (days_since_signup >= 14 && progress_pct < 30 && stall_severity !== "Critical") stall_severity = "Serious";
+
+  return {
+    hs_contact_id, email, firstname, company, plan_tier, current_milestone,
+    days_since_signup, days_on_current_milestone, days_since_last_activity,
+    stall_severity, progress_pct, progress_score, intervention_count,
+    last_intervention_date, hubspot_owner_id, milestone_def
+  };
+
+Filter: keep only customers where stall_severity != "None"
+Sort: Critical first, then Serious, then Moderate
+
+ZAP 2 · STEP 4 — Check Mixpanel for recent activity (Zapier HTTP Action per customer):
+For each stalled customer, call the Mixpanel Data Export API to check for any product events in the last 48 hours:
+- HTTP GET: https://data.mixpanel.com/api/2.0/export/ with parameters:
+  from_date = today - 2 days (YYYY-MM-DD)
+  to_date = today (YYYY-MM-DD)
+  where = properties["$email"] == "[customer_email]"
+  event = [list of your milestone event names as JSON array]
+- Pass Mixpanel Service Account credentials in the Authorization header (Basic auth with base64-encoded "service_account:secret")
+- Parse the response: if any events returned → customer had product activity in last 48 hours; adjust stall_severity down by one level (Critical → Serious, Serious → Moderate, Moderate → None)
+- This prevents false-positive stall alerts for customers who are actively using the product but haven't triggered the specific milestone event yet
+- Store: mixpanel_recent_events (count), mixpanel_last_event_name, mixpanel_last_event_time
+
+ZAP 2 · STEP 5 — Update HubSpot stall status per customer:
+For each customer where stall_severity != "None" (after Mixpanel adjustment):
+- HubSpot "Update Contact":
+  "Stall Severity" = stall_severity
+  "Days on Current Milestone" = days_on_current_milestone
+  "Days Since Last Activity" = days_since_last_activity
+  "Last Stall Check Date" = today
+- If stall_severity = "Critical" and previous stall_severity was not "Critical": set "Churn Risk Flag" = true
+
+ZAP 2 · STEP 6 — Update Intercom tags per customer:
+For each stalled customer:
+- Intercom "Get User" by email: retrieve current tags
+- Remove any previous stall severity tags: "stall-moderate", "stall-serious", "stall-critical"
+- Intercom "Add Tag": add = "stall-[stall_severity lowercase]" (e.g. "stall-critical")
+- If stall_severity = "Critical": also add tag "churn-risk"
+- Intercom "Update User" custom attributes: stall_severity = stall_severity, days_on_current_milestone = days_on_current_milestone
+
+ZAP 2 · STEP 7 — Write/update Stall Tracker and Progress Master Log (Google Sheets):
+For each stalled customer:
+- Google Sheets "Lookup Row" in "Stall Tracker" by Customer ID:
+  - If row exists: update Days Stalled on Milestone, Stall Severity, Progress %
+  - If no row: create new row with all stall data
+- Google Sheets "Update Row" in "Progress Master Log": update Stall Severity, Days Since Last Activity, Last Stall Check
+
+ZAP 2 · STEP 8 — Trigger Zap 3 for each stalled customer:
+- For each customer with stall_severity != "None", write a new row to a Google Sheet named "Intervention Queue" with columns:
+  Customer ID | Email | First Name | Company | Plan Tier | Current Milestone | Stall Severity | Days on Milestone | Days Since Signup | Progress % | CS Rep HubSpot Owner ID | Mixpanel Recent Events | Status = "Pending" | Queued At = timestamp
+- Post a batch summary to Slack #onboarding-progress at end of scan:
+  "Daily stall scan complete: [total_scanned] accounts scanned. Critical: [n_critical] | Serious: [n_serious] | Moderate: [n_moderate] | On track: [n_on_track]. Intervention queue: [n_total_stalled] accounts."
+
+===============================================================
+ZAP 3 — INTERVENTION EXECUTION
+Trigger: Google Sheets "New Row" in "Intervention Queue" where Status = "Pending"
+===============================================================
+
+PURPOSE: For each stalled customer in the intervention queue, load the correct intervention playbook, personalise all message templates, fire the intervention across the correct channels (Intercom, Slack, Gmail), create or update the Asana task for the CS rep, and update the queue row to "Executed".
+
+ZAP 3 · STEP 1 — Retrieve full customer context:
+From the trigger row: customer_id, email, first_name, company, plan_tier, current_milestone, stall_severity, days_on_milestone, days_since_signup, progress_pct, cs_rep_hubspot_owner_id
+- HubSpot "Get Contact" by email: retrieve progress_score, persona, intervention_count, last_intervention_date, asana_task_id, intercom_user_id, all milestone properties
+- Intercom "Get User" by email: session_count, last_seen_at, last_request_at
+- Google Sheets "Lookup Row" in "CS Rep Directory" by HubSpot Owner ID: extract rep_name, rep_email, rep_slack_id, manager_slack_id, manager_email, rep_calendly_link, rep_asana_user_id
+
+ZAP 3 · STEP 2 — Load intervention playbook (Google Sheets "Intervention Playbook" lookup):
+- Google Sheets "Lookup Row" matching:
+  Milestone Missed = current_milestone AND Stall Severity = stall_severity AND (Plan Tier = plan_tier OR Plan Tier = "Any")
+- Extract: playbook_id, channel, intercom_message_template, slack_dm_template, gmail_subject, gmail_body_template, asana_task_title, asana_task_notes, cs_rep_action_required, escalate_to_manager, delay_before_send
+- If no exact match → use fallback row where Stall Severity = stall_severity AND Plan Tier = "Any"
+- Apply Zapier Delay "Wait" = delay_before_send hours (usually 0 for immediate)
+
+ZAP 3 · STEP 3 — Personalise all templates (Zapier Code — JavaScript):
+Replace all {{tokens}} in every template string with live values:
+const tokens = {
+  "{{first_name}}": first_name,
+  "{{company}}": company,
+  "{{plan_tier}}": plan_tier,
+  "{{days}}": days_on_milestone.toString(),
+  "{{days_since_signup}}": days_since_signup.toString(),
+  "{{progress_pct}}": progress_pct.toString() + "%",
+  "{{progress_score}}": progress_score.toString() + "/100",
+  "{{current_milestone}}": current_milestone_name,
+  "{{rep_name}}": rep_name,
+  "{{rep_email}}": rep_email,
+  "{{rep_calendly}}": rep_calendly_link,
+  "{{milestone_guide_url}}": milestone_guide_url, // load from Milestone Definitions
+  "{{next_milestone}}": next_milestone_name,
+  "{{session_count}}": session_count.toString(),
+  "{{last_seen}}": last_seen_at ? new Date(last_seen_at * 1000).toLocaleDateString() : "not recently"
+};
+function fillTemplate(tmpl) {
+  return Object.entries(tokens).reduce((s, [k, v]) => s.replaceAll(k, v || ""), tmpl || "");
+}
+return {
+  intercom_msg: fillTemplate(intercom_message_template),
+  slack_msg: fillTemplate(slack_dm_template),
+  gmail_subject_filled: fillTemplate(gmail_subject),
+  gmail_body_filled: fillTemplate(gmail_body_template),
+  asana_title_filled: fillTemplate(asana_task_title),
+  asana_notes_filled: fillTemplate(asana_task_notes)
+};
+
+ZAP 3 · STEP 4 — Fire intervention across channels (Zapier Paths by channel):
+
+Path A — channel = "Intercom" OR "All":
+  - Intercom "Send In-App Message" to intercom_user_id:
+    - Message body: intercom_msg (personalised from Step 3)
+    - From: rep_name (if cs_rep_action_required = "Yes") OR "The [Product] Team"
+    - Message type: "chat" (appears as in-app bubble)
+  - If stall_severity = "Critical": Intercom "Create Conversation" (outbound, higher urgency):
+    - Message: intercom_msg + " I'd love to jump on a quick call to work through this together — here's my calendar: [rep_calendly_link]."
+    - Assign conversation to rep's Intercom inbox
+  - Intercom "Add Note to User": "Intervention fired: [playbook_id] | Severity: [stall_severity] | Channel: Intercom | [today]"
+
+Path B — channel = "Slack" OR "All" (internal rep alert):
+  - Slack DM to rep_slack_id: slack_msg (personalised)
+  - Always include: "[first_name] | [company_name] | [plan_tier] | Day [days_since_signup] | [progress_pct]% complete | Stalled [days_on_milestone] days on [current_milestone_name]. Action required: [cs_rep_action_required = 'Yes' ? 'Please reach out personally.' : 'Automated message sent — monitor for response.']"
+
+Path C — channel = "Gmail" OR "All" (for Serious and Critical, Pro and Enterprise):
+  - Gmail "Send Email" from rep_email to email:
+    - Subject: gmail_subject_filled
+    - Body: gmail_body_filled
+    - Apply label: "Stall Intervention — [stall_severity] — [today date]"
+  - HubSpot "Create Engagement — Email": log the sent intervention email on the contact record
+
+Path D — channel = "All" (fires Intercom + Slack + Gmail together; only for Critical severity):
+  - Execute all three channel paths above
+
+ZAP 3 · STEP 5 — Create or update Asana intervention task:
+- If asana_task_id is empty (no existing task): Asana "Create Task":
+  - Project: your CS "Onboarding Interventions" project ID (constant)
+  - Name: asana_title_filled
+  - Notes: asana_notes_filled + "\n\nCustomer: [first_name] [last_name] ([email])\nCompany: [company_name]\nPlan: [plan_tier]\nProgress: [progress_pct]%\nStall: [days_on_milestone] days on [current_milestone_name]\nIntercom: [intercom_link]\nHubSpot: [hs_contact_link]"
+  - Assignee: rep_asana_user_id
+  - Due Date: today (for Critical) OR today + 1 day (for Serious) OR today + 2 days (for Moderate)
+  - Tags: [stall_severity, plan_tier, current_milestone]
+  - Store returned asana_task_id
+  - HubSpot "Update Contact": "Asana Task ID" = asana_task_id
+
+- If asana_task_id exists: Asana "Add Comment to Task":
+  "New intervention fired — [today]: [stall_severity] stall on [current_milestone_name]. Day [days_on_milestone]. Playbook: [playbook_id]. Channel: [channel]. Progress: [progress_pct]%."
+  - Asana "Update Task": update due date to today if severity escalated to Critical
+
+ZAP 3 · STEP 6 — Update HubSpot intervention tracking:
+- HubSpot "Update Contact":
+  "Intervention Count" = intervention_count + 1
+  "Last Intervention Date" = today
+  "Last Intervention Type" = "[playbook_id] — [stall_severity] — [channel]"
+  "Stall Severity" = stall_severity
+- HubSpot "Create Note" on contact: "Intervention [playbook_id] executed [today]. Severity: [stall_severity]. Channel: [channel]. Milestone stuck: [current_milestone_name] for [days_on_milestone] days. Progress: [progress_pct]%."
+
+ZAP 3 · STEP 7 — Update Google Sheets and mark queue row as executed:
+- Google Sheets "Update Row" in "Intervention Queue": Status = "Executed", Executed At = today
+- Google Sheets "Update Row" in "Progress Master Log": Intervention Count += 1, Last Intervention Date = today, Last Intervention Type = playbook_id + " — " + stall_severity
+- Google Sheets "Update Row" in "Stall Tracker": Last Intervention = today, Intervention Count += 1
+
+===============================================================
+ZAP 4 — CRITICAL STALL ESCALATION TO MANAGER
+Trigger: HubSpot "Contact Property Updated" where "Stall Severity" changes to "Critical"
+===============================================================
+
+PURPOSE: When a customer's stall severity reaches Critical, immediately escalate to the CS manager with full context, create a high-priority Asana task for the manager, trigger a personal outreach email from the manager, and flag the account in all platforms.
+
+ZAP 4 · STEP 1 — Retrieve full escalation context:
+- HubSpot "Get Contact": all milestone properties, progress_score, progress_pct, stall_severity, days_on_current_milestone, intervention_count, last_intervention_date, signup_date, plan_tier, persona, company, email, firstname, lastname, hubspot_owner_id, asana_task_id, intercom_user_id
+- Calculate days_since_signup, estimated_revenue_at_risk (use deal_value from associated deal or plan_tier default ARR from a constant)
+- Load rep and manager details from "CS Rep Directory" using hubspot_owner_id
+
+ZAP 4 · STEP 2 — Slack DM to manager with full escalation briefing:
+- Slack DM to manager_slack_id:
+  "CRITICAL ESCALATION — Onboarding Stall
+  Customer: [first_name] [last_name] | [company_name]
+  Plan: [plan_tier] | Revenue at risk: $[estimated_revenue_at_risk]
+  Progress: [progress_pct]% | Score: [progress_score]/100
+  Current milestone: [current_milestone_name]
+  Days stalled on milestone: [days_on_current_milestone]
+  Days since signup: [days_since_signup]
+  Interventions attempted: [intervention_count] (last: [last_intervention_date])
+  CS Rep: [rep_name] ([rep_email])
+  HubSpot: [hs_contact_link] | Intercom: [intercom_user_link]
+  Recommended action: Personal call from manager or rep escalation within 24 hours."
+
+ZAP 4 · STEP 3 — Create high-priority Asana escalation task:
+- Asana "Create Task" in your CS "Escalations" Asana project:
+  - Name: "ESCALATION: [company_name] — Critical onboarding stall — Day [days_since_signup]"
+  - Notes: Full escalation briefing including all metrics from Step 1, Intercom link, HubSpot link, intervention history, and recommended next actions
+  - Assignee: manager's Asana user ID (load from CS Rep Directory)
+  - Add follower: rep_asana_user_id
+  - Due Date: today
+  - Priority: High (custom field if your Asana workspace has it)
+  - Tags: ["escalation", "critical-stall", plan_tier]
+- Asana "Add Comment" to rep's existing Asana task (using asana_task_id from HubSpot): "ESCALATED TO MANAGER [today]. Critical stall triggered escalation. Manager [manager_name] has been notified and will coordinate next steps."
+
+ZAP 4 · STEP 4 — Intercom: elevate urgency on existing conversation or create new:
+- Intercom "Get User": check if an open conversation already exists with this user
+- If open conversation exists: Intercom "Add Note to Conversation": "CRITICAL STALL ESCALATED — Manager [manager_name] notified [today]. Customer stalled [days_on_current_milestone] days on [current_milestone_name]. [intervention_count] interventions attempted."
+- If no open conversation: Intercom "Create Conversation" from manager's account (if Intercom multi-seat):
+  "Hi [first_name], I'm [manager_name], [rep_name]'s manager at [Product]. I wanted to reach out personally to make sure we get [company_name] fully up and running. I know [current_milestone_name] can sometimes be tricky — I'd love to get on a quick call to help sort it out. Here's a direct link to my calendar: [manager_calendly_link]. What works for you?"
+- Intercom "Add Tag": "escalated-to-manager"
+
+ZAP 4 · STEP 5 — Update HubSpot and post to #churn-risk:
+- HubSpot "Update Contact":
+  "Manager Escalated" = true
+  "Manager Escalation Date" = today
+  "Churn Risk Flag" = true
+- Post to Slack #churn-risk: "Critical escalation: [first_name] | [company_name] | [plan_tier] | Day [days_since_signup] | [progress_pct]% | Stalled [days_on_current_milestone] days on [current_milestone_name]. Rep: [rep_name]. Manager: [manager_name] alerted. Revenue at risk: $[estimated_revenue_at_risk]."
+- Google Sheets "Update Row" in "Stall Tracker": Manager Notified = "Yes"
+- Google Sheets "Update Row" in "Progress Master Log": Notes = append "Manager escalated [today]"
+
+===============================================================
+ZAP 5 — ACTIVATION CONFIRMATION & CELEBRATION
+Trigger: HubSpot "Contact Property Updated" where "Activation Status" changes to "Activated"
+===============================================================
+
+PURPOSE: When a customer reaches full activation (all milestones complete), confirm the achievement across all platforms, send a celebration message to the customer, close out all open intervention and stall tasks in Asana, update the lifecycle stage, log the activation event, and alert the CS team.
+
+ZAP 5 · STEP 1 — Retrieve full activation context:
+- HubSpot "Get Contact": firstname, lastname, email, company, plan_tier, persona, signup_date, activation_date (custom property), days_to_activate, progress_score, milestones_completed, total_milestones, intervention_count, hubspot_owner_id, asana_task_id, intercom_user_id, associated_deal_id
+- Calculate activation_summary: days_to_activate vs expected days for plan_tier (load from Plan Tier Config or Milestone Definitions); classify as "early" / "on-time" / "late"
+- Load rep details from CS Rep Directory
+
+ZAP 5 · STEP 2 — Send Intercom activation celebration message:
+- Intercom "Send In-App Message":
+  "Congratulations, [first_name]! You've completed all [total_milestones] onboarding milestones and [company_name] is fully activated on [Product]. Your progress score: [progress_score]/100. Here's what to explore now that you're set up: [advanced_features_url]. You're in great hands — [rep_name] is your ongoing contact for anything you need."
+- Intercom "Remove Tag": remove all stall and intervention tags: "stall-moderate", "stall-serious", "stall-critical", "churn-risk", "escalated-to-manager", "onboarding-in-progress", "intervention-needed"
+- Intercom "Add Tag": "activated", "onboarding-complete"
+- Intercom "Update User": set custom attributes: activation_date = today, days_to_activate = days_to_activate, activation_score = progress_score, onboarding_complete = true
+
+ZAP 5 · STEP 3 — Update HubSpot lifecycle and deal:
+- HubSpot "Update Contact":
+  lifecyclestage = "customer" (already set — confirm)
+  "Activation Status" = "Activated"
+  "Activation Date" = today
+  "Days to Activate" = days_to_activate
+  "Stall Severity" = "None"
+  "Churn Risk Flag" = false
+  "Manager Escalated" = false
+  "Current Milestone" = "ACTIVATED"
+- HubSpot "Update Deal" (if deal exists):
+  dealstage → advance to "Customer — Activated" or "Post-Onboarding" stage
+- HubSpot "Create Task": "30-day success review — [company_name]", due = today + 30 days, Priority = Medium, Owner = hubspot_owner_id, Notes = "Customer activated on [today] in [days_to_activate] days. Schedule a success review call to assess satisfaction, usage depth, and expansion opportunity."
+
+ZAP 5 · STEP 4 — Close out Asana tasks:
+- Asana "Search Tasks" in the customer's project: find all incomplete tasks tagged "intervention" or "stall"
+- For each found task: Asana "Update Task": mark completed = true, add comment "Resolved — customer reached full activation on [today]."
+- Asana "Create Task" in rep's "Post-Onboarding" project (if it exists): "[company_name] — 30-day success review", due = today + 30 days, assigned to rep_asana_user_id, notes = "Activation achieved [today]. [days_to_activate] days. Review expansion opportunity and gather NPS."
+- If escalation task was created in Zap 4: find and close it too with comment "Resolved — customer activated."
+
+ZAP 5 · STEP 5 — Post activation win and update logs:
+- Slack DM to rep_slack_id: "ACTIVATION: [first_name] at [company_name] is fully activated! [days_to_activate] days from signup to activation ([activation_summary]). Interventions: [intervention_count]. Progress score: [progress_score]/100. A 30-day review task is set in HubSpot and Asana."
+- If manager_escalated was true: Slack DM to manager_slack_id: "Resolution: [company_name] — previously escalated — reached full activation today. [days_to_activate] days total."
+- Post to Slack #activation-wins: "ACTIVATED: [company_name] | [plan_tier] | [rep_name] | [days_to_activate] days | [progress_score]/100 | [intervention_count] interventions needed"
+- Google Sheets "Create Row" in "Activation Log": all activation data fields
+- Google Sheets "Update Row" in "Progress Master Log": Activation Status = "Activated", Activation Date = today, Days to Activate = days_to_activate, Progress % = 100, Progress Score = 100, Stall Severity = "None"
+- Google Sheets "Update Row" in "Stall Tracker" (if row exists): Resolved = "Yes", Resolution Date = today
+
+===============================================================
+ZAP 6 — WEEKLY COHORT PROGRESS DIGEST
+Trigger: Schedule — every Monday at 7:30 AM
+===============================================================
+
+PURPOSE: Aggregate all onboarding progress data from the past 7 days and the current active cohort, calculate cohort-level KPIs, generate a structured report, and deliver it to CS leadership via Slack and Gmail.
+
+ZAP 6 · STEP 1 — Read all active customers from Progress Master Log:
+- Google Sheets "Get Many Rows" from "Progress Master Log" — all rows where Activation Status is NOT "Churned"
+- Separate into two groups: activated_this_week (Activation Date >= 7 days ago), currently_active (Activation Status = "In Progress" or "Not Started" or "Stalled")
+
+ZAP 6 · STEP 2 — Read activation and stall data:
+- Google Sheets "Get Many Rows" from "Activation Log" filtered to last 30 days
+- Google Sheets "Get Many Rows" from "Stall Tracker" filtered to Resolved = "No"
+
+ZAP 6 · STEP 3 — Calculate cohort KPIs (Zapier Code — JavaScript):
+const today = new Date();
+const sevenDaysAgo = new Date(today - 7 * 86400000);
+
+// Activations this week
+const activated_week = activation_log.filter(r => new Date(r.activation_date) >= sevenDaysAgo);
+const avg_days_to_activate = activated_week.length > 0
+  ? Math.round(activated_week.reduce((s,r) => s + parseInt(r.days_to_activate||0),0) / activated_week.length)
+  : 0;
+
+// Active customers breakdown
+const total_active = currently_active.length;
+const not_started = currently_active.filter(r => r.activation_status === "Not Started").length;
+const in_progress = currently_active.filter(r => r.activation_status === "In Progress").length;
+const stalled = currently_active.filter(r => r.stall_severity !== "None" && r.stall_severity !== "").length;
+const critical = currently_active.filter(r => r.stall_severity === "Critical").length;
+
+// Average progress
+const avg_progress = total_active > 0
+  ? Math.round(currently_active.reduce((s,r) => s + parseFloat(r.progress_pct||0),0) / total_active)
+  : 0;
+
+// Activation rate (activated / (activated + currently active))
+const total_cohort = activated_week.length + total_active;
+const activation_rate = total_cohort > 0 ? Math.round(activated_week.length / total_cohort * 100) : 0;
+
+// Milestone completion breakdown — most common stall points
+const milestone_stalls = {};
+stall_tracker.forEach(r => {
+  if (!r.resolved) {
+    milestone_stalls[r.current_milestone] = (milestone_stalls[r.current_milestone] || 0) + 1;
+  }
+});
+const top_stall_milestone = Object.entries(milestone_stalls).sort((a,b) => b[1]-a[1])[0];
+
+// Rep performance
+const rep_performance = {};
+currently_active.forEach(r => {
+  if (!rep_performance[r.cs_rep]) rep_performance[r.cs_rep] = { total: 0, critical: 0, activated: 0 };
+  rep_performance[r.cs_rep].total++;
+  if (r.stall_severity === "Critical") rep_performance[r.cs_rep].critical++;
+});
+activated_week.forEach(r => {
+  if (!rep_performance[r.cs_rep]) rep_performance[r.cs_rep] = { total: 0, critical: 0, activated: 0 };
+  rep_performance[r.cs_rep].activated++;
+});
+
+return {
+  activated_this_week: activated_week.length,
+  avg_days_to_activate,
+  total_active,
+  not_started, in_progress, stalled, critical,
+  avg_progress, activation_rate,
+  top_stall_milestone: top_stall_milestone ? top_stall_milestone[0] + " (" + top_stall_milestone[1] + " accounts)" : "None",
+  rep_performance_json: JSON.stringify(rep_performance)
+};
+
+ZAP 6 · STEP 4 — Update Cohort Tracker Google Sheet:
+- Google Sheets "Create Row" in "Cohort Tracker":
+  Cohort Week = today's week label (e.g. "Week of Mar 17, 2026"), Total Customers = total_cohort, Activated = activated_this_week, Stalled = stalled, Critical = critical, Avg Progress % = avg_progress, Avg Days to Activate = avg_days_to_activate, Activation Rate % = activation_rate
+
+ZAP 6 · STEP 5 — Post weekly digest to Slack #onboarding-progress:
+- Post structured message:
+  "WEEKLY ONBOARDING PROGRESS — [Week of date]
+  ─────────────────────────────
+  Activated this week: [activated_this_week] accounts
+  Avg days to activate: [avg_days_to_activate] days
+  Activation rate: [activation_rate]%
+  ─────────────────────────────
+  Active pipeline: [total_active] accounts
+    Not started: [not_started]
+    In progress: [in_progress]
+    Stalled: [stalled]
+    Critical stalls: [critical]
+  Avg progress score: [avg_progress]%
+  ─────────────────────────────
+  Top stall point: [top_stall_milestone]
+  ─────────────────────────────
+  Rep summary: [top 3 reps by activations this week from rep_performance_json]"
+
+ZAP 6 · STEP 6 — Send formatted Gmail digest to CS leadership:
+- Gmail "Send Email" to CS manager email (load from CS Rep Directory — look for manager flag):
+  Subject: "Weekly Onboarding Progress Report — [Week of date]"
+  Body: full digest with all KPIs, rep-level breakdown table, top stall milestone, and list of current Critical accounts (names, companies, days stalled, CS rep)
+- Also attach or link the current state of the "Progress Master Log" Google Sheet (include the sheet URL in the email body)
+
+===============================================================
+GLOBAL ERROR HANDLING (all six Zaps):
+===============================================================
+- After every HubSpot "Search Contacts" or "Get Contact" action in all Zaps, use a Zapier Filter to confirm a valid hs_contact_id was returned; if empty → log to a "Progress Errors" tab in "Progress Tracking Engine" (Timestamp | Zap Name | Customer Email | Step Failed | Error Message) and send Slack alert to #onboarding-progress; stop Zap for that customer
+- After every Mixpanel HTTP API call (Zap 2 Step 4), check the response status code using a Zapier Code step: if status != 200 → log the error and skip the Mixpanel adjustment step; proceed with stall severity as calculated from HubSpot data alone; do not stop the Zap
+- After every Intercom action, check for a valid user_id in the response; if Intercom returns "user not found" → use Intercom "Create User" with the customer's email and name before retrying the failed action
+- After every Asana action, confirm a valid task GID was returned; if empty → log the error, continue without stopping the Zap, and Slack alert #onboarding-progress with the failed task details
+- If Google Sheets "Lookup Row" returns no match for a playbook in Zap 3 → use the hardcoded fallback message: "Hi [first_name], we noticed you haven't completed [current_milestone_name] yet. We're here to help — reply here or book a call: [rep_calendly_link]." — never stop the Zap on a missing playbook
+- If Slack DM fails (invalid Slack user ID) → fall back to posting in #onboarding-progress with the customer's email and rep name as identifiers
+- If Gmail send fails → log to Progress Errors tab; Slack DM to rep with the full intervention email body so they can send manually; do not stop the Zap
+- All six Zaps must have Zapier's built-in error notification emails enabled and directed to the automation owner
+- For all scheduled Zaps (Zap 2, Zap 6): add a startup filter confirming the "Progress Master Log" tab has at least one active customer row before running; if empty → stop gracefully with no alerts sent
+- Cap all Zapier Looping steps at 50 iterations per run to avoid Zap execution timeouts; if more than 50 customers need processing, the next morning's scheduled run will pick up the remainder
+
+n8n Prompt
+< to be filled later >
+-------------------------------------

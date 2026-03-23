@@ -1,0 +1,2364 @@
+
+
+---------------------------------------
+Automation Name
+Order Processing
+
+Zapier Prompt
+Build an order processing automation called "Order Processing" that triggers the moment a purchase is made on Shopify or WooCommerce — automatically normalising and validating the order data, verifying payment status with Stripe, running fraud and inventory checks, routing the order to the correct fulfillment queue in Airtable, sending personalised confirmation and status emails via Gmail, handling refunds and payment disputes, and delivering a daily operations digest to the team — reducing order processing time from hours to seconds with zero manual intervention.
+
+ZAPIER APPS TO USE:
+- Shopify (new order trigger, get order, update order, create order note, cancel order, get product, update product inventory)
+- WooCommerce (new order trigger, get order, update order status, create order note)
+- Stripe (get payment intent, get charge, get customer, create refund, get dispute, retrieve balance transaction)
+- Airtable (create record, update record, find record, search records, get record)
+- Gmail (send email, create draft, apply label, search messages)
+- Slack (post to #orders-ops, post to #fraud-alerts, post to #fulfillment, DM to ops manager)
+- Google Sheets (order master log, inventory buffer table, fraud rule thresholds, fulfillment routing rules, SKU-to-warehouse map, daily digest summary)
+
+BUILD AS SIX SEPARATE ZAPS chained by Airtable record status field updates. Airtable is the order management hub and system of record. All Zaps write to a shared Google Sheets order master log.
+
+---
+SHARED SETUP — AIRTABLE BASE REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create an Airtable base named "Order Processing Hub" with the following tables:
+
+1. "Orders" — master order record, one row per order
+   Fields: Order ID (text, primary) | Source (Shopify/WooCommerce/Manual) | Order Number | Customer Name | Customer Email | Customer Phone | Shipping Address Line 1 | Shipping Address Line 2 | City | State/Province | Postal Code | Country | Order Total | Currency | Subtotal | Shipping Cost | Tax Amount | Discount Code | Discount Amount | Payment Status (Pending/Paid/Failed/Refunded/Disputed) | Stripe Payment Intent ID | Stripe Charge ID | Stripe Customer ID | Order Status (New/Validated/Fraud Check/Cleared/Routed/Fulfilled/Cancelled/Refunded) | Fraud Score (0–100) | Fraud Flag (checkbox) | Inventory Status (In Stock/Partial/Out of Stock) | Fulfillment Warehouse | Fulfillment Priority (Standard/Expedited/Overnight) | Confirmation Email Sent (checkbox) | Processing Email Sent (checkbox) | Fulfilment Email Sent (checkbox) | Created At | Last Updated | Notes
+
+2. "Order Line Items" — one row per product per order
+   Fields: Line Item ID | Order ID (linked to Orders) | SKU | Product Name | Variant | Quantity | Unit Price | Line Total | Warehouse | Stock Available | Backorder (checkbox) | Fulfillment Status (Pending/Allocated/Shipped/Cancelled)
+
+3. "Inventory Buffer" — real-time stock levels per SKU
+   Fields: SKU | Product Name | Warehouse | Stock On Hand | Reserved | Available | Reorder Point | Supplier | Lead Time Days | Last Updated
+
+4. "Fraud Rules" — configurable fraud detection thresholds
+   Fields: Rule ID | Rule Name | Condition | Threshold | Points Value | Notes
+   Pre-populate:
+   "FR1 | High order value | order_total > X | 500 | 20 | Flag large orders"
+   "FR2 | New customer high value | is_new_customer AND order_total > Y | 300 | 25 | New customers placing large orders"
+   "FR3 | Shipping/billing mismatch | shipping_country != billing_country | — | 15 | International routing mismatch"
+   "FR4 | Multiple orders same IP | orders_same_ip_24h >= 3 | 3 | 20 | Velocity fraud signal"
+   "FR5 | Disposable email domain | email_domain in disposable_list | — | 30 | Known disposable email providers"
+   "FR6 | High-risk country | shipping_country in high_risk_list | — | 25 | Configurable high-risk country list"
+
+5. "Fulfillment Queue" — one row per order ready for fulfillment
+   Fields: Queue ID | Order ID (linked) | Warehouse | Priority | SKUs | Quantities | Routed At | Picked At | Shipped At | Tracking Number | Carrier | Status (Queued/Picking/Packed/Shipped/Delivered)
+
+6. "Refunds & Disputes" — one row per refund or dispute event
+   Fields: Refund ID | Order ID (linked) | Type (Refund/Dispute) | Amount | Reason | Stripe Refund ID | Stripe Dispute ID | Status | Initiated At | Resolved At | Notes
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED:
+---
+Create a workbook named "Order Operations Log" with tabs:
+
+1. "Order Master Log" — one row per order, appended by all Zaps
+   Columns: Timestamp | Order ID | Source | Order Number | Customer Name | Customer Email | Order Total | Currency | Payment Status | Fraud Score | Fraud Flag | Inventory Status | Warehouse | Fulfillment Priority | Order Status | Confirmation Sent | Processing Sent | Fulfillment Sent | Refund Amount | Dispute Status | Notes
+
+2. "Fulfillment Routing Rules" — maps order attributes to warehouse and priority
+   Columns: Rule ID | Country | State/Region | SKU Prefix | Order Value Min | Order Value Max | Warehouse | Carrier | Fulfillment Priority | SLA Hours | Notes
+   Example: "1 | US | CA,WA,OR | Any | 0 | 9999 | West Coast WH | UPS Ground | Standard | 48 | West Coast orders"
+   "2 | US | Any | Any | 200 | 9999 | Main WH | FedEx Priority | Expedited | 24 | High-value US orders"
+   "3 | Any | Any | Any | 0 | 9999 | Main WH | USPS | Standard | 72 | Default fallback"
+
+3. "SKU-to-Warehouse Map" — maps SKUs to their stocking warehouse
+   Columns: SKU | Product Name | Primary Warehouse | Secondary Warehouse | Weight (kg) | Dimensions | Hazmat (Y/N) | Requires Signature | Notes
+
+4. "Daily Digest Summary" — updated by Zap 6 each morning
+   Columns: Date | Total Orders | Total Revenue | Avg Order Value | Orders by Source | Payment Failures | Fraud Flags | Inventory Issues | Fulfillment Routed | Refunds Issued | Disputes Open | Notes
+
+===============================================================
+ZAP 1 — ORDER INTAKE & NORMALISATION
+Trigger: new order placed on Shopify or WooCommerce
+===============================================================
+
+PURPOSE: Capture every new order from both storefronts the moment it is placed, normalise all fields into a unified schema, create a master record in Airtable, create individual line item records, and hand off to Zap 2 by setting Order Status = "New".
+
+TRIGGER OPTIONS (build two versions — one per platform):
+  Version A — Shopify "New Order": fires on every new order regardless of payment status. Extract from trigger payload: id (order_id), order_number, email, phone, first_name, last_name, total_price, currency, subtotal_price, total_shipping_price_set, total_tax, discount_codes, financial_status, fulfillment_status, created_at, billing_address (full object), shipping_address (full object), line_items (array of objects: id, product_id, variant_id, sku, title, variant_title, quantity, price), payment_gateway, gateway, source_name, note, tags, customer (id, first_name, last_name, email, orders_count, total_spent)
+  Version B — WooCommerce "New Order": fires on new order creation. Extract equivalent fields mapped to same schema: id, number, billing (first_name, last_name, email, phone, address_1, address_2, city, state, postcode, country), shipping (same structure), line_items (array: id, product_id, variation_id, sku, name, quantity, price, total), total, currency, subtotal, shipping_total, total_tax, discount_total, coupon_lines, payment_method, payment_method_title, date_created, status, customer_id, customer_note
+
+ZAP 1 · STEP 1 — Normalise all order fields (Zapier Code — JavaScript):
+Map both Shopify and WooCommerce payloads to a unified order schema:
+const source = shopify_order_id ? "Shopify" : "WooCommerce";
+const order_id = (shopify_order_id || woo_order_id || "").toString();
+const order_number = shopify_order_number || woo_order_number || order_id;
+const customer_email = (shopify_email || woo_billing_email || "").toLowerCase().trim();
+const customer_name = [
+  (shopify_first_name || woo_billing_first_name || ""),
+  (shopify_last_name || woo_billing_last_name || "")
+].join(" ").trim();
+const customer_phone = (shopify_phone || woo_billing_phone || "").replace(/[^\d+]/g,"");
+const order_total = parseFloat(shopify_total_price || woo_total || 0);
+const currency = (shopify_currency || woo_currency || "USD").toUpperCase();
+const subtotal = parseFloat(shopify_subtotal_price || woo_subtotal || 0);
+const shipping_cost = parseFloat(shopify_total_shipping || woo_shipping_total || 0);
+const tax_amount = parseFloat(shopify_total_tax || woo_total_tax || 0);
+const discount_amount = parseFloat(shopify_total_discounts || woo_discount_total || 0);
+const discount_code = (shopify_discount_codes?.[0]?.code || woo_coupon_lines?.[0]?.code || "").toUpperCase();
+const payment_gateway = shopify_payment_gateway || woo_payment_method_title || "";
+const payment_status = shopify_financial_status === "paid" || woo_status === "processing" ? "Paid" : "Pending";
+const created_at = shopify_created_at || woo_date_created || new Date().toISOString();
+const is_new_customer = parseInt(shopify_customer_orders_count || 0) <= 1 || woo_customer_id === 0;
+
+// Shipping address
+const ship_line1 = shopify_shipping_address1 || woo_shipping_address_1 || "";
+const ship_line2 = shopify_shipping_address2 || woo_shipping_address_2 || "";
+const ship_city = shopify_shipping_city || woo_shipping_city || "";
+const ship_state = shopify_shipping_province || woo_shipping_state || "";
+const ship_postal = shopify_shipping_zip || woo_shipping_postcode || "";
+const ship_country = (shopify_shipping_country_code || woo_shipping_country || "US").toUpperCase();
+
+// Billing country for mismatch check
+const bill_country = (shopify_billing_country_code || woo_billing_country || "US").toUpperCase();
+
+const customer_email_domain = customer_email.split("@")[1] || "";
+
+return {
+  source, order_id, order_number, customer_email, customer_name, customer_phone,
+  order_total, currency, subtotal, shipping_cost, tax_amount, discount_amount, discount_code,
+  payment_gateway, payment_status, created_at, is_new_customer,
+  ship_line1, ship_line2, ship_city, ship_state, ship_postal, ship_country,
+  bill_country, customer_email_domain,
+  shipping_billing_mismatch: ship_country !== bill_country
+};
+
+ZAP 1 · STEP 2 — Normalise line items (Zapier Code — JavaScript):
+Parse the line_items array from either platform into a unified format:
+const raw_items = JSON.parse(shopify_line_items_json || woo_line_items_json || "[]");
+const line_items = raw_items.map((item, i) => ({
+  line_item_id: (order_id + "-" + (i + 1)),
+  sku: item.sku || item.product_id?.toString() || "UNKNOWN",
+  product_name: item.title || item.name || "Unknown Product",
+  variant: item.variant_title || item.variation_id?.toString() || "",
+  quantity: parseInt(item.quantity) || 1,
+  unit_price: parseFloat(item.price) || 0,
+  line_total: parseFloat(item.price) * parseInt(item.quantity)
+}));
+const total_units = line_items.reduce((s, i) => s + i.quantity, 0);
+const unique_skus = [...new Set(line_items.map(i => i.sku))].join(",");
+return { line_items_json: JSON.stringify(line_items), total_units, unique_skus, line_item_count: line_items.length };
+
+ZAP 1 · STEP 3 — Deduplicate check (Airtable):
+- Airtable "Find Record" in "Orders" table where Order ID = order_id
+- Zapier Filter: if a matching record is found → this is a duplicate trigger; append note "Duplicate trigger received" to Google Sheets Order Master Log and stop Zap without creating a new Airtable record
+
+ZAP 1 · STEP 4 — Create master order record in Airtable "Orders" table:
+- Airtable "Create Record":
+  Order ID = order_id, Source = source, Order Number = order_number, Customer Name = customer_name, Customer Email = customer_email, Customer Phone = customer_phone, Shipping Address Line 1 = ship_line1, Shipping Address Line 2 = ship_line2, City = ship_city, State/Province = ship_state, Postal Code = ship_postal, Country = ship_country, Order Total = order_total, Currency = currency, Subtotal = subtotal, Shipping Cost = shipping_cost, Tax Amount = tax_amount, Discount Code = discount_code, Discount Amount = discount_amount, Payment Status = payment_status, Order Status = "New", Fraud Score = 0, Fraud Flag = false, Created At = created_at, Last Updated = today, Notes = ""
+- Store returned airtable_order_record_id
+
+ZAP 1 · STEP 5 — Create line item records in Airtable "Order Line Items" table (Zapier Looping):
+Use Zapier "Looping by Zapier" to iterate over each item in line_items array (parsed from line_items_json):
+For each line item:
+  - Airtable "Create Record" in "Order Line Items":
+    Line Item ID = line_item_id, Order ID = [link to airtable_order_record_id], SKU = sku, Product Name = product_name, Variant = variant, Quantity = quantity, Unit Price = unit_price, Line Total = line_total, Fulfillment Status = "Pending"
+
+ZAP 1 · STEP 6 — Send immediate order receipt to customer via Gmail:
+- Gmail "Send Email":
+  - To: customer_email
+  - Subject: "We received your order #[order_number] — [company_name]"
+  - Body (plain text):
+    "Hi [first name from customer_name],
+
+    Thank you for your order! We've received it and are processing your payment now.
+
+    Order summary:
+    Order #[order_number] | [created_at formatted as Month DD, YYYY]
+    Items: [total_units] unit(s) across [line_item_count] product(s)
+    Subtotal: [subtotal formatted with currency]
+    Shipping: [shipping_cost formatted]
+    Tax: [tax_amount formatted]
+    [discount_amount > 0 ? 'Discount (' + discount_code + '): -' + discount_amount : '']
+    Total: [order_total formatted with currency symbol]
+
+    Shipping to: [ship_line1], [ship_city], [ship_state] [ship_postal], [ship_country]
+
+    We'll send you another email once your order is confirmed and on its way.
+
+    Questions? Reply to this email anytime.
+    [Your Store Name]"
+  - Apply Gmail label: "Order Receipt — [source]"
+- Airtable "Update Record": set Confirmation Email Sent = true on airtable_order_record_id
+
+ZAP 1 · STEP 7 — Append to Google Sheets Order Master Log and post to Slack:
+- Google Sheets "Create Row" in "Order Master Log":
+  Timestamp = today, Order ID, Source, Order Number, Customer Name, Customer Email, Order Total, Currency, Payment Status, Order Status = "New", Confirmation Sent = "Yes"
+- Post to Slack #orders-ops: "New order: #[order_number] | [source] | [customer_name] | [order_total] [currency] | [total_units] units | Payment: [payment_status] | [ship_country]"
+
+===============================================================
+ZAP 2 — PAYMENT VALIDATION VIA STRIPE
+Trigger: Airtable "New Record" in "Orders" table where Order Status = "New"
+===============================================================
+
+PURPOSE: Verify the payment behind every new order by querying Stripe directly, confirm charge status and amount, check for any Stripe risk signals, update Airtable with verified payment data, and hand off to Zap 3 by setting Order Status = "Validated" or "Payment Failed".
+
+ZAP 2 · STEP 1 — Retrieve order from Airtable:
+From the trigger record extract: order_id, order_number, customer_email, order_total, currency, payment_gateway, payment_status, source, airtable_order_record_id, ship_country, is_new_customer
+
+ZAP 2 · STEP 2 — Retrieve Stripe payment data:
+- If payment_gateway contains "stripe" OR payment_gateway contains "card":
+  - Retrieve the Stripe Payment Intent or Charge using one of these methods:
+    Method A (if Shopify/WooCommerce passes the Stripe payment intent ID in the order metadata): Stripe "Get Payment Intent" using the stored payment_intent_id
+    Method B (fallback): Stripe HTTP API search — Zapier HTTP GET to https://api.stripe.com/v1/charges?customer=[stripe_customer_id]&limit=1 with Authorization: Bearer [your Stripe secret key] to find the most recent charge for this customer
+    Method C: Stripe "Get Customer" by email to retrieve stripe_customer_id, then search charges
+  - From Stripe response extract: stripe_charge_id, stripe_payment_intent_id, stripe_amount (in cents), stripe_currency, stripe_status (succeeded/pending/failed), stripe_risk_level (normal/elevated/highest — from Stripe Radar), stripe_risk_score (0–100), stripe_outcome_type, stripe_customer_id, stripe_card_last4, stripe_card_brand, stripe_card_country, stripe_receipt_url
+  - Convert stripe_amount from cents: verified_amount = stripe_amount / 100
+
+- If payment_gateway is NOT Stripe (e.g. PayPal, COD, bank transfer):
+  - Skip Stripe lookup; set stripe_status = "non-stripe", verified_amount = order_total, stripe_risk_level = "normal", stripe_risk_score = 0
+  - Proceed with payment_status from order data directly
+
+ZAP 2 · STEP 3 — Validate payment (Zapier Code — JavaScript):
+const stripe_ok = stripe_status === "succeeded" || stripe_status === "non-stripe";
+const amount_ok = Math.abs(verified_amount - order_total) < 0.10; // allow 10-cent rounding tolerance
+const currency_ok = (stripe_currency || currency).toUpperCase() === currency.toUpperCase();
+
+let payment_validation_status = "";
+let payment_failure_reason = "";
+if (!stripe_ok) { payment_validation_status = "Failed"; payment_failure_reason = "Stripe charge status: " + stripe_status; }
+else if (!amount_ok) { payment_validation_status = "Failed"; payment_failure_reason = "Amount mismatch: charged " + verified_amount + " vs order total " + order_total; }
+else if (!currency_ok) { payment_validation_status = "Failed"; payment_failure_reason = "Currency mismatch: Stripe " + stripe_currency + " vs order " + currency; }
+else { payment_validation_status = "Validated"; }
+
+return { payment_validation_status, payment_failure_reason, stripe_ok, amount_ok, currency_ok, verified_amount };
+
+ZAP 2 · STEP 4 — Route by payment validation status (Zapier Paths):
+
+Path A — payment_validation_status = "Validated":
+  - Airtable "Update Record" on airtable_order_record_id:
+    Payment Status = "Paid", Stripe Payment Intent ID = stripe_payment_intent_id, Stripe Charge ID = stripe_charge_id, Stripe Customer ID = stripe_customer_id, Order Status = "Validated", Last Updated = today
+  - Google Sheets "Update Row" (find by Order ID): Payment Status = "Paid", Order Status = "Validated"
+  - Post to Slack #orders-ops: "Payment validated: #[order_number] | [order_total] [currency] | Stripe risk: [stripe_risk_level] | [stripe_card_brand] ending [stripe_card_last4]"
+
+Path B — payment_validation_status = "Failed":
+  - Airtable "Update Record": Payment Status = "Failed", Order Status = "Cancelled", Notes = payment_failure_reason, Last Updated = today
+  - Gmail "Send Email" to customer_email:
+    Subject: "Payment issue with your order #[order_number]"
+    Body: "Hi [first_name], unfortunately we were unable to process your payment for order #[order_number]. Reason: [payment_failure_reason]. Please try placing your order again with a different payment method, or contact us for help."
+  - If Shopify source: Shopify "Cancel Order" using order_id (if Shopify API action available) OR Shopify "Create Order Note": "Payment failed — [payment_failure_reason]. Order auto-cancelled."
+  - If WooCommerce source: WooCommerce "Update Order Status" to "failed"
+  - Google Sheets "Update Row": Payment Status = "Failed", Order Status = "Cancelled", Notes = payment_failure_reason
+  - Post to Slack #orders-ops: "Payment FAILED: #[order_number] | [customer_email] | [order_total] [currency] | Reason: [payment_failure_reason]"
+  - DM to ops manager Slack ID (store as constant): "Payment failure requires review: Order #[order_number] | [customer_name] | [order_total] | Reason: [payment_failure_reason]"
+  - Stop Zap — do not proceed to Zap 3
+
+ZAP 2 · STEP 5 — Flag elevated Stripe risk for Zap 3 awareness:
+- Airtable "Update Record": add Stripe risk data to Notes field: "Stripe risk level: [stripe_risk_level] | Risk score: [stripe_risk_score]"
+- If stripe_risk_level = "elevated" OR stripe_risk_level = "highest": add Airtable tag "stripe-elevated-risk" in Notes for Zap 3 to detect
+
+===============================================================
+ZAP 3 — FRAUD DETECTION & INVENTORY CHECK
+Trigger: Airtable "Record Updated" in "Orders" where Order Status changes to "Validated"
+===============================================================
+
+PURPOSE: Run a multi-rule fraud score calculation against every validated order, check stock levels for each SKU across all warehouses, flag fraud and inventory issues, update Airtable and both storefronts, and hand off to Zap 4 (if cleared) or alert ops (if flagged).
+
+ZAP 3 · STEP 1 — Retrieve full order record and line items from Airtable:
+- Airtable "Get Record" using airtable_order_record_id: all order fields
+- Airtable "Search Records" in "Order Line Items" where Order ID = airtable_order_record_id: retrieve all line item records with SKU, quantity, unit_price, line_total
+- Airtable "Search Records" in "Fraud Rules": retrieve all active fraud rules
+
+ZAP 3 · STEP 2 — Calculate fraud score (Zapier Code — JavaScript):
+Load fraud rules from Airtable results and evaluate each against order data:
+let fraud_score = 0;
+const fraud_flags_triggered = [];
+
+// FR1: High order value
+if (order_total > 500) { fraud_score += 20; fraud_flags_triggered.push("High order value: " + order_total); }
+
+// FR2: New customer high value
+if (is_new_customer && order_total > 300) { fraud_score += 25; fraud_flags_triggered.push("New customer high-value order"); }
+
+// FR3: Shipping/billing country mismatch
+if (shipping_billing_mismatch) { fraud_score += 15; fraud_flags_triggered.push("Shipping/billing country mismatch"); }
+
+// FR4: Stripe elevated risk
+if (stripe_risk_level === "elevated") { fraud_score += 20; fraud_flags_triggered.push("Stripe elevated risk signal"); }
+if (stripe_risk_level === "highest") { fraud_score += 40; fraud_flags_triggered.push("Stripe highest risk signal"); }
+
+// FR5: Disposable email domains (maintain a comma-separated list as a constant)
+const disposable_domains = ["mailinator.com","guerrillamail.com","tempmail.com","throwam.com","yopmail.com","sharklasers.com"];
+if (disposable_domains.includes(customer_email_domain)) { fraud_score += 30; fraud_flags_triggered.push("Disposable email domain: " + customer_email_domain); }
+
+// FR6: High-risk shipping countries
+const high_risk_countries = ["NG","GH","RO","PK","ID","UA","VN"]; // configurable list
+if (high_risk_countries.includes(ship_country)) { fraud_score += 25; fraud_flags_triggered.push("High-risk shipping country: " + ship_country); }
+
+// FR7: Unusually high quantity of a single SKU
+const max_qty = Math.max(...line_items.map(i => parseInt(i.quantity)));
+if (max_qty >= 10) { fraud_score += 15; fraud_flags_triggered.push("High single-SKU quantity: " + max_qty + " units"); }
+
+const fraud_flag = fraud_score >= 50;
+const fraud_severity = fraud_score >= 80 ? "Critical" : fraud_score >= 50 ? "High" : fraud_score >= 25 ? "Medium" : "Low";
+
+return { fraud_score, fraud_flag, fraud_severity, fraud_flags_triggered: fraud_flags_triggered.join(" | ") };
+
+ZAP 3 · STEP 3 — Check inventory for each line item (Zapier Looping):
+For each line item in line_items array:
+  - Airtable "Find Record" in "Inventory Buffer" where SKU = sku AND Warehouse matches the expected warehouse (from SKU-to-Warehouse Map Google Sheets lookup)
+  - Extract: stock_available = Available field value, stock_on_hand = Stock On Hand, reorder_point = Reorder Point
+  - Inventory check: in_stock = stock_available >= quantity
+  - If in_stock: reserve stock — Airtable "Update Record" in "Inventory Buffer": set Reserved += quantity, Available -= quantity
+  - If NOT in_stock:
+    - Check secondary warehouse (Google Sheets "SKU-to-Warehouse Map" lookup for Secondary Warehouse)
+    - If secondary warehouse has stock → route this SKU to secondary warehouse; update Airtable line item record: Warehouse = secondary_warehouse
+    - If neither warehouse has stock → mark line item as backorder: Airtable "Update Record" on line item: Backorder = true, Fulfillment Status = "Backorder"
+  - Store per-line-item result: { sku, in_stock, warehouse_assigned, backorder }
+
+ZAP 3 · STEP 4 — Aggregate inventory status (Zapier Code — JavaScript):
+const results = JSON.parse(inventory_check_results_json);
+const all_in_stock = results.every(r => r.in_stock);
+const any_backorder = results.some(r => r.backorder);
+const backorder_skus = results.filter(r => r.backorder).map(r => r.sku).join(", ");
+const inventory_status = all_in_stock ? "In Stock" : any_backorder && results.some(r => r.in_stock) ? "Partial" : "Out of Stock";
+return { inventory_status, all_in_stock, any_backorder, backorder_skus };
+
+ZAP 3 · STEP 5 — Route by fraud score and inventory (Zapier Paths):
+
+Path A — fraud_flag = false AND inventory_status = "In Stock":
+  - Airtable "Update Record": Fraud Score = fraud_score, Fraud Flag = false, Inventory Status = "In Stock", Order Status = "Cleared", Last Updated = today
+  - Google Sheets "Update Row": Fraud Score = fraud_score, Fraud Flag = "No", Inventory Status = "In Stock", Order Status = "Cleared"
+  - (Zap 4 triggers from Order Status = "Cleared")
+
+Path B — fraud_flag = false AND inventory_status = "Partial":
+  - Airtable "Update Record": Fraud Score = fraud_score, Fraud Flag = false, Inventory Status = "Partial", Order Status = "Cleared", Notes = "Partial fulfillment — backorder SKUs: " + backorder_skus
+  - Gmail "Send Email" to customer_email:
+    Subject: "Update on your order #[order_number] — partial availability"
+    Body: "Hi [first_name], we have great news and a small update on your order #[order_number]. Most items are in stock and ready to ship. However, the following item(s) are currently on backorder: [backorder_skus]. We'll ship your available items now and the backordered items as soon as they're back in stock — at no extra shipping charge. We'll keep you updated. [Store Name]"
+  - (Zap 4 triggers to handle partial fulfillment routing)
+
+Path C — fraud_flag = true AND fraud_severity = "High":
+  - Airtable "Update Record": Fraud Score = fraud_score, Fraud Flag = true, Order Status = "Fraud Check", Last Updated = today, Notes = fraud_flags_triggered
+  - Post to Slack #fraud-alerts: "FRAUD FLAG — HIGH: Order #[order_number] | [customer_name] | [customer_email] | [order_total] [currency] | Score: [fraud_score]/100 | Flags: [fraud_flags_triggered] | Review before processing."
+  - DM to ops manager: "High fraud risk order requires manual review: #[order_number] | Score: [fraud_score] | [fraud_flags_triggered]"
+  - If Shopify: Shopify "Create Order Note": "FRAUD HOLD: Score [fraud_score]. Flags: [fraud_flags_triggered]. Awaiting manual review."
+  - If WooCommerce: WooCommerce "Update Order Status" to "on-hold"; WooCommerce "Create Order Note": same text
+  - Google Sheets "Update Row": Fraud Score = fraud_score, Fraud Flag = "Yes", Order Status = "Fraud Check"
+  - Do NOT proceed to Zap 4 — manual review required
+
+Path D — fraud_flag = true AND fraud_severity = "Critical":
+  - Airtable "Update Record": Fraud Score = fraud_score, Fraud Flag = true, Order Status = "Cancelled", Notes = "Auto-cancelled — critical fraud score: " + fraud_flags_triggered
+  - If Shopify: Shopify "Cancel Order" (if API action available) OR create a note requesting immediate cancellation
+  - If WooCommerce: WooCommerce "Update Order Status" to "cancelled"
+  - Stripe "Create Refund" for stripe_charge_id — initiate full refund immediately
+  - Gmail "Send Email" to customer_email:
+    Subject: "Your order #[order_number] has been cancelled"
+    Body: "Hi [first_name], we were unable to process your order #[order_number] and have cancelled it. Any payment has been fully refunded and should appear on your statement within 5–10 business days. If you believe this was in error, please contact us directly. [Store Name]"
+  - Post to Slack #fraud-alerts: "CRITICAL FRAUD — AUTO-CANCELLED: #[order_number] | [customer_email] | [order_total] | Score: [fraud_score] | Refund initiated. [fraud_flags_triggered]"
+  - Google Sheets "Update Row": Fraud Flag = "Yes", Order Status = "Cancelled", Notes = "Auto-cancelled fraud"
+
+ZAP 3 · STEP 6 — Reorder alert if stock falls below reorder point:
+After inventory reservation, use a Zapier Code step to check if any SKU's remaining Available stock is now <= Reorder Point:
+For each inventory result where (stock_available - quantity) <= reorder_point:
+  - Post to Slack #fulfillment: "LOW STOCK ALERT: SKU [sku] — [product_name] at [warehouse]. Available after reservation: [new_available]. Reorder point: [reorder_point]. Supplier: [supplier]. Lead time: [lead_time_days] days."
+
+===============================================================
+ZAP 4 — FULFILLMENT ROUTING
+Trigger: Airtable "Record Updated" in "Orders" where Order Status changes to "Cleared"
+===============================================================
+
+PURPOSE: Determine the optimal fulfillment warehouse and shipping carrier for each cleared order using the routing rules, create a fulfillment queue record in Airtable, send a processing confirmation email to the customer, update both storefronts with fulfillment notes, and notify the fulfillment team via Slack.
+
+ZAP 4 · STEP 1 — Retrieve cleared order and line items:
+- Airtable "Get Record" using airtable_order_record_id: all order fields including ship_country, ship_state, order_total, currency, line items linked records
+- Airtable "Search Records" in "Order Line Items" for this order: retrieve all SKUs, quantities, and warehouse assignments from Step 3
+
+ZAP 4 · STEP 2 — Load fulfillment routing rules (Google Sheets "Fulfillment Routing Rules" lookup):
+- Google Sheets "Lookup Row" matching:
+  Country = ship_country AND (State/Region contains ship_state OR State/Region = "Any")
+  AND order_total >= Order Value Min AND order_total <= Order Value Max
+- Extract: warehouse, carrier, fulfillment_priority, sla_hours
+- Calculate sla_deadline: today + sla_hours (convert to business hours using a Code step that adds only Mon–Fri working hours)
+- If no match → use fallback rule (Rule ID = 3, Main WH, USPS, Standard, 72 hours)
+
+ZAP 4 · STEP 3 — Determine fulfillment priority (Zapier Code — JavaScript):
+// Override routing rule priority based on order signals
+let final_priority = fulfillment_priority;
+const today = new Date();
+const day_of_week = today.getDay(); // 0=Sun, 6=Sat
+const hour = today.getHours();
+
+// Expedite if order placed late in the day (after 2pm) on a weekday
+if (day_of_week >= 1 && day_of_week <= 5 && hour >= 14) {
+  // Still process today — mark as time-sensitive
+  final_priority = final_priority === "Standard" ? "Expedited" : final_priority;
+}
+// Expedite all high-value orders regardless of routing rule
+if (order_total >= 300 && final_priority === "Standard") final_priority = "Expedited";
+// Overnight for very high value
+if (order_total >= 1000) final_priority = "Overnight";
+
+return { final_priority, sla_deadline };
+
+ZAP 4 · STEP 4 — Create fulfillment queue record in Airtable:
+- Airtable "Create Record" in "Fulfillment Queue":
+  Order ID = [linked to airtable_order_record_id], Warehouse = warehouse, Priority = final_priority, SKUs = unique_skus (comma-separated), Quantities = quantities (comma-separated matching SKUs), Routed At = today, Status = "Queued"
+- Store returned fulfillment_queue_record_id
+- Airtable "Update Record" on Orders table: Order Status = "Routed", Fulfillment Warehouse = warehouse, Fulfillment Priority = final_priority, Last Updated = today
+
+ZAP 4 · STEP 5 — Update storefront with fulfillment info:
+- If Shopify source: Shopify "Create Order Note": "Routed to [warehouse] | Priority: [final_priority] | Carrier: [carrier] | SLA: [sla_deadline] | Queue ID: [fulfillment_queue_record_id]"
+- If WooCommerce source: WooCommerce "Update Order Status" to "processing"; WooCommerce "Create Order Note": same text
+
+ZAP 4 · STEP 6 — Send order processing confirmation email to customer:
+- Gmail "Send Email":
+  - To: customer_email
+  - Subject: "Your order #[order_number] is being prepared — [company_name]"
+  - Body:
+    "Hi [first_name],
+
+    Great news — your order #[order_number] has been confirmed and is now being prepared for shipment!
+
+    Fulfillment details:
+    Shipping from: [warehouse]
+    Carrier: [carrier]
+    Priority: [final_priority]
+    Estimated dispatch by: [sla_deadline formatted]
+
+    [any_backorder ? 'Note: ' + backorder_skus + ' will ship separately once back in stock.' : '']
+
+    We'll send tracking information as soon as your order ships.
+
+    [Store Name]"
+  - Apply Gmail label: "Order Processing — [final_priority]"
+- Airtable "Update Record": Processing Email Sent = true
+
+ZAP 4 · STEP 7 — Notify fulfillment team and update logs:
+- Post to Slack #fulfillment: "ORDER QUEUED: #[order_number] | [warehouse] | Priority: [final_priority] | [total_units] units | Carrier: [carrier] | SLA: [sla_deadline] | [any_backorder ? 'PARTIAL — backorder: ' + backorder_skus : 'Full stock']"
+- Google Sheets "Update Row" (find by Order ID): Order Status = "Routed", Warehouse = warehouse, Fulfillment Priority = final_priority, Processing Sent = "Yes"
+- Airtable "Update Record" on Orders: Last Updated = today
+
+===============================================================
+ZAP 5 — REFUNDS & PAYMENT DISPUTES
+Trigger: Stripe "New Event" where event type is "charge.refunded" OR "charge.dispute.created"
+===============================================================
+
+PURPOSE: Detect Stripe refund and dispute events in real time, retrieve the associated order from Airtable, update order status across all platforms, create a refund or dispute record in Airtable, send the customer a refund confirmation or dispute acknowledgement, and alert the ops team.
+
+TRIGGER: Stripe Webhook via Zapier — use the Stripe "New Event" trigger in Zapier configured to fire on: charge.refunded, charge.dispute.created, charge.dispute.updated, refund.created
+Extract from event payload: event_type, event_id, charge_id, amount_refunded (in cents), refund_id, dispute_id, dispute_reason, dispute_amount, dispute_status, customer_id, created (timestamp)
+
+ZAP 5 · STEP 1 — Identify order from Stripe charge ID:
+- Airtable "Find Record" in "Orders" table where Stripe Charge ID = charge_id
+- If no Airtable record found: post to Slack #orders-ops "Stripe event received for unknown charge ID [charge_id] — manual lookup required" and stop Zap
+- Retrieve: airtable_order_record_id, order_id, order_number, customer_email, customer_name, order_total, currency, source
+
+ZAP 5 · STEP 2 — Route by event type (Zapier Paths):
+
+Path A — event_type = "charge.refunded" OR "refund.created":
+  - refund_amount_dollars = amount_refunded / 100
+  - Determine refund type: full refund if refund_amount_dollars >= order_total * 0.99; partial refund otherwise
+  - Gmail "Send Email" to customer_email:
+    Subject: "Refund processed for order #[order_number]"
+    Body: "Hi [first_name], your refund of [refund_amount_dollars formatted with currency] for order #[order_number] has been processed. It should appear on your statement within 5–10 business days depending on your bank. Stripe refund ID: [refund_id]. If you have questions, please reply to this email. [Store Name]"
+  - Airtable "Update Record" on Orders: Payment Status = "Refunded", Order Status = full refund ? "Refunded" : "Partial Refund", Last Updated = today, Notes = append "Refund: [refund_amount_dollars] on [today] — Refund ID: [refund_id]"
+  - Airtable "Create Record" in "Refunds & Disputes": Refund ID = refund_id, Order ID = [linked], Type = "Refund", Amount = refund_amount_dollars, Stripe Refund ID = refund_id, Status = "Processed", Initiated At = today
+  - If full refund AND Shopify source: Shopify "Create Order Note": "Full refund processed via Stripe. Refund ID: [refund_id]."
+  - If full refund AND WooCommerce source: WooCommerce "Update Order Status" to "refunded"
+  - Release reserved inventory: for each line item in the refunded order, Airtable "Update Record" in "Inventory Buffer" — reverse the reservation: Reserved -= quantity, Available += quantity
+  - Post to Slack #orders-ops: "[full refund ? 'FULL' : 'PARTIAL'] REFUND: #[order_number] | [customer_name] | [refund_amount_dollars] [currency] | Refund ID: [refund_id]"
+  - Google Sheets "Update Row": Payment Status = "Refunded", Refund Amount = refund_amount_dollars
+
+Path B — event_type = "charge.dispute.created":
+  - dispute_amount_dollars = dispute_amount / 100
+  - Gmail "Send Email" to customer_email:
+    Subject: "We received a chargeback notice on order #[order_number]"
+    Body: "Hi [first_name], we've received a payment dispute notice from your bank regarding order #[order_number] for [dispute_amount_dollars formatted]. Our team will be reviewing this and responding to your bank directly. You don't need to take any action. If you have any questions, please reply to this email. [Store Name]"
+  - Airtable "Update Record" on Orders: Payment Status = "Disputed", Order Status = "Dispute Open", Last Updated = today, Notes = append "Dispute opened [today]: [dispute_reason] | Dispute ID: [dispute_id]"
+  - Airtable "Create Record" in "Refunds & Disputes": Refund ID = dispute_id, Order ID = [linked], Type = "Dispute", Amount = dispute_amount_dollars, Reason = dispute_reason, Stripe Dispute ID = dispute_id, Status = "Open", Initiated At = today
+  - Post to Slack #fraud-alerts: "DISPUTE OPENED: #[order_number] | [customer_name] | [dispute_amount_dollars] [currency] | Reason: [dispute_reason] | Dispute ID: [dispute_id]. Respond in Stripe within 7 days."
+  - DM to ops manager: "Chargeback dispute requires response: Order #[order_number] | [dispute_amount_dollars] | Reason: [dispute_reason] | Due: 7 days. Log into Stripe to respond."
+  - Google Sheets "Update Row": Dispute Status = "Open", Payment Status = "Disputed"
+
+Path C — event_type = "charge.dispute.updated":
+  - Airtable "Find Record" in "Refunds & Disputes" where Stripe Dispute ID = dispute_id
+  - Airtable "Update Record": Status = dispute_status (Won/Lost/Under Review)
+  - If dispute_status = "won": Post to Slack #orders-ops "Dispute WON: #[order_number] | [dispute_amount_dollars] | Dispute ID: [dispute_id]. No funds lost."
+  - If dispute_status = "lost": Post to Slack #orders-ops "Dispute LOST: #[order_number] | [dispute_amount_dollars] lost. Investigate and update fraud rules if needed." + DM ops manager
+  - Google Sheets "Update Row": Dispute Status = dispute_status
+
+===============================================================
+ZAP 6 — DAILY OPERATIONS DIGEST
+Trigger: Schedule — every day at 7:00 AM
+===============================================================
+
+PURPOSE: Read the previous day's order activity from Airtable and Google Sheets, calculate key operations metrics, and deliver a structured daily digest to the ops team via Slack and Gmail.
+
+ZAP 6 · STEP 1 — Pull yesterday's orders from Airtable:
+- Airtable "Search Records" in "Orders" where Created At >= yesterday 00:00 AND Created At <= yesterday 23:59
+- Retrieve all records; count and categorise by Order Status, Payment Status, Source, Fulfillment Priority, Country
+
+ZAP 6 · STEP 2 — Read Google Sheets Order Master Log filtered to yesterday:
+- Google Sheets "Get Many Rows" from "Order Master Log" filtered to Timestamp >= yesterday 00:00
+
+ZAP 6 · STEP 3 — Calculate daily metrics (Zapier Code — JavaScript):
+const orders = JSON.parse(airtable_orders_json);
+const yesterday = new Date(); yesterday.setDate(yesterday.getDate() - 1);
+const date_label = yesterday.toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric" });
+
+const total_orders = orders.length;
+const total_revenue = orders.reduce((s,o) => s + parseFloat(o.fields["Order Total"] || 0), 0);
+const avg_order_value = total_orders > 0 ? total_revenue / total_orders : 0;
+
+const by_source = {};
+const by_status = {};
+orders.forEach(o => {
+  const src = o.fields["Source"] || "Unknown";
+  by_source[src] = (by_source[src] || 0) + 1;
+  const st = o.fields["Order Status"] || "Unknown";
+  by_status[st] = (by_status[st] || 0) + 1;
+});
+
+const payment_failures = orders.filter(o => o.fields["Payment Status"] === "Failed").length;
+const fraud_flags = orders.filter(o => o.fields["Fraud Flag"] === true).length;
+const refunds = orders.filter(o => o.fields["Payment Status"] === "Refunded").length;
+const disputes_open = orders.filter(o => o.fields["Order Status"] === "Dispute Open").length;
+const inventory_issues = orders.filter(o => o.fields["Inventory Status"] === "Out of Stock" || o.fields["Inventory Status"] === "Partial").length;
+const fulfillment_routed = orders.filter(o => ["Routed","Fulfilled"].includes(o.fields["Order Status"])).length;
+const overnight_count = orders.filter(o => o.fields["Fulfillment Priority"] === "Overnight").length;
+
+const source_breakdown = Object.entries(by_source).map(([k,v]) => k + ": " + v).join(" | ");
+const status_breakdown = Object.entries(by_status).map(([k,v]) => k + ": " + v).join(" | ");
+
+return {
+  date_label, total_orders, total_revenue: total_revenue.toFixed(2),
+  avg_order_value: avg_order_value.toFixed(2),
+  payment_failures, fraud_flags, refunds, disputes_open,
+  inventory_issues, fulfillment_routed, overnight_count,
+  source_breakdown, status_breakdown
+};
+
+ZAP 6 · STEP 4 — Update Daily Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Daily Digest Summary":
+  Date = yesterday date, Total Orders = total_orders, Total Revenue = total_revenue, Avg Order Value = avg_order_value, Orders by Source = source_breakdown, Payment Failures = payment_failures, Fraud Flags = fraud_flags, Inventory Issues = inventory_issues, Fulfillment Routed = fulfillment_routed, Refunds Issued = refunds, Disputes Open = disputes_open
+
+ZAP 6 · STEP 5 — Post daily digest to Slack #orders-ops:
+- Post structured message:
+  "DAILY ORDER DIGEST — [date_label]
+  ─────────────────────────────
+  Total orders: [total_orders] | Revenue: $[total_revenue] | Avg order: $[avg_order_value]
+  Sources: [source_breakdown]
+  ─────────────────────────────
+  Operations:
+    Fulfillment routed: [fulfillment_routed] | Overnight: [overnight_count]
+    Payment failures: [payment_failures] | Fraud flags: [fraud_flags]
+    Inventory issues: [inventory_issues] | Refunds: [refunds] | Disputes open: [disputes_open]
+  ─────────────────────────────
+  Order status breakdown: [status_breakdown]"
+
+ZAP 6 · STEP 6 — Send Gmail digest to ops leadership:
+- Gmail "Send Email" to ops manager email (store as constant):
+  Subject: "Daily Order Operations Report — [date_label]"
+  Body: full digest with all metrics plus a link to the Order Master Log Google Sheet for detailed review
+
+===============================================================
+GLOBAL ERROR HANDLING (all six Zaps):
+===============================================================
+- After every Airtable "Create Record" or "Update Record" action, use a Zapier Filter to confirm a valid Airtable record ID was returned; if empty → log to a "Processing Errors" tab in "Order Operations Log" (Timestamp | Zap Name | Order ID | Step Failed | Error Message) and post to Slack #orders-ops; continue without stopping so downstream platforms still receive updates
+- After every Stripe API call, check that the returned object type matches what was expected (e.g. "charge" object for a charge lookup); if mismatched or empty → log the error and fall back to the payment_status received from the storefront trigger; do not stop the Zap
+- If Shopify or WooCommerce update action fails → log the failure to the Processing Errors tab; Slack alert to #orders-ops with order_number and which storefront action failed; continue with Airtable and Gmail steps
+- If Gmail send fails → log to Processing Errors tab; Slack DM to ops manager with the email subject and recipient so they can send manually
+- If Google Sheets update fails → retry once after a 30-second Zapier Delay; if second attempt fails, log to Processing Errors tab and continue
+- If inventory record is not found in Airtable for a given SKU → set inventory_status = "Unknown", flag in Order Notes, post to Slack #fulfillment: "Inventory record missing for SKU [sku] — manual stock check required before fulfilling order #[order_number]"
+- All six Zaps must have Zapier's built-in error notification emails enabled, directed to the automation owner's email address
+- Add a Zapier Filter at the very start of Zaps 2, 3, 4, and 5 confirming that airtable_order_record_id is non-empty before proceeding; a missing Airtable record ID causes all downstream lookups and updates to fail simultaneously — stop and alert rather than cascade errors
+- For Zap 6 (scheduled digest): add a startup check confirming total_orders > 0 before calculating and sending the digest; if zero orders yesterday → send a brief "No orders processed yesterday" message to #orders-ops and stop gracefully
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Task Assignment
+
+Zapier Prompt
+Build a task assignment automation called "Task Assignment" that intelligently routes every incoming task — from Asana, Trello, Monday.com, or ClickUp — to the best-matched team member based on required skills, real-time capacity, task priority score, and historical performance, without any manager intervention. It must sync assignment decisions back to all connected platforms, notify assignees via Slack with full context, detect overloaded team members, trigger automatic reassignment, and deliver weekly throughput reports to leadership.
+
+ZAPIER APPS TO USE:
+- Asana (new task trigger, update task, get task, add follower, create task, get project, search tasks)
+- Trello (new card trigger, update card, get card, move card to list, add member to card, create card)
+- Monday.com (new item trigger, update item, get item, change item column value, create item)
+- ClickUp (new task trigger, update task, get task, assign task, create task)
+- Slack (DM to assignee, DM to manager, post to #task-assignments, post to #team-overload, post to #task-digest)
+- Google Sheets (task master log, team roster, skill matrix, capacity tracker, assignment history, routing rules, weekly digest summary)
+
+BUILD AS SIX SEPARATE ZAPS. Google Sheets is the coordination layer and system of record for team capacity, skills, and assignment history. All Zaps write to the Task Master Log.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Task Assignment Engine" with the following tabs:
+
+1. "Task Master Log" — one row per task, updated by all Zaps
+   Columns: Task ID | Source Platform | Task Title | Description | Priority Score (0–100) | Required Skills (comma-separated) | Estimated Hours | Deadline | Assigned To | Assignee Email | Assignee Slack ID | Assignment Method (Auto/Manual/Reassigned) | Assigned At | Completed At | Status (Unassigned/Assigned/In Progress/Blocked/Complete/Reassigned) | Reassignment Count | Previous Assignee | Reassignment Reason | Asana Task ID | Trello Card ID | Monday Item ID | ClickUp Task ID | Notes
+
+2. "Team Roster" — one row per team member
+   Columns: Member ID | Name | Email | Slack User ID | Asana User ID | Trello Username | Monday User ID | ClickUp User ID | Role | Department | Skills (comma-separated) | Max Daily Hours | Current Active Tasks | Current Hours Committed | Availability % | Seniority Level (Junior/Mid/Senior/Lead) | Time Zone | Working Hours Start | Working Hours End | On Leave (Y/N) | Leave Return Date | Manager Email | Manager Slack ID | Notes
+
+3. "Skill Matrix" — maps skills to team members with proficiency ratings
+   Columns: Skill Name | Skill Category | Member Email | Proficiency (1=Basic, 2=Competent, 3=Expert) | Certified (Y/N) | Last Used Date | Notes
+   Example rows:
+   "Python | Engineering | alice@co.com | 3 | Y | 2026-03-01"
+   "React | Engineering | bob@co.com | 2 | N | 2026-02-15"
+   "Copywriting | Marketing | carol@co.com | 3 | Y | 2026-03-10"
+   "Data Analysis | Analytics | alice@co.com | 2 | N | 2026-01-20"
+
+4. "Capacity Tracker" — daily snapshot of each member's load, updated by all assignment Zaps
+   Columns: Date | Member Email | Active Task Count | Hours Committed | Max Daily Hours | Available Hours | Capacity % Used | Overloaded (Y/N) | Notes
+
+5. "Assignment History" — append-only record of every assignment decision
+   Columns: Timestamp | Task ID | Task Title | Priority Score | Required Skills | Assigned To | Assignee Email | Assignment Method | Score Reason | Alternatives Considered | Hours Committed | Capacity % at Assignment | Platform | Notes
+
+6. "Routing Rules" — configurable rules that override the default skill+capacity match
+   Columns: Rule ID | Condition | Override Action | Priority | Notes
+   Example:
+   "RR1 | priority_score >= 90 | Assign to Senior or Lead only | 1 | Critical tasks go to seniors"
+   "RR2 | required_skills contains 'compliance' | Assign to certified member only | 2 | Compliance tasks need certified members"
+   "RR3 | estimated_hours > 8 | Split task or assign to Lead | 3 | Large tasks need senior handling"
+   "RR4 | deadline within 4 hours | Assign to member with lowest current load | 4 | Urgent tasks to most available"
+
+7. "Weekly Digest Summary" — updated by Zap 6 each Monday
+   Columns: Week Of | Total Tasks | Auto-Assigned | Manually Assigned | Reassigned | Avg Priority Score | Avg Hours to Assign | Top Assignee | Overload Events | Completion Rate % | Notes
+
+===============================================================
+ZAP 1 — TASK INTAKE & NORMALISATION
+Trigger: new task or card created on any connected platform
+===============================================================
+
+PURPOSE: Capture every new unassigned task from Asana, Trello, Monday.com, and ClickUp the moment it is created, normalise all fields into a unified schema, extract required skills and estimated hours from the task description using keyword detection, calculate an initial priority score, and write a "Pending Assignment" record to Google Sheets to trigger Zap 2.
+
+TRIGGER OPTIONS (build four separate versions — one per platform — all feeding into identical downstream steps):
+  Version A — Asana "New Task in Project": fires when a new task is added to a monitored project with no assignee set. Extract: gid (asana_task_id), name, notes, due_on, due_at, resource_subtype, custom_fields (array — may contain priority, estimated_hours, skill_tags), created_at, assignee (null if unassigned), projects (array), tags (array), followers (array)
+  Version B — Trello "New Card": fires when a card is created in a monitored board/list. Extract: id (trello_card_id), name, desc, due, idList, idBoard, labels (array of color+name), idMembers (array — empty if unassigned), shortUrl, dateLastActivity
+  Version C — Monday.com "New Item": fires when a new item is created in a monitored board. Extract: id (monday_item_id), name, column_values (JSON array — contains status, priority, person, date, text, numbers columns), board_id, group_id, created_at
+  Version D — ClickUp "New Task": fires when a task is created in a monitored list. Extract: id (clickup_task_id), name, description, priority (object: id, priority, color, orderindex), due_date, time_estimate (in ms), assignees (array — empty if unassigned), tags (array), status, list, folder, space, date_created, custom_fields
+
+ZAP 1 · STEP 1 — Filter: only process unassigned tasks (Zapier Filter):
+- Version A (Asana): only proceed if assignee = null or assignee.gid is empty
+- Version B (Trello): only proceed if idMembers array is empty
+- Version C (Monday): only proceed if the "Person" column value is empty
+- Version D (ClickUp): only proceed if assignees array is empty
+If already assigned → stop Zap (this task was manually assigned; do not override)
+
+ZAP 1 · STEP 2 — Normalise all platform fields into unified schema (Zapier Code — JavaScript):
+const source = asana_task_id ? "Asana" : trello_card_id ? "Trello" : monday_item_id ? "Monday" : "ClickUp";
+const task_id_raw = asana_task_id || trello_card_id || monday_item_id || clickup_task_id;
+const task_id = source.substring(0,2).toUpperCase() + "-" + task_id_raw.toString().slice(-8);
+const task_title = (asana_name || trello_name || monday_name || clickup_name || "Untitled Task").trim();
+const description = (asana_notes || trello_desc || monday_text_col || clickup_description || "").trim();
+const created_at = asana_created_at || trello_date_last_activity || monday_created_at || (parseInt(clickup_date_created) ? new Date(parseInt(clickup_date_created)).toISOString() : new Date().toISOString());
+
+// Due date normalisation
+let deadline = "";
+if (asana_due_on) deadline = asana_due_on;
+else if (trello_due) deadline = trello_due;
+else if (monday_date_col) deadline = monday_date_col;
+else if (clickup_due_date) deadline = new Date(parseInt(clickup_due_date)).toISOString().split("T")[0];
+
+// Estimated hours
+let estimated_hours = 0;
+if (clickup_time_estimate) estimated_hours = parseInt(clickup_time_estimate) / 3600000; // ms to hours
+else {
+  // Try to extract from description using regex: "est: Xh" or "~X hours" or "X hrs"
+  const match = description.match(/(?:est(?:imate)?[:\s]+|~|approx\.?\s*)(\d+(?:\.\d+)?)\s*h(?:ours?|rs?)?/i);
+  if (match) estimated_hours = parseFloat(match[1]);
+  else estimated_hours = 2; // default 2-hour estimate if not specified
+}
+
+// Raw priority signal from platform
+let raw_priority = "";
+if (asana_custom_field_priority) raw_priority = asana_custom_field_priority;
+else if (trello_labels) raw_priority = JSON.parse(trello_labels || "[]").find(l => ["red","orange","yellow"].includes(l.color))?.name || "normal";
+else if (monday_priority_col) raw_priority = monday_priority_col;
+else if (clickup_priority_priority) raw_priority = clickup_priority_priority;
+
+return { source, task_id, task_title, description, created_at, deadline, estimated_hours, raw_priority,
+  asana_task_id: asana_task_id || "", trello_card_id: trello_card_id || "",
+  monday_item_id: monday_item_id || "", clickup_task_id: clickup_task_id || "" };
+
+ZAP 1 · STEP 3 — Extract required skills from task content (Zapier Code — JavaScript):
+Parse the task title and description for skill keywords using a predefined skill vocabulary:
+const skill_vocabulary = {
+  // Engineering
+  "python": "Python", "javascript": "JavaScript", "js": "JavaScript", "react": "React",
+  "node": "Node.js", "sql": "SQL", "api": "API Development", "backend": "Backend",
+  "frontend": "Frontend", "devops": "DevOps", "docker": "Docker", "aws": "AWS",
+  // Design
+  "figma": "Figma", "ux": "UX Design", "ui": "UI Design", "design": "Design",
+  "illustration": "Illustration", "video": "Video Editing", "animation": "Animation",
+  // Marketing
+  "copywriting": "Copywriting", "seo": "SEO", "content": "Content Writing",
+  "email": "Email Marketing", "ads": "Paid Ads", "social": "Social Media",
+  // Data & Analytics
+  "analytics": "Data Analysis", "data": "Data Analysis", "excel": "Excel",
+  "tableau": "Tableau", "looker": "Looker", "reporting": "Reporting",
+  // Operations
+  "project management": "Project Management", "compliance": "Compliance",
+  "legal": "Legal Review", "finance": "Finance", "accounting": "Accounting",
+  "customer support": "Customer Support", "research": "Research"
+};
+const text = (task_title + " " + description).toLowerCase();
+const detected_skills = [];
+Object.entries(skill_vocabulary).forEach(([keyword, skill]) => {
+  if (text.includes(keyword) && !detected_skills.includes(skill)) detected_skills.push(skill);
+});
+// Also parse explicit skill tags from platform labels/tags
+const platform_tags = JSON.parse(asana_tags_json || trello_labels_json || clickup_tags_json || "[]");
+platform_tags.forEach(tag => {
+  const tag_name = (tag.name || tag || "").trim();
+  if (tag_name && !detected_skills.includes(tag_name)) detected_skills.push(tag_name);
+});
+const required_skills = detected_skills.join(",") || "General";
+return { required_skills, skill_count: detected_skills.length };
+
+ZAP 1 · STEP 4 — Calculate initial priority score (Zapier Code — JavaScript):
+let priority_score = 0;
+const reasons = [];
+
+// A. Platform priority signal (max 30 pts)
+const p = (raw_priority || "").toLowerCase();
+if (["urgent","critical","highest","p0","blocker"].some(k => p.includes(k))) { priority_score += 30; reasons.push("Platform priority: critical"); }
+else if (["high","p1","important"].some(k => p.includes(k))) { priority_score += 20; reasons.push("Platform priority: high"); }
+else if (["medium","normal","p2"].some(k => p.includes(k))) { priority_score += 10; reasons.push("Platform priority: medium"); }
+else { priority_score += 5; reasons.push("Platform priority: low/unset"); }
+
+// B. Deadline urgency (max 35 pts)
+if (deadline) {
+  const hoursUntilDeadline = (new Date(deadline) - new Date()) / 3600000;
+  if (hoursUntilDeadline <= 4) { priority_score += 35; reasons.push("Deadline < 4 hours"); }
+  else if (hoursUntilDeadline <= 24) { priority_score += 25; reasons.push("Deadline < 24 hours"); }
+  else if (hoursUntilDeadline <= 72) { priority_score += 15; reasons.push("Deadline < 3 days"); }
+  else if (hoursUntilDeadline <= 168) { priority_score += 8; reasons.push("Deadline < 1 week"); }
+  else { priority_score += 2; reasons.push("Deadline > 1 week"); }
+} else { priority_score += 5; reasons.push("No deadline set"); }
+
+// C. Task complexity via estimated hours (max 15 pts)
+const hrs = parseFloat(estimated_hours) || 2;
+if (hrs >= 8) { priority_score += 15; reasons.push("Large task: " + hrs + "h"); }
+else if (hrs >= 4) { priority_score += 10; reasons.push("Medium task: " + hrs + "h"); }
+else { priority_score += 5; reasons.push("Small task: " + hrs + "h"); }
+
+// D. Skill specificity (max 10 pts)
+const sc = parseInt(skill_count) || 0;
+if (sc >= 3) { priority_score += 10; reasons.push("Multi-skill task"); }
+else if (sc >= 1) { priority_score += 5; reasons.push("Single-skill task"); }
+
+// E. Source platform bonus (max 10 pts)
+// Monday.com items with Critical status get a boost
+if (source === "Monday" && monday_status_col === "Critical") { priority_score += 10; reasons.push("Monday critical status"); }
+
+priority_score = Math.min(100, priority_score);
+return { priority_score, priority_score_reason: reasons.join(" | ") };
+
+ZAP 1 · STEP 5 — Write to Google Sheets Task Master Log and trigger Zap 2:
+- Google Sheets "Create Row" in "Task Master Log":
+  Task ID = task_id, Source Platform = source, Task Title = task_title, Description = description (first 500 chars), Priority Score = priority_score, Required Skills = required_skills, Estimated Hours = estimated_hours, Deadline = deadline, Status = "Unassigned", Asana Task ID = asana_task_id, Trello Card ID = trello_card_id, Monday Item ID = monday_item_id, ClickUp Task ID = clickup_task_id, Notes = priority_score_reason
+- Post to Slack #task-assignments: "New task queued: [task_title] | Platform: [source] | Priority: [priority_score]/100 | Skills: [required_skills] | Est: [estimated_hours]h | Deadline: [deadline or 'None set'] | Routing now..."
+
+===============================================================
+ZAP 2 — SKILL MATCHING & CANDIDATE SCORING
+Trigger: Google Sheets "New Row" in "Task Master Log" where Status = "Unassigned"
+===============================================================
+
+PURPOSE: Load the full team roster and skill matrix, identify all team members who have the required skills at the needed proficiency level, apply routing rule overrides, score each candidate on skill match quality, seniority fit, and workload balance, and write a ranked shortlist of candidates to the Capacity Tracker to trigger Zap 3.
+
+ZAP 2 · STEP 1 — Load task data from trigger row:
+Extract: task_id, task_title, required_skills (split to array), estimated_hours, priority_score, deadline, source, asana_task_id, trello_card_id, monday_item_id, clickup_task_id
+
+ZAP 2 · STEP 2 — Load team roster (Google Sheets "Get Many Rows" from "Team Roster"):
+- Filter rows where On Leave = "N" (exclude members currently on leave)
+- Filter rows where Availability % > 0
+- Store full roster as array: [{member_id, name, email, slack_user_id, asana_user_id, trello_username, monday_user_id, clickup_user_id, skills, max_daily_hours, current_active_tasks, current_hours_committed, availability_pct, seniority_level, time_zone, working_hours_start, working_hours_end}]
+
+ZAP 2 · STEP 3 — Load skill matrix (Google Sheets "Get Many Rows" from "Skill Matrix"):
+Store as a nested object keyed by member_email:
+{ "alice@co.com": { "Python": 3, "Data Analysis": 2 }, "bob@co.com": { "React": 2, "JavaScript": 3 } }
+
+ZAP 2 · STEP 4 — Apply routing rule overrides (Google Sheets "Get Many Rows" from "Routing Rules"):
+Load all routing rules. Use a Zapier Code step to evaluate which rules apply to this task:
+const applicable_rules = [];
+if (priority_score >= 90) applicable_rules.push({ rule: "RR1", constraint: "seniority_min:Senior" });
+if (required_skills.includes("Compliance")) applicable_rules.push({ rule: "RR2", constraint: "certified_only:Compliance" });
+if (estimated_hours > 8) applicable_rules.push({ rule: "RR3", constraint: "seniority_min:Lead" });
+const deadline_hours = deadline ? (new Date(deadline) - new Date()) / 3600000 : 999;
+if (deadline_hours <= 4) applicable_rules.push({ rule: "RR4", constraint: "lowest_load_only" });
+return { applicable_rules_json: JSON.stringify(applicable_rules), deadline_hours };
+
+ZAP 2 · STEP 5 — Score every eligible team member (Zapier Code — JavaScript):
+const rules = JSON.parse(applicable_rules_json);
+const required = required_skills_array; // array from Step 1
+const skillMatrix = JSON.parse(skill_matrix_json); // from Step 3
+const roster = JSON.parse(team_roster_json); // from Step 2
+
+const candidates = roster.map(member => {
+  let candidate_score = 0;
+  const reasons = [];
+
+  // 1. Skill match score (max 40 pts)
+  const member_skills = skillMatrix[member.email] || {};
+  let skill_match_pts = 0;
+  let matched_skills = 0;
+  required.forEach(skill => {
+    const proficiency = member_skills[skill] || 0;
+    if (proficiency === 3) { skill_match_pts += 15; matched_skills++; reasons.push(skill + ":Expert"); }
+    else if (proficiency === 2) { skill_match_pts += 10; matched_skills++; reasons.push(skill + ":Competent"); }
+    else if (proficiency === 1) { skill_match_pts += 4; matched_skills++; reasons.push(skill + ":Basic"); }
+  });
+  const skill_coverage = required.length > 0 ? matched_skills / required.length : 1;
+  if (skill_coverage < 0.5) return null; // less than 50% skill coverage — exclude candidate
+  candidate_score += Math.min(40, skill_match_pts);
+
+  // 2. Capacity score (max 30 pts) — more available = higher score
+  const available_hours = parseFloat(member.max_daily_hours) - parseFloat(member.current_hours_committed);
+  const capacity_pct = available_hours / parseFloat(member.max_daily_hours);
+  if (capacity_pct >= 0.7) { candidate_score += 30; reasons.push("High capacity: " + Math.round(capacity_pct*100) + "%"); }
+  else if (capacity_pct >= 0.4) { candidate_score += 20; reasons.push("Medium capacity: " + Math.round(capacity_pct*100) + "%"); }
+  else if (capacity_pct >= 0.1) { candidate_score += 8; reasons.push("Low capacity: " + Math.round(capacity_pct*100) + "%"); }
+  else { candidate_score += 0; reasons.push("Nearly full"); }
+
+  // 3. Seniority appropriateness (max 15 pts)
+  const seniority_map = { "Junior": 1, "Mid": 2, "Senior": 3, "Lead": 4 };
+  const seniority_rank = seniority_map[member.seniority_level] || 2;
+  const priority_needs_senior = priority_score >= 70;
+  if (priority_needs_senior && seniority_rank >= 3) { candidate_score += 15; reasons.push("Senior match for high priority"); }
+  else if (!priority_needs_senior && seniority_rank <= 2) { candidate_score += 15; reasons.push("Junior/Mid appropriate for standard task"); }
+  else if (seniority_rank >= 2) { candidate_score += 8; reasons.push("Adequate seniority"); }
+
+  // 4. Time zone working hours check (max 10 pts)
+  // Check if current UTC time falls within member's working hours
+  const now_utc_hour = new Date().getUTCHours();
+  const tz_offset = parseInt(member.time_zone) || 0; // store as UTC offset integer e.g. -5 for EST
+  const member_local_hour = (now_utc_hour + tz_offset + 24) % 24;
+  const work_start = parseInt(member.working_hours_start) || 9;
+  const work_end = parseInt(member.working_hours_end) || 18;
+  if (member_local_hour >= work_start && member_local_hour < work_end) { candidate_score += 10; reasons.push("Currently in working hours"); }
+  else { candidate_score += 2; reasons.push("Outside working hours"); }
+
+  // 5. Apply routing rule constraints (eliminate non-qualifying candidates)
+  for (const rule of rules) {
+    if (rule.constraint === "seniority_min:Senior" && seniority_rank < 3) return null;
+    if (rule.constraint === "seniority_min:Lead" && seniority_rank < 4) return null;
+    if (rule.constraint === "lowest_load_only") {
+      // Will be handled in Zap 3 — just flag
+    }
+    if (rule.constraint.startsWith("certified_only:")) {
+      const cert_skill = rule.constraint.split(":")[1];
+      // Check if member has certified = "Y" for this skill in skill matrix
+      // Simplified: check if skill_match_pts > 0 and proficiency = 3
+      if (!member_skills[cert_skill] || member_skills[cert_skill] < 3) return null;
+    }
+  }
+
+  return {
+    email: member.email, name: member.name, slack_user_id: member.slack_user_id,
+    asana_user_id: member.asana_user_id, trello_username: member.trello_username,
+    monday_user_id: member.monday_user_id, clickup_user_id: member.clickup_user_id,
+    seniority_level: member.seniority_level, manager_slack_id: member.manager_slack_id,
+    current_hours_committed: parseFloat(member.current_hours_committed),
+    available_hours, capacity_pct, candidate_score, reasons: reasons.join(" | "),
+    skill_coverage: Math.round(skill_coverage * 100)
+  };
+}).filter(Boolean) // remove null (excluded) candidates
+  .sort((a, b) => b.candidate_score - a.candidate_score); // rank by score descending
+
+if (candidates.length === 0) {
+  return { no_candidates: true, candidates_json: "[]", top_candidate_json: "{}" };
+}
+return {
+  no_candidates: false,
+  candidates_json: JSON.stringify(candidates),
+  top_candidate_json: JSON.stringify(candidates[0]),
+  runner_up_json: JSON.stringify(candidates[1] || {}),
+  total_candidates: candidates.length
+};
+
+ZAP 2 · STEP 6 — Handle no-match scenario:
+- Zapier Filter: if no_candidates = true → post to Slack #task-assignments: "NO MATCH: Task [task_id] — [task_title] (Priority: [priority_score], Skills: [required_skills]) has no eligible team member. Required skills may not exist in team or all qualified members are at capacity. Manager review needed." → DM to ops manager Slack ID → Google Sheets "Update Row" Status = "Unassigned — No Match" → stop Zap
+
+ZAP 2 · STEP 7 — Write candidate shortlist to Assignment History and pass to Zap 3:
+- Google Sheets "Create Row" in "Assignment History": Timestamp = today, Task ID = task_id, Task Title = task_title, Priority Score = priority_score, Required Skills = required_skills, Assigned To = "[pending]", Score Reason = top candidate reasons, Alternatives Considered = runner-up name, Platform = source
+- Google Sheets "Update Row" in "Task Master Log" (find by Task ID = task_id): Status = "Candidate Selected", Notes = append "Top candidate: [top candidate name] ([top candidate score]). Runner-up: [runner-up name]."
+
+===============================================================
+ZAP 3 — CAPACITY VALIDATION & FINAL ASSIGNMENT DECISION
+Trigger: Google Sheets "Row Updated" in "Task Master Log" where Status changes to "Candidate Selected"
+===============================================================
+
+PURPOSE: Validate that the top candidate still has available capacity at the moment of assignment (guarding against race conditions from concurrent task assignments), apply the lowest_load_only override if applicable, finalise the assignment decision, update the Capacity Tracker, and hand off to Zap 4 by setting Status = "Assigned".
+
+ZAP 3 · STEP 1 — Re-read current capacity from Capacity Tracker (real-time guard):
+- Google Sheets "Get Many Rows" from "Capacity Tracker" filtered to Date = today
+- Look up the top candidate's row by email
+- Re-calculate available_hours = max_daily_hours - hours_committed (live value, not from Zap 2 which may be stale)
+- Zapier Filter: if available_hours < estimated_hours → top candidate no longer has capacity; fall back to runner-up:
+  - Repeat capacity check for runner-up
+  - If runner-up also lacks capacity → post to Slack #task-assignments: "Capacity conflict on task [task_id] — both top candidates now at capacity. Re-running assignment..." → update Task Master Log Status = "Unassigned" → stop Zap (Zap 2 will re-trigger on status reset)
+
+ZAP 3 · STEP 2 — Apply lowest_load_only rule if applicable (Zapier Code):
+If applicable_rules contains "lowest_load_only" (deadline <= 4 hours):
+  // Ignore candidate score ranking — pick the candidate with the most available_hours right now
+  const candidates = JSON.parse(candidates_json);
+  const lowest_load = candidates.sort((a,b) => b.available_hours - a.available_hours)[0];
+  return { final_assignee_json: JSON.stringify(lowest_load), assignment_method: "Urgency Override — Lowest Load" };
+Else:
+  return { final_assignee_json: top_candidate_json, assignment_method: "Auto — Skill+Capacity Score" };
+
+ZAP 3 · STEP 3 — Reserve capacity in Capacity Tracker (Google Sheets Update):
+- Google Sheets "Find and Update Row" in "Capacity Tracker" where Date = today AND Member Email = final_assignee_email:
+  Hours Committed += estimated_hours (add to existing value)
+  Active Task Count += 1
+  Available Hours -= estimated_hours
+  Capacity % Used = (new hours_committed / max_daily_hours) * 100
+  Overloaded = Capacity % Used >= 90 ? "Y" : "N"
+- If no row exists for this member today: Google Sheets "Create Row" with today's date and the calculated values
+
+ZAP 3 · STEP 4 — Update Team Roster with new load:
+- Google Sheets "Find and Update Row" in "Team Roster" where Email = final_assignee_email:
+  Current Active Tasks += 1
+  Current Hours Committed += estimated_hours
+  Availability % = ((max_daily_hours - new_hours_committed) / max_daily_hours) * 100
+
+ZAP 3 · STEP 5 — Finalise assignment in Task Master Log:
+- Google Sheets "Update Row" in "Task Master Log" (find by Task ID):
+  Assigned To = final_assignee_name
+  Assignee Email = final_assignee_email
+  Assignee Slack ID = final_assignee_slack_id
+  Assignment Method = assignment_method
+  Assigned At = today ISO timestamp
+  Status = "Assigned"
+- Also update Assignment History row: Assigned To = final_assignee_name, Capacity % at Assignment = capacity_pct, Hours Committed = estimated_hours
+
+===============================================================
+ZAP 4 — CROSS-PLATFORM ASSIGNMENT & NOTIFICATION
+Trigger: Google Sheets "Row Updated" in "Task Master Log" where Status changes to "Assigned"
+===============================================================
+
+PURPOSE: Write the assignment decision back to the source platform (Asana, Trello, Monday, or ClickUp), replicate the task to the other three platforms for full visibility if required, and send a comprehensive Slack DM to the assignee with full task context, deadline, and relevant links.
+
+ZAP 4 · STEP 1 — Retrieve full assignment data from Task Master Log:
+From trigger row: task_id, source, task_title, description, priority_score, required_skills, estimated_hours, deadline, assigned_to, assignee_email, assignee_slack_id, assignment_method, asana_task_id, trello_card_id, monday_item_id, clickup_task_id, notes
+
+ZAP 4 · STEP 2 — Load assignee platform IDs (Google Sheets "Team Roster" lookup):
+- Google Sheets "Lookup Row" where Email = assignee_email
+- Extract: asana_user_id, trello_username, monday_user_id, clickup_user_id, manager_email, manager_slack_id, seniority_level, time_zone
+
+ZAP 4 · STEP 3 — Assign task on source platform (Zapier Paths by source):
+
+Path A — source = "Asana":
+  - Asana "Update Task" using asana_task_id: set assignee = asana_user_id, due_on = deadline (if not set), add custom field for priority = priority_score
+  - Asana "Add Comment to Task": "Auto-assigned to [assigned_to] by Task Assignment Engine. Priority score: [priority_score]/100. Skills matched: [required_skills]. Estimated: [estimated_hours]h. Assignment method: [assignment_method]."
+  - Asana "Add Follower": add manager's Asana user ID as follower for Critical tasks (priority_score >= 90)
+
+Path B — source = "Trello":
+  - Trello "Add Member to Card" using trello_card_id: member = trello_username
+  - Trello "Update Card": set due = deadline (if not set)
+  - Trello "Move Card to List": move to "In Progress" list (store In Progress list ID as constant per board)
+  - Trello "Add Comment to Card" (via Trello HTTP API if Zapier action unavailable): same auto-assignment note as Asana
+
+Path C — source = "Monday.com":
+  - Monday.com "Change Item Column Value": item = monday_item_id, board = board_id, column = "person" (People column), value = monday_user_id
+  - Monday.com "Change Item Column Value": column = "status", value = "In Progress"
+  - Monday.com "Change Item Column Value" for priority column = priority_score (if numeric column exists)
+
+Path D — source = "ClickUp":
+  - ClickUp "Assign Task" using clickup_task_id: assignee = clickup_user_id
+  - ClickUp "Update Task": set due_date = deadline (convert to milliseconds timestamp), priority = priority_score >= 90 ? 1 (urgent) : priority_score >= 70 ? 2 (high) : priority_score >= 40 ? 3 (normal) : 4 (low)
+
+ZAP 4 · STEP 4 — Mirror task to other platforms (optional cross-platform visibility):
+Note: Only activate this step if your team uses multiple platforms simultaneously and needs cross-platform visibility. If each team member uses only one platform, skip this step.
+
+For high-priority tasks (priority_score >= 75) only — create mirror tasks on non-source platforms:
+  If source != "Asana" AND team uses Asana: Asana "Create Task" in a designated "Cross-Platform Sync" project: name = "[source] | [task_title]", notes = "Mirrored from [source]. Original ID: [task_id]. Assigned to: [assigned_to]. Priority: [priority_score]/100.", assignee = asana_user_id, due_on = deadline
+  If source != "ClickUp" AND team uses ClickUp: ClickUp "Create Task" in sync list: same mirroring pattern
+  (Trello and Monday mirror creation follows same pattern — adapt for Trello "Create Card" and Monday "Create Item")
+
+ZAP 4 · STEP 5 — Send comprehensive Slack DM to assignee:
+- Slack "Send Direct Message" to assignee_slack_id:
+  "You've been assigned a new task
+  ─────────────────────────────
+  Task: [task_title]
+  Platform: [source] | Task ID: [task_id]
+  Priority: [priority_score]/100 [priority_score >= 90 ? '— CRITICAL' : priority_score >= 70 ? '— High' : priority_score >= 40 ? '— Medium' : '— Low']
+  Skills required: [required_skills]
+  Estimated time: [estimated_hours]h
+  Deadline: [deadline or 'Not set']
+  ─────────────────────────────
+  Description: [description first 300 chars]
+  ─────────────────────────────
+  Assignment method: [assignment_method]
+  [priority_score >= 90 ? 'This is a CRITICAL task. Please acknowledge receipt by replying to this message.' : 'Please update the task status when you begin working on it.']
+  Direct link: [platform-specific task URL — construct from task ID]"
+
+ZAP 4 · STEP 6 — Post assignment confirmation to #task-assignments channel:
+- Slack Post to #task-assignments:
+  "Task assigned: [task_title] → [assigned_to] | Platform: [source] | Priority: [priority_score]/100 | Est: [estimated_hours]h | Deadline: [deadline or 'None'] | Method: [assignment_method] | Skills: [required_skills]"
+
+ZAP 4 · STEP 7 — Alert manager for critical priority tasks:
+- Zapier Filter: only proceed if priority_score >= 90
+- Slack DM to manager_slack_id: "Critical task assigned: [task_title] → [assigned_to]. Priority: [priority_score]/100. Deadline: [deadline]. Platform: [source]. Task ID: [task_id]. Please monitor progress."
+
+===============================================================
+ZAP 5 — OVERLOAD DETECTION & AUTOMATIC REASSIGNMENT
+Trigger: Schedule — runs every 4 hours on weekdays (8AM, 12PM, 4PM)
+===============================================================
+
+PURPOSE: Scan all team members' current capacity in the Capacity Tracker, detect any who are overloaded (>90% capacity or >120% hours committed), identify their lowest-priority assigned tasks, trigger reassignment to the next most suitable available team member, update all affected platforms, and alert the team.
+
+ZAP 5 · STEP 1 — Load today's capacity snapshot (Google Sheets "Get Many Rows" from "Capacity Tracker"):
+- Filter rows where Date = today AND Overloaded = "Y"
+- If no overloaded members found → stop Zap gracefully (post brief status to #task-assignments: "Capacity check [time]: all team members within capacity. No reassignments needed.")
+
+ZAP 5 · STEP 2 — For each overloaded member, find their lowest-priority active task (Zapier Looping):
+For each overloaded member:
+  - Google Sheets "Search Rows" in "Task Master Log" where Assignee Email = overloaded_member_email AND Status = "Assigned"
+  - Sort by Priority Score ascending — lowest priority task is the best candidate for reassignment
+  - Take the lowest-priority task that is not already started (Status = "Assigned", not "In Progress")
+  - Store: task_to_reassign_id, task_to_reassign_title, task_to_reassign_priority, task_to_reassign_skills, task_to_reassign_hours, task_to_reassign_deadline
+
+ZAP 5 · STEP 3 — Find replacement assignee (re-run skill + capacity match):
+- Load Team Roster excluding overloaded_member_email and any other overloaded members (On Leave = N, Overloaded = N)
+- Load Skill Matrix
+- Run the same scoring algorithm from Zap 2 Step 5 on the task_to_reassign data
+- Select the top-scoring eligible replacement
+- If no replacement found: post to Slack #team-overload: "Overload on [overloaded_member_name] — task [task_to_reassign_title] cannot be reassigned (no eligible member available). Manager review required." → DM manager → skip reassignment for this task
+
+ZAP 5 · STEP 4 — Execute reassignment (Zapier Paths by source platform):
+- Read source platform from Task Master Log row for task_to_reassign_id
+- Execute same platform-specific assignment actions as Zap 4 Step 3 but for the replacement assignee:
+  - Asana: update assignee on task
+  - Trello: remove overloaded member, add replacement member
+  - Monday: update person column
+  - ClickUp: remove overloaded assignee, assign replacement
+
+ZAP 5 · STEP 5 — Update capacity for both members:
+- Google Sheets "Update Row" in "Capacity Tracker" for overloaded_member:
+  Hours Committed -= task_to_reassign_hours
+  Active Task Count -= 1
+  Capacity % Used recalculate
+  Overloaded = recalculate (may now be "N")
+- Google Sheets "Update Row" in "Capacity Tracker" for replacement_member:
+  Hours Committed += task_to_reassign_hours
+  Active Task Count += 1
+  Capacity % Used recalculate
+  Overloaded = recalculate
+- Google Sheets "Update Row" in "Team Roster" for both members: update Current Hours Committed and Active Task Count
+
+ZAP 5 · STEP 6 — Update Task Master Log with reassignment data:
+- Google Sheets "Update Row" in "Task Master Log" (find by task_to_reassign_id):
+  Assigned To = replacement_name
+  Assignee Email = replacement_email
+  Assignee Slack ID = replacement_slack_id
+  Assignment Method = "Reassigned — Overload"
+  Previous Assignee = overloaded_member_name
+  Reassignment Count += 1
+  Reassignment Reason = "[overloaded_member_name] at [overloaded_capacity]% capacity"
+  Status = "Assigned" (reset to trigger Zap 4 notification to new assignee)
+
+ZAP 5 · STEP 7 — Notify all affected parties:
+- Slack DM to replacement assignee_slack_id: "A task has been reassigned to you from [overloaded_member_name] due to capacity constraints. Task: [task_to_reassign_title] | Priority: [task_to_reassign_priority]/100 | Est: [task_to_reassign_hours]h | Deadline: [task_to_reassign_deadline]. Full details will follow in a separate message."
+- Slack DM to overloaded_member_slack_id: "To help manage your workload, [task_to_reassign_title] (Priority: [task_to_reassign_priority]/100) has been reassigned to [replacement_name]. Your remaining tasks are unaffected."
+- Post to Slack #team-overload: "Reassignment: [task_to_reassign_title] moved from [overloaded_member_name] (at [overloaded_capacity]% capacity) → [replacement_name]. Priority: [task_to_reassign_priority]/100."
+- Slack DM to overloaded_member's manager_slack_id: "[overloaded_member_name] is at [overloaded_capacity]% capacity. One task auto-reassigned. You may want to check their workload distribution for the rest of the week."
+
+===============================================================
+ZAP 6 — WEEKLY TEAM THROUGHPUT DIGEST
+Trigger: Schedule — every Monday at 7:00 AM
+===============================================================
+
+PURPOSE: Read the previous week's task assignment and completion data from the Task Master Log and Assignment History, calculate team-level and individual throughput KPIs, identify top performers, flag persistent overload patterns, and deliver a structured digest to team leadership via Slack and Gmail.
+
+ZAP 6 · STEP 1 — Read last week's data from Google Sheets:
+- Google Sheets "Get Many Rows" from "Task Master Log" where Assigned At >= 7 days ago
+- Google Sheets "Get Many Rows" from "Assignment History" where Timestamp >= 7 days ago
+- Google Sheets "Get Many Rows" from "Capacity Tracker" where Date >= 7 days ago
+
+ZAP 6 · STEP 2 — Calculate team throughput KPIs (Zapier Code — JavaScript):
+const tasks = JSON.parse(task_log_json);
+const history = JSON.parse(history_json);
+const capacity = JSON.parse(capacity_json);
+
+const total_tasks = tasks.length;
+const auto_assigned = tasks.filter(t => t.fields["Assignment Method"] && t.fields["Assignment Method"].includes("Auto")).length;
+const manually_assigned = tasks.filter(t => t.fields["Assignment Method"] === "Manual").length;
+const reassigned = tasks.filter(t => parseInt(t.fields["Reassignment Count"]) > 0).length;
+const completed = tasks.filter(t => t.fields["Status"] === "Complete").length;
+const completion_rate = total_tasks > 0 ? Math.round(completed / total_tasks * 100) : 0;
+const avg_priority = total_tasks > 0 ? Math.round(tasks.reduce((s,t) => s + parseFloat(t.fields["Priority Score"]||0),0) / total_tasks) : 0;
+
+// Average time to assign (from created to Assigned At)
+const assign_times = tasks.filter(t => t.fields["Assigned At"]).map(t => {
+  const created = new Date(t.fields["Task ID"]?.split("-")?.[2] || t.fields["Assigned At"]);
+  const assigned = new Date(t.fields["Assigned At"]);
+  return (assigned - created) / 60000; // minutes
+}).filter(n => n >= 0 && n < 10000);
+const avg_assign_time_mins = assign_times.length > 0 ? Math.round(assign_times.reduce((a,b)=>a+b,0)/assign_times.length) : 0;
+
+// Per-member stats
+const by_member = {};
+tasks.forEach(t => {
+  const m = t.fields["Assigned To"] || "Unassigned";
+  if (!by_member[m]) by_member[m] = { total: 0, completed: 0, reassigned: 0, total_hours: 0 };
+  by_member[m].total++;
+  if (t.fields["Status"] === "Complete") by_member[m].completed++;
+  if (parseInt(t.fields["Reassignment Count"]) > 0) by_member[m].reassigned++;
+  by_member[m].total_hours += parseFloat(t.fields["Estimated Hours"]||0);
+});
+const top_performer = Object.entries(by_member).sort((a,b)=>b[1].completed-a[1].completed)[0];
+
+// Overload events this week
+const overload_events = capacity.filter(r => r.fields["Overloaded"] === "Y").length;
+const overloaded_members = [...new Set(capacity.filter(r => r.fields["Overloaded"] === "Y").map(r => r.fields["Member Email"]))];
+
+// Platform breakdown
+const by_platform = {};
+tasks.forEach(t => { const p = t.fields["Source Platform"]||"Unknown"; by_platform[p]=(by_platform[p]||0)+1; });
+
+// Skill demand — most requested skills this week
+const skill_demand = {};
+tasks.forEach(t => { (t.fields["Required Skills"]||"").split(",").forEach(s => { const sk=s.trim(); if(sk) skill_demand[sk]=(skill_demand[sk]||0)+1; }); });
+const top_skills = Object.entries(skill_demand).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([k,v])=>k+"("+v+")").join(", ");
+
+return {
+  total_tasks, auto_assigned, manually_assigned, reassigned, completed, completion_rate,
+  avg_priority, avg_assign_time_mins, top_performer_name: top_performer?.[0] || "N/A",
+  top_performer_completed: top_performer?.[1]?.completed || 0,
+  overload_events, overloaded_members_count: overloaded_members.length,
+  platform_breakdown: Object.entries(by_platform).map(([k,v])=>k+": "+v).join(" | "),
+  top_skills_demanded: top_skills,
+  member_stats_json: JSON.stringify(by_member)
+};
+
+ZAP 6 · STEP 3 — Update Weekly Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Weekly Digest Summary":
+  Week Of = last Monday date, Total Tasks = total_tasks, Auto-Assigned = auto_assigned, Manually Assigned = manually_assigned, Reassigned = reassigned, Avg Priority Score = avg_priority, Avg Hours to Assign = avg_assign_time_mins + " mins", Top Assignee = top_performer_name, Overload Events = overload_events, Completion Rate % = completion_rate
+
+ZAP 6 · STEP 4 — Post weekly digest to Slack #task-digest:
+- Post structured message:
+  "WEEKLY TASK ASSIGNMENT REPORT — [Week of date]
+  ─────────────────────────────
+  Total tasks: [total_tasks] | Auto-assigned: [auto_assigned] | Reassigned: [reassigned]
+  Completion rate: [completion_rate]% | Avg priority: [avg_priority]/100
+  Avg time to assign: [avg_assign_time_mins] minutes
+  ─────────────────────────────
+  By platform: [platform_breakdown]
+  Top skills in demand: [top_skills_demanded]
+  ─────────────────────────────
+  Top performer: [top_performer_name] ([top_performer_completed] tasks completed)
+  Overload events: [overload_events] | Members overloaded at least once: [overloaded_members_count]
+  ─────────────────────────────
+  View full log: [google_sheets_url]"
+
+ZAP 6 · STEP 5 — Send Gmail digest to team leadership:
+- Gmail "Send Email" to manager email (store as constant):
+  Subject: "Weekly Task Assignment Report — [Week of date]"
+  Body: full digest with all metrics, per-member breakdown (from member_stats_json), top skills demanded this week, overload patterns, and a direct link to the Task Master Log Google Sheet
+
+===============================================================
+GLOBAL ERROR HANDLING (all six Zaps):
+===============================================================
+- After every Google Sheets "Update Row" or "Create Row" action, use a Zapier Filter to confirm the operation succeeded (non-empty row number returned); if empty → log to a "Task Errors" tab in "Task Assignment Engine" (Timestamp | Zap Name | Task ID | Step Failed | Error Message) and post to Slack #task-assignments; continue without stopping other platform updates
+- After every Asana, Trello, Monday.com, or ClickUp update action, confirm a valid record ID was returned; if empty → log the error, continue with other platform updates, and flag the platform failure in the Task Master Log Notes column; do not stop the Zap
+- If Slack DM fails (invalid Slack user ID) → fall back to posting in #task-assignments with the member's name and email as identifiers; never stop the Zap on a Slack failure
+- If Google Sheets "Search Rows" or "Lookup Row" returns no match (e.g. member not in Team Roster) → log to Task Errors tab; post to #task-assignments: "Team Roster missing entry for [email] — task [task_id] cannot be routed until roster is updated. Manual assignment required." → update Task Master Log Status = "Unassigned — Roster Gap" → stop Zap for this task
+- For Zap 3 capacity race condition: if the Google Sheets update to reserve capacity returns a value that already exceeds max_daily_hours after adding estimated_hours → do not commit the reservation; fall back to the runner-up candidate immediately without re-triggering Zap 2
+- All six Zaps must have Zapier's built-in error notification emails enabled and directed to the automation owner
+- For all scheduled Zaps (Zap 5, Zap 6): add a startup Filter confirming Team Roster has at least one active member (On Leave = "N") before running; if roster is empty → send Slack alert to #task-assignments and stop
+- Cap all Zapier Looping steps at 20 iterations per run to avoid execution timeouts — if more items need processing, the next scheduled run (Zap 5) or the next new task event (Zap 1) will catch the remainder
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Delivery Updates
+
+Zapier Prompt
+Build a delivery updates automation called "Delivery Updates" that triggers the moment a Shopify order is fulfilled, registers the shipment with AfterShip for real-time carrier tracking, fires personalised multi-channel notifications via Twilio SMS and Gmail at every key delivery milestone (shipment created, in transit, out for delivery, delivered), detects and handles delivery exceptions and delays with customer-facing apology messages and internal Slack escalations, deduplicates all notifications to prevent repeat sends, and delivers a daily operations digest to the fulfilment team — reducing inbound support queries by proactively keeping customers informed at every step.
+
+ZAPIER APPS TO USE:
+- Shopify (new fulfilled order trigger, get order, update order, create order note, get product)
+- AfterShip (add tracking, get tracking, list trackings — via AfterShip API through Zapier HTTP steps or native AfterShip Zapier integration if available)
+- Twilio (send SMS message)
+- Gmail (send email, apply label, search messages)
+- Slack (post to #delivery-ops, post to #delivery-exceptions, DM to ops manager)
+- Google Sheets (shipment master log, notification suppression list, carrier SLA table, exception escalation log, daily digest summary, customer preference table)
+
+BUILD AS SIX SEPARATE ZAPS. Google Sheets is the coordination and deduplication layer. AfterShip webhook events drive Zaps 2–5 in real time.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Delivery Notifications Engine" with the following tabs:
+
+1. "Shipment Master Log" — one row per shipment, updated by all Zaps
+   Columns: Timestamp | Shopify Order ID | Order Number | Tracking Number | Carrier | Customer Name | Customer Email | Customer Phone | Ship-to Country | Ship-to Postal Code | Order Total | Currency | Items Summary | Estimated Delivery Date | Current Status | Last Status Update | Notification Stage (Shipment Created/In Transit/Out for Delivery/Delivered/Exception) | SMS Sent Stages (comma-separated) | Email Sent Stages (comma-separated) | Exception Type | Exception Count | Last Exception Date | Delivered At | Days to Deliver | AfterShip Tracking URL | Shopify Tracking URL | Notes
+
+2. "Notification Suppression List" — prevents duplicate sends
+   Columns: Tracking Number | Event Type | Sent At | Channel (SMS/Email) | Message Preview (first 100 chars)
+   Deduplication logic: before sending any notification, look up Tracking Number + Event Type + Channel — if a row exists from within the last 6 hours, suppress the send.
+
+3. "Carrier SLA Table" — expected delivery windows per carrier and service type
+   Columns: Carrier Name | Service Type | Domestic/International | Min Days | Max Days | On-Time % Benchmark | Exception Threshold Days | Notes
+   Example rows:
+   "UPS | Ground | Domestic | 1 | 5 | 95 | 7 | Flag if no delivery after 7 days"
+   "FedEx | Express | Domestic | 1 | 2 | 98 | 3 | Flag if no delivery after 3 days"
+   "USPS | Priority | Domestic | 1 | 3 | 92 | 5 | Flag if no delivery after 5 days"
+   "DHL | Express | International | 2 | 5 | 94 | 8 | Flag if no delivery after 8 days"
+
+4. "Exception Escalation Log" — append-only record of every exception event
+   Columns: Timestamp | Tracking Number | Order Number | Customer Email | Exception Type | Carrier | Days Delayed | Customer Notified (Y/N) | Ops Notified (Y/N) | Resolution Status | Resolution Date | Notes
+
+5. "Customer Preference Table" — opt-out and channel preferences
+   Columns: Customer Email | SMS Opt-In (Y/N) | Email Opt-In (Y/N) | Preferred Channel | Language | Notes
+   Default: both SMS and Email = "Y" for all customers unless explicitly set to "N"
+
+6. "Daily Digest Summary" — updated by Zap 6 each day
+   Columns: Date | Total Active Shipments | Shipped Today | In Transit | Out for Delivery | Delivered Today | Exceptions Active | Avg Days to Deliver | On-Time Rate % | SMS Sent | Emails Sent | Suppressed (Dedup) | Notes
+
+===============================================================
+ZAP 1 — SHIPMENT CREATED NOTIFICATION
+Trigger: Shopify "New Fulfilled Order" — fires when an order's fulfilment status changes to "fulfilled"
+===============================================================
+
+PURPOSE: Capture every fulfilled Shopify order the moment it ships, register the tracking number with AfterShip for ongoing carrier monitoring, create the shipment master log record in Google Sheets, send the customer their shipment confirmation via both SMS (Twilio) and Gmail, and post internal confirmation to Slack.
+
+ZAP 1 · STEP 1 — Extract order and fulfilment data from Shopify trigger:
+From the Shopify "New Fulfilled Order" trigger extract:
+  order_id, order_number, email (customer_email), phone (customer_phone), first_name, last_name, total_price (order_total), currency, created_at (order_created_at), fulfillments (array — take first fulfilment object):
+    fulfilment_id, tracking_number, tracking_company (carrier), tracking_url (shopify_tracking_url), shipment_status, updated_at (fulfilled_at)
+  line_items (array): name, quantity, sku, price — build a human-readable items_summary string
+  shipping_address: name, address1, address2, city, province, zip (postal_code), country, country_code
+
+ZAP 1 · STEP 2 — Validate tracking number exists (Zapier Filter):
+- Zapier Filter: only proceed if tracking_number is non-empty
+- If tracking_number is empty → Shopify "Create Order Note": "Fulfilment created without tracking number — AfterShip registration pending. Manual tracking upload required." → post to Slack #delivery-ops: "Order #[order_number] fulfilled without tracking number. Manual action needed." → stop Zap
+
+ZAP 1 · STEP 3 — Normalise all fields (Zapier Code — JavaScript):
+const customer_name = (first_name + " " + last_name).trim() || shipping_name;
+const first_name_clean = first_name || customer_name.split(" ")[0] || "there";
+// Normalise phone: strip non-numeric, add country code if missing
+let phone_clean = (customer_phone || "").replace(/[^\d+]/g, "");
+if (phone_clean && !phone_clean.startsWith("+")) {
+  // Default to +1 (US) if no country code — adjust for your market
+  phone_clean = "+1" + phone_clean.replace(/^1/, "");
+}
+const has_phone = phone_clean.length >= 10;
+const carrier_clean = (tracking_company || "your carrier").trim();
+// Build items summary (max 3 items, then "+ N more")
+const items = JSON.parse(line_items_json || "[]");
+const items_preview = items.slice(0, 3).map(i => i.quantity + "x " + i.name).join(", ");
+const items_summary = items.length > 3 ? items_preview + " + " + (items.length - 3) + " more" : items_preview;
+// Build AfterShip tracking URL
+const aftership_tracking_url = "https://track.aftership.com/" + encodeURIComponent(tracking_number);
+// Generate unique event ID for deduplication
+const event_id = tracking_number + "|Shipment Created";
+const fulfilled_date = new Date(fulfilled_at || new Date()).toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric" });
+
+return {
+  customer_name, first_name_clean, phone_clean, has_phone, carrier_clean,
+  items_summary, aftership_tracking_url, event_id, fulfilled_date,
+  ship_country: country_code || "US", ship_postal: zip || ""
+};
+
+ZAP 1 · STEP 4 — Register tracking with AfterShip (Zapier HTTP POST):
+- HTTP POST to AfterShip Trackings API: https://api.aftership.com/v4/trackings
+- Headers: aftership-api-key: [your AfterShip API key], Content-Type: application/json
+- Body (JSON):
+  {
+    "tracking": {
+      "tracking_number": "[tracking_number]",
+      "slug": "[carrier slug — map carrier_clean to AfterShip slug using the table below]",
+      "title": "Order #[order_number] — [customer_name]",
+      "emails": ["[customer_email]"],
+      "smses": ["[phone_clean if has_phone]"],
+      "order_id": "[order_id]",
+      "order_id_path": "[shopify_tracking_url]",
+      "custom_fields": {
+        "order_number": "[order_number]",
+        "customer_name": "[customer_name]",
+        "items_summary": "[items_summary]"
+      }
+    }
+  }
+- Carrier slug mapping (use a Zapier Code step to convert carrier_clean to AfterShip slug):
+  const carrier_slugs = {
+    "UPS": "ups", "FedEx": "fedex", "USPS": "usps", "DHL": "dhl",
+    "Canada Post": "canada-post", "Royal Mail": "royal-mail",
+    "Australia Post": "australia-post", "LaserShip": "lasership",
+    "OnTrac": "ontrac", "Amazon Logistics": "amazon"
+  };
+  const aftership_slug = carrier_slugs[carrier_clean] || "usps"; // fallback
+  return { aftership_slug };
+- Use a Zapier Filter: if AfterShip response status != 201 AND != 200 (tracking already exists) → log error to Shipment Master Log Notes; continue Zap (still send customer notifications even if AfterShip registration fails)
+
+ZAP 1 · STEP 5 — Load carrier SLA (Google Sheets "Carrier SLA Table" lookup):
+- Google Sheets "Lookup Row" where Carrier Name = carrier_clean AND Domestic/International = (ship_country = "US" ? "Domestic" : "International")
+- Extract: min_days, max_days, exception_threshold_days
+- Calculate estimated_delivery_date: today + max_days (add only business days using a Code step)
+- Format as human-readable: "Estimated delivery: [day name], [month] [date]"
+
+ZAP 1 · STEP 6 — Deduplication check (Google Sheets "Notification Suppression List" lookup):
+- Google Sheets "Lookup Row" where Tracking Number = tracking_number AND Event Type = "Shipment Created" AND Channel = "SMS" AND Sent At >= (now - 6 hours)
+- If found → skip SMS send; mark as suppressed
+- Repeat lookup for Channel = "Email"
+- If both suppressed → skip to Step 9 (log only)
+
+ZAP 1 · STEP 7 — Check customer notification preferences (Google Sheets "Customer Preference Table" lookup):
+- Google Sheets "Lookup Row" where Customer Email = customer_email
+- Extract: sms_opt_in, email_opt_in
+- If no row found → default both to "Y"
+
+ZAP 1 · STEP 8 — Send SMS via Twilio (if has_phone = true AND sms_opt_in = "Y" AND not suppressed):
+- Twilio "Send SMS Message":
+  - To: phone_clean
+  - From: your Twilio phone number (stored as constant)
+  - Body: "Hi [first_name_clean]! Your order #[order_number] has shipped with [carrier_clean]. Track it here: [aftership_tracking_url] — Est. delivery: [estimated_delivery_date]. Reply STOP to opt out."
+  - Character limit: keep under 160 chars. If URL pushes over, shorten order details.
+- After send: Google Sheets "Create Row" in "Notification Suppression List":
+  Tracking Number = tracking_number, Event Type = "Shipment Created", Sent At = today, Channel = "SMS", Message Preview = first 100 chars of body
+
+ZAP 1 · STEP 9 — Send shipment confirmation email via Gmail (if email_opt_in = "Y" AND not suppressed):
+- Gmail "Send Email":
+  - To: customer_email
+  - Subject: "Your order #[order_number] is on its way! [carrier_clean] tracking inside"
+  - Body (plain text, personalised):
+    "Hi [first_name_clean],
+
+    Great news — your order is on its way!
+
+    Order: #[order_number] shipped on [fulfilled_date]
+    Items: [items_summary]
+    Carrier: [carrier_clean]
+    Tracking number: [tracking_number]
+    [estimated_delivery_date]
+
+    Track your delivery in real time:
+    [aftership_tracking_url]
+
+    You'll receive automatic updates at each step of the delivery journey. If you have any questions about your order, just reply to this email.
+
+    [Your Store Name]"
+  - Apply Gmail label: "Shipment Confirmation — [carrier_clean]"
+- After send: Google Sheets "Create Row" in Suppression List: Event Type = "Shipment Created", Channel = "Email"
+
+ZAP 1 · STEP 10 — Create Shipment Master Log record and Shopify note:
+- Google Sheets "Create Row" in "Shipment Master Log":
+  Timestamp = today, Shopify Order ID = order_id, Order Number = order_number, Tracking Number = tracking_number, Carrier = carrier_clean, Customer Name = customer_name, Customer Email = customer_email, Customer Phone = phone_clean, Ship-to Country = ship_country, Ship-to Postal Code = ship_postal, Order Total = order_total, Currency = currency, Items Summary = items_summary, Estimated Delivery Date = estimated_delivery_date, Current Status = "Shipment Created", Last Status Update = today, Notification Stage = "Shipment Created", SMS Sent Stages = has_phone && sms_opt_in = "Y" ? "Shipment Created" : "", Email Sent Stages = email_opt_in = "Y" ? "Shipment Created" : "", Exception Count = 0, AfterShip Tracking URL = aftership_tracking_url, Shopify Tracking URL = shopify_tracking_url
+- Shopify "Create Order Note": "Shipment notifications active. Tracking: [tracking_number] ([carrier_clean]). Customer notified via [channels sent]. AfterShip: [aftership_tracking_url]."
+- Post to Slack #delivery-ops: "Shipped: Order #[order_number] | [customer_name] | [carrier_clean] [tracking_number] | [items_summary] | Est: [estimated_delivery_date] | Notifications sent: [channels]"
+
+===============================================================
+ZAP 2 — IN-TRANSIT STATUS UPDATES
+Trigger: AfterShip webhook — tracking status changes to "InTransit" or checkpoint added while status = "InTransit"
+===============================================================
+
+PURPOSE: Fire a concise in-transit update to the customer when the carrier scans the package at a transit hub, confirming movement and providing the latest checkpoint location — reducing "where is my order?" enquiries mid-journey.
+
+TRIGGER: AfterShip Webhook (configure in AfterShip dashboard → Notifications → Webhooks → POST to Zapier Catch Hook URL)
+AfterShip will POST a JSON payload on every tracking status change. Extract from payload:
+  tracking.tracking_number, tracking.tag (status tag: "InTransit", "OutForDelivery", "Delivered", "Exception", "AttemptFail", "Expired"), tracking.slug (carrier slug), tracking.title (custom title set in Zap 1), tracking.order_id, tracking.custom_fields (order_number, customer_name, items_summary), tracking.checkpoints (array — most recent checkpoint object: message, location, country_name, city, state, zip, created_at), tracking.expected_delivery (estimated delivery date from carrier), tracking.delivery_time (transit days so far), tracking.tracking_account_number, tracking.smses (array), tracking.emails (array)
+
+ZAP 2 · STEP 1 — Filter: only process InTransit events (Zapier Filter):
+- Zapier Filter: only proceed if tracking.tag = "InTransit"
+- Use a second Zapier Filter: only proceed if this is NOT the first InTransit checkpoint (i.e., a meaningful scan, not just "label created"). Check: tracking.delivery_time >= 1 OR checkpoint.location is not empty OR checkpoint.message does not contain "label" OR "pre-shipment"
+
+ZAP 2 · STEP 2 — Retrieve customer data from Shipment Master Log:
+- Google Sheets "Lookup Row" in "Shipment Master Log" where Tracking Number = tracking_number
+- Extract: customer_email, customer_phone, first_name (split from Customer Name), customer_name, order_number, order_total, currency, items_summary, estimated_delivery_date, sms_sent_stages, email_sent_stages, aftership_tracking_url, exception_count
+- If no row found → log to Slack #delivery-exceptions: "AfterShip webhook received for unregistered tracking [tracking_number] — no Shipment Master Log entry found. Manual investigation needed." → stop Zap
+
+ZAP 2 · STEP 3 — Extract latest checkpoint details (Zapier Code — JavaScript):
+const checkpoints = JSON.parse(tracking_checkpoints_json || "[]");
+const latest = checkpoints[0] || {}; // AfterShip returns most recent first
+const checkpoint_location = [latest.city, latest.state, latest.country_name].filter(Boolean).join(", ") || "in transit";
+const checkpoint_message = latest.message || "Package is in transit";
+const checkpoint_time = latest.created_at ? new Date(latest.created_at).toLocaleString("en-US", { month:"short", day:"numeric", hour:"2-digit", minute:"2-digit" }) : "";
+const estimated_delivery = tracking_expected_delivery || estimated_delivery_date || "soon";
+return { checkpoint_location, checkpoint_message, checkpoint_time, estimated_delivery };
+
+ZAP 2 · STEP 4 — Deduplication check for InTransit event:
+- Google Sheets "Lookup Row" in "Notification Suppression List" where Tracking Number = tracking_number AND Event Type = "InTransit" AND Sent At >= (now - 6 hours)
+- Zapier Filter: if suppression record found for BOTH SMS and Email within last 6 hours → skip all sends, update log only, stop Zap
+- (Sends one in-transit notification per 6-hour window maximum — prevents notification spam on frequent carrier scans)
+
+ZAP 2 · STEP 5 — Load customer preferences:
+- Google Sheets "Lookup Row" in "Customer Preference Table" by customer_email
+- Extract: sms_opt_in, email_opt_in (default both "Y")
+
+ZAP 2 · STEP 6 — Send in-transit SMS (Twilio) if opted in and not suppressed:
+- Twilio "Send SMS":
+  To: customer_phone, From: Twilio number
+  Body: "Update on your order #[order_number]: your package is now in [checkpoint_location]. Est. delivery: [estimated_delivery]. Track: [aftership_tracking_url] Reply STOP to opt out."
+- Add to Suppression List: Event Type = "InTransit", Channel = "SMS"
+- Google Sheets "Update Row" in Shipment Master Log: append "InTransit" to SMS Sent Stages
+
+ZAP 2 · STEP 7 — Send in-transit email (Gmail) if opted in and not suppressed:
+- Gmail "Send Email":
+  To: customer_email
+  Subject: "Your order #[order_number] is on the move — [checkpoint_location]"
+  Body:
+  "Hi [first_name],
+
+  Your order is making progress!
+
+  Latest update ([checkpoint_time]):
+  [checkpoint_message] — [checkpoint_location]
+
+  Estimated delivery: [estimated_delivery]
+
+  Real-time tracking: [aftership_tracking_url]
+
+  We'll send you another update when your order is out for delivery.
+
+  [Your Store Name]"
+  Apply label: "In Transit Update"
+- Add to Suppression List: Event Type = "InTransit", Channel = "Email"
+- Google Sheets "Update Row" in Shipment Master Log: append "InTransit" to Email Sent Stages, Current Status = "In Transit", Last Status Update = today
+
+===============================================================
+ZAP 3 — OUT FOR DELIVERY NOTIFICATION
+Trigger: AfterShip webhook — tracking status changes to "OutForDelivery"
+===============================================================
+
+PURPOSE: Fire a high-urgency, time-sensitive out-for-delivery notification the moment the carrier marks the package on a delivery vehicle — giving the customer a same-day heads-up to be available and dramatically reducing missed delivery complaints.
+
+ZAP 3 · STEP 1 — Filter: only process OutForDelivery events (Zapier Filter):
+- Zapier Filter: only proceed if tracking.tag = "OutForDelivery"
+
+ZAP 3 · STEP 2 — Retrieve customer data from Shipment Master Log (same as Zap 2 Step 2):
+- Google Sheets "Lookup Row" by Tracking Number
+- Extract all customer and order fields
+
+ZAP 3 · STEP 3 — Extract delivery window if available (Zapier Code — JavaScript):
+const checkpoints = JSON.parse(tracking_checkpoints_json || "[]");
+const latest = checkpoints[0] || {};
+const checkpoint_message = latest.message || "Out for delivery";
+// Look for delivery window in checkpoint message (some carriers include "between 2pm-6pm")
+const window_match = checkpoint_message.match(/between\s+[\d:apm\s]+and\s+[\d:apm\s]+/i) || checkpoint_message.match(/by\s+\d+:\d+\s*[apm]+/i);
+const delivery_window = window_match ? window_match[0] : "";
+const today_formatted = new Date().toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric" });
+return { checkpoint_message, delivery_window, today_formatted };
+
+ZAP 3 · STEP 4 — Deduplication check: suppress if OutForDelivery notification already sent today:
+- Google Sheets "Lookup Row" in Suppression List where Tracking Number = tracking_number AND Event Type = "OutForDelivery" AND Sent At >= today 00:00 UTC
+- If found → stop Zap (out-for-delivery notification already sent today for this tracking)
+
+ZAP 3 · STEP 5 — Load customer preferences and send SMS (highest urgency message):
+- Twilio "Send SMS":
+  To: customer_phone
+  Body: "Heads up, [first_name]! Your order #[order_number] is out for delivery TODAY ([today_formatted])[delivery_window ? ' ' + delivery_window : '']. Make sure someone's home! Track: [aftership_tracking_url]"
+- Add to Suppression List: Event Type = "OutForDelivery", Channel = "SMS"
+
+ZAP 3 · STEP 6 — Send out-for-delivery email (highest urgency subject line):
+- Gmail "Send Email":
+  Subject: "Your order #[order_number] is out for delivery TODAY!"
+  Body:
+  "Hi [first_name],
+
+  Exciting news — your order is out for delivery today!
+
+  [delivery_window ? 'Expected delivery window: ' + delivery_window : 'Your order is on its way and should arrive today.']
+
+  To ensure a successful delivery:
+  — Make sure someone is available to receive the package
+  — Check that your delivery address is accessible
+  — If you won't be home, consider leaving delivery instructions via your carrier's website
+
+  Carrier: [carrier_clean] | Tracking: [tracking_number]
+  Real-time tracking: [aftership_tracking_url]
+
+  We'll confirm delivery as soon as it's scanned.
+
+  [Your Store Name]"
+  Apply label: "Out for Delivery"
+- Add to Suppression List: Event Type = "OutForDelivery", Channel = "Email"
+
+ZAP 3 · STEP 7 — Update Shipment Master Log and Slack:
+- Google Sheets "Update Row": Current Status = "Out for Delivery", Notification Stage = "Out for Delivery", Last Status Update = today; append "OutForDelivery" to SMS and Email Sent Stages
+- Post to Slack #delivery-ops: "Out for delivery: Order #[order_number] | [customer_name] | [carrier_clean] | Customer notified via SMS + Email."
+
+===============================================================
+ZAP 4 — DELIVERY CONFIRMATION
+Trigger: AfterShip webhook — tracking status changes to "Delivered"
+===============================================================
+
+PURPOSE: Confirm delivery to the customer the moment the carrier scans the package as delivered, provide proof-of-delivery details, include a review or feedback CTA, and update all internal records — closing the delivery loop and preventing "I never received it" tickets.
+
+ZAP 4 · STEP 1 — Filter: only process Delivered events:
+- Zapier Filter: only proceed if tracking.tag = "Delivered"
+
+ZAP 4 · STEP 2 — Retrieve Shipment Master Log record:
+- Google Sheets "Lookup Row" by Tracking Number
+- Extract all fields including signup_date, order_total, currency, items_summary, aftership_tracking_url
+
+ZAP 4 · STEP 3 — Extract delivery proof details (Zapier Code — JavaScript):
+const checkpoints = JSON.parse(tracking_checkpoints_json || "[]");
+const delivery_checkpoint = checkpoints.find(c => (c.tag || "").toLowerCase() === "delivered") || checkpoints[0] || {};
+const delivered_at_raw = delivery_checkpoint.created_at || new Date().toISOString();
+const delivered_at = new Date(delivered_at_raw).toLocaleString("en-US", { weekday:"long", month:"long", day:"numeric", hour:"2-digit", minute:"2-digit" });
+const delivery_location = [delivery_checkpoint.city, delivery_checkpoint.state, delivery_checkpoint.country_name].filter(Boolean).join(", ") || "your address";
+const delivery_message = delivery_checkpoint.message || "Package delivered";
+// Days to deliver calculation
+const order_created = new Date(order_created_at);
+const delivered = new Date(delivered_at_raw);
+const days_to_deliver = Math.round((delivered - order_created) / 86400000);
+return { delivered_at, delivery_location, delivery_message, days_to_deliver, delivered_at_raw };
+
+ZAP 4 · STEP 4 — Deduplication check (suppress if delivery confirmation already sent):
+- Google Sheets "Lookup Row" in Suppression List where Tracking Number = tracking_number AND Event Type = "Delivered"
+- Zapier Filter: if found → stop Zap (delivery confirmation already sent)
+
+ZAP 4 · STEP 5 — Send delivery confirmation SMS:
+- Twilio "Send SMS":
+  To: customer_phone
+  Body: "Delivered! Your order #[order_number] was delivered at [delivered_at]. If anything's wrong, reply here or visit [your support URL]. Thanks for shopping with us! [Your Store Name]"
+- Add to Suppression List: Event Type = "Delivered", Channel = "SMS"
+
+ZAP 4 · STEP 6 — Send delivery confirmation email with review CTA:
+- Gmail "Send Email":
+  Subject: "Your order #[order_number] has been delivered!"
+  Body:
+  "Hi [first_name],
+
+  Your order has been delivered!
+
+  Delivery confirmed: [delivered_at]
+  Location: [delivery_location]
+  Carrier confirmation: [delivery_message]
+  Items delivered: [items_summary]
+
+  We hope everything arrived in perfect condition. If you have any issues with your order — damaged items, missing products, or anything else — please reply to this email within 48 hours and we'll make it right immediately.
+
+  [If you have a review platform:]
+  Enjoying your order? We'd love to hear from you — it takes just 30 seconds:
+  [Leave a review → your review URL]
+
+  Thank you for choosing [Your Store Name]!
+  [Your Store Name Team]"
+  Apply label: "Delivered"
+- Add to Suppression List: Event Type = "Delivered", Channel = "Email"
+
+ZAP 4 · STEP 7 — Update all records and internal notifications:
+- Google Sheets "Update Row" in Shipment Master Log:
+  Current Status = "Delivered", Notification Stage = "Delivered", Delivered At = delivered_at_raw, Days to Deliver = days_to_deliver, Last Status Update = today; append "Delivered" to SMS and Email Sent Stages
+- Shopify "Create Order Note": "Package delivered [delivered_at]. Carrier: [carrier_clean]. [delivery_message]. Customer confirmed via SMS and email."
+- Post to Slack #delivery-ops: "DELIVERED: Order #[order_number] | [customer_name] | [delivered_at] | [days_to_deliver] days from order to delivery | Carrier: [carrier_clean]"
+
+===============================================================
+ZAP 5 — DELIVERY EXCEPTIONS & DELAYS
+Trigger: AfterShip webhook — tracking status changes to "Exception", "AttemptFail", or "Expired"
+OR: Schedule — daily at 9:00 AM to scan for overdue shipments using Carrier SLA thresholds
+===============================================================
+
+BUILD TWO VERSIONS of Zap 5:
+
+VERSION A — Real-time exception (AfterShip webhook trigger):
+Fires immediately when AfterShip detects: tag = "Exception" (customs hold, address issue, weather delay, damaged) OR tag = "AttemptFail" (delivery attempted, no one home) OR tag = "Expired" (tracking not updated for too long)
+
+VERSION B — Proactive delay scan (Schedule trigger, 9:00 AM daily):
+Scans the Shipment Master Log for orders where Current Status != "Delivered" AND Current Status != "Exception" AND shipment is older than the carrier's exception_threshold_days from the Carrier SLA Table.
+
+Both versions follow the same steps from Step 2 onward:
+
+ZAP 5 · STEP 1 — Classify exception type (Zapier Code — JavaScript):
+// For Version A (webhook)
+const tag = tracking_tag || "";
+const checkpoint_msgs = JSON.parse(tracking_checkpoints_json || "[]").map(c => (c.message || "").toLowerCase()).join(" ");
+let exception_type = "Unknown";
+let customer_message_type = "";
+let ops_action = "";
+
+if (tag === "AttemptFail") {
+  exception_type = "Delivery Attempt Failed";
+  customer_message_type = "missed_delivery";
+  ops_action = "Monitor — carrier will reattempt";
+} else if (checkpoint_msgs.includes("customs") || checkpoint_msgs.includes("clearance")) {
+  exception_type = "Customs Hold";
+  customer_message_type = "customs";
+  ops_action = "Contact carrier customs team";
+} else if (checkpoint_msgs.includes("weather") || checkpoint_msgs.includes("storm") || checkpoint_msgs.includes("delay")) {
+  exception_type = "Weather/Service Delay";
+  customer_message_type = "weather_delay";
+  ops_action = "Monitor — no action needed";
+} else if (checkpoint_msgs.includes("address") || checkpoint_msgs.includes("incorrect") || checkpoint_msgs.includes("unknown")) {
+  exception_type = "Address Issue";
+  customer_message_type = "address_issue";
+  ops_action = "Contact customer to verify address ASAP";
+} else if (checkpoint_msgs.includes("damaged") || checkpoint_msgs.includes("refused")) {
+  exception_type = "Damaged/Refused";
+  customer_message_type = "damaged";
+  ops_action = "Initiate replacement or refund immediately";
+} else if (tag === "Expired") {
+  exception_type = "Tracking Expired — No Updates";
+  customer_message_type = "no_updates";
+  ops_action = "Contact carrier for shipment status";
+} else {
+  exception_type = "General Exception";
+  customer_message_type = "general";
+  ops_action = "Investigate with carrier";
+}
+// For Version B (proactive scan), classify as "Overdue Shipment"
+// exception_type = "Overdue — " + days_since_ship + " days, threshold " + exception_threshold_days
+
+const requires_immediate_ops = ["Address Issue", "Damaged/Refused", "Customs Hold"].includes(exception_type);
+return { exception_type, customer_message_type, ops_action, requires_immediate_ops };
+
+ZAP 5 · STEP 2 — Retrieve customer data from Shipment Master Log:
+- Google Sheets "Lookup Row" by Tracking Number (or by order scanning for Version B)
+- Extract all customer, order, and carrier fields
+- Extract exception_count (current value) to track repeat exceptions
+
+ZAP 5 · STEP 3 — Deduplication: suppress if same exception type notified within last 12 hours:
+- Google Sheets "Lookup Row" in Suppression List where Tracking Number = tracking_number AND Event Type = exception_type AND Sent At >= (now - 12 hours)
+- If suppressed → skip customer notifications; still update log and alert ops if requires_immediate_ops
+
+ZAP 5 · STEP 4 — Send personalised customer exception SMS (Twilio) based on customer_message_type:
+Build the SMS body using a Code step that selects the right message template:
+const sms_templates = {
+  "missed_delivery": "Hi [first_name], we tried to deliver your order #[order_number] but couldn't reach you. Your carrier will reattempt delivery. Track: [aftership_tracking_url] — you can also schedule redelivery via [carrier] website.",
+  "customs": "Hi [first_name], your order #[order_number] is currently held at customs. This is normal for international shipments and is usually resolved within 1–3 days. We'll update you when it clears. Track: [aftership_tracking_url]",
+  "weather_delay": "Hi [first_name], your order #[order_number] has a brief weather-related delay. We're sorry for the inconvenience — it's still on its way! Track: [aftership_tracking_url]",
+  "address_issue": "Hi [first_name], there's an address issue with your order #[order_number]. Please reply with your correct address ASAP or call [carrier] quoting [tracking_number] to resolve.",
+  "damaged": "Hi [first_name], we're sorry — there's been an issue with your order #[order_number]. Our team has been notified and will contact you within 2 hours to resolve this.",
+  "no_updates": "Hi [first_name], tracking for your order #[order_number] hasn't updated recently. We're investigating with [carrier_clean] and will update you within 24 hours.",
+  "general": "Hi [first_name], there's a delivery exception on your order #[order_number]: [exception_type]. We're monitoring this and will update you shortly. Track: [aftership_tracking_url]"
+};
+- Twilio "Send SMS": To = customer_phone, Body = selected template with all tokens filled
+- Add to Suppression List: Event Type = exception_type, Channel = "SMS"
+
+ZAP 5 · STEP 5 — Send exception email (Gmail) with detailed context and apology:
+- Gmail "Send Email":
+  To: customer_email
+  Subject (varies by exception type):
+    missed_delivery: "We missed you — your order #[order_number] will be redelivered"
+    customs: "Your order #[order_number] is clearing customs — here's what to expect"
+    weather_delay: "Brief delay on your order #[order_number] — it's still coming!"
+    address_issue: "URGENT: Address issue with your order #[order_number]"
+    damaged: "Important update on your order #[order_number]"
+    no_updates: "Update on your order #[order_number] — we're investigating"
+    general: "Delivery update for your order #[order_number]"
+  Body (personalised by exception type, include apology, clear next steps, timeline, and tracking link):
+  Example for missed_delivery:
+  "Hi [first_name],
+
+  We're sorry we missed you! Your [carrier_clean] driver attempted delivery of your order #[order_number] but was unable to complete it.
+
+  What happens next:
+  — [carrier_clean] will automatically attempt redelivery, usually the next business day
+  — You can schedule a specific redelivery time or redirect your package via [carrier]'s website using your tracking number: [tracking_number]
+  — You may also be able to pick up your package at your local [carrier_clean] facility
+
+  Track your delivery and manage options: [aftership_tracking_url]
+
+  If you have any issues, just reply to this email and we'll help sort it out.
+
+  We're sorry for the inconvenience and appreciate your patience.
+  [Your Store Name]"
+  Apply label: "Delivery Exception — [exception_type]"
+- Add to Suppression List: Event Type = exception_type, Channel = "Email"
+
+ZAP 5 · STEP 6 — Internal ops escalation via Slack:
+- Post to Slack #delivery-exceptions:
+  "DELIVERY EXCEPTION: #[order_number] | [customer_name] ([customer_email]) | [exception_type] | Carrier: [carrier_clean] [tracking_number] | Action needed: [ops_action] | Exception #[exception_count + 1] for this shipment"
+- If requires_immediate_ops = true: DM to ops manager Slack ID:
+  "URGENT action needed: [exception_type] on order #[order_number] for [customer_name]. [ops_action]. Tracking: [tracking_number]. Customer contacted."
+- If exception_type = "Damaged/Refused": also post to Slack #delivery-ops: "REPLACEMENT NEEDED: Order #[order_number] — initiate replacement or refund via Shopify."
+
+ZAP 5 · STEP 7 — Update all records:
+- Google Sheets "Update Row" in Shipment Master Log:
+  Current Status = "Exception", Exception Type = exception_type, Exception Count = exception_count + 1, Last Exception Date = today, Notification Stage = "Exception", Last Status Update = today
+- Google Sheets "Create Row" in "Exception Escalation Log":
+  Timestamp = today, Tracking Number, Order Number, Customer Email, Exception Type = exception_type, Carrier = carrier_clean, Days Delayed = days_since_ship, Customer Notified = "Y", Ops Notified = "Y", Resolution Status = "Open"
+- Shopify "Create Order Note": "Delivery exception: [exception_type] on [today]. Customer notified via SMS + Email. Ops action: [ops_action]."
+
+===============================================================
+ZAP 6 — DAILY OPERATIONS DIGEST
+Trigger: Schedule — every day at 8:00 AM
+===============================================================
+
+PURPOSE: Read yesterday's delivery activity from the Shipment Master Log, calculate key fulfillment and notification KPIs, surface all active exceptions needing resolution, and deliver a structured operations digest to the fulfillment team via Slack and Gmail.
+
+ZAP 6 · STEP 1 — Load delivery data from Google Sheets:
+- Google Sheets "Get Many Rows" from "Shipment Master Log" — all rows
+- Google Sheets "Get Many Rows" from "Exception Escalation Log" where Resolution Status = "Open"
+- Google Sheets "Get Many Rows" from "Notification Suppression List" where Sent At >= yesterday 00:00
+
+ZAP 6 · STEP 2 — Calculate daily metrics (Zapier Code — JavaScript):
+const all = JSON.parse(shipment_log_json);
+const exceptions_open = JSON.parse(exceptions_json);
+const suppression = JSON.parse(suppression_json);
+const today = new Date();
+const yesterday = new Date(today - 86400000);
+
+// Filter to yesterday's shipped and today's status
+const shipped_yesterday = all.filter(r => {
+  const ts = new Date(r.fields["Timestamp"]);
+  return ts >= yesterday && ts < today;
+});
+const delivered_today = all.filter(r => r.fields["Current Status"] === "Delivered" && new Date(r.fields["Delivered At"]) >= yesterday);
+const in_transit = all.filter(r => r.fields["Current Status"] === "In Transit");
+const out_for_delivery = all.filter(r => r.fields["Current Status"] === "Out for Delivery");
+const exceptions_active = all.filter(r => r.fields["Current Status"] === "Exception");
+
+const total_active = all.filter(r => !["Delivered"].includes(r.fields["Current Status"])).length;
+const avg_days = delivered_today.length > 0 ? Math.round(delivered_today.reduce((s,r) => s + parseInt(r.fields["Days to Deliver"]||0), 0) / delivered_today.length) : 0;
+
+// Notification stats
+const sms_sent = suppression.filter(r => r.fields["Channel"] === "SMS").length;
+const emails_sent = suppression.filter(r => r.fields["Channel"] === "Email").length;
+
+// On-time rate: delivered within carrier max_days
+const on_time = delivered_today.filter(r => parseInt(r.fields["Days to Deliver"]||99) <= 5).length; // adjust 5 to your avg max_days
+const on_time_rate = delivered_today.length > 0 ? Math.round(on_time / delivered_today.length * 100) : 0;
+
+// Carrier breakdown
+const by_carrier = {};
+all.forEach(r => { const c = r.fields["Carrier"]||"Unknown"; by_carrier[c]=(by_carrier[c]||0)+1; });
+const carrier_breakdown = Object.entries(by_carrier).sort((a,b)=>b[1]-a[1]).slice(0,5).map(([k,v])=>k+":"+v).join(" | ");
+
+// Exception breakdown
+const exception_types = {};
+exceptions_active.forEach(r => { const e=r.fields["Exception Type"]||"Unknown"; exception_types[e]=(exception_types[e]||0)+1; });
+const exception_breakdown = Object.entries(exception_types).map(([k,v])=>k+"("+v+")").join(", ") || "None";
+
+return {
+  shipped_yesterday: shipped_yesterday.length,
+  delivered_today: delivered_today.length,
+  in_transit: in_transit.length,
+  out_for_delivery: out_for_delivery.length,
+  exceptions_active: exceptions_active.length,
+  exceptions_open: exceptions_open.length,
+  total_active,
+  avg_days,
+  on_time_rate,
+  sms_sent,
+  emails_sent,
+  carrier_breakdown,
+  exception_breakdown
+};
+
+ZAP 6 · STEP 3 — Update Daily Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Daily Digest Summary":
+  Date = yesterday formatted, Total Active Shipments = total_active, Shipped Today = shipped_yesterday, In Transit = in_transit, Out for Delivery = out_for_delivery, Delivered Today = delivered_today, Exceptions Active = exceptions_active, Avg Days to Deliver = avg_days, On-Time Rate % = on_time_rate, SMS Sent = sms_sent, Emails Sent = emails_sent
+
+ZAP 6 · STEP 4 — Post daily digest to Slack #delivery-ops:
+- Post structured message:
+  "DAILY DELIVERY REPORT — [yesterday date]
+  ─────────────────────────────
+  Shipped: [shipped_yesterday] | In transit: [in_transit] | Out for delivery: [out_for_delivery]
+  Delivered: [delivered_today] | Avg transit: [avg_days] days | On-time: [on_time_rate]%
+  ─────────────────────────────
+  Active exceptions: [exceptions_active] ([exception_breakdown])
+  Open exception tickets needing resolution: [exceptions_open]
+  ─────────────────────────────
+  Notifications: [sms_sent] SMS | [emails_sent] emails sent yesterday
+  Top carriers: [carrier_breakdown]"
+- If exceptions_open > 0: also post to #delivery-exceptions: "[exceptions_open] delivery exceptions are still open and need resolution. Check the Exception Escalation Log for details."
+
+ZAP 6 · STEP 5 — Send Gmail digest to fulfilment team:
+- Gmail "Send Email" to fulfilment team email (store as constant):
+  Subject: "Daily Delivery Operations Report — [yesterday date]"
+  Body: full digest with all metrics plus a direct link to the Shipment Master Log Google Sheet and Exception Escalation Log
+
+===============================================================
+GLOBAL ERROR HANDLING (all six Zaps):
+===============================================================
+- After every Twilio "Send SMS" action, use a Zapier Filter to confirm a non-error response code (not 400, 401, or 429); if error → log to Shipment Master Log Notes: "SMS failed — [error code]"; Slack alert to #delivery-ops: "SMS send failed for order #[order_number]: [error]"; attempt Gmail fallback if email is available; do not stop the Zap
+- After every Gmail "Send Email" action, confirm the message was accepted; if failed → log to Shipment Master Log Notes; Slack DM to ops manager; continue
+- After every Google Sheets "Update Row" or "Lookup Row" action, confirm a valid row was returned; if Lookup returns empty → log "No Shipment Master Log record for tracking [tracking_number]" to #delivery-exceptions and stop gracefully
+- If AfterShip HTTP POST fails (Zap 1 Step 4) → log the error; still send customer confirmation email and SMS using the Shopify tracking URL as the link instead of the AfterShip URL; do not stop the Zap on AfterShip registration failure
+- Deduplication suppression: all Zaps must check the Suppression List before any customer-facing send. A missing suppression check is a critical error — add a Zapier Filter after every suppression lookup to confirm the check completed
+- If Google Sheets row count in Shipment Master Log exceeds 5,000 rows → add a note to the digest email alerting the team to archive older rows to maintain lookup performance
+- All six Zaps must have Zapier's built-in error notification emails enabled and directed to the automation owner's email address
+- Cap AfterShip webhook processing: if the same tracking number fires more than 5 InTransit webhooks within 1 hour (carrier rescan loop), the suppression list's 6-hour deduplication window will naturally throttle customer notifications — no additional action needed
+- For Version B of Zap 5 (scheduled delay scan): add a startup Filter confirming the Shipment Master Log has at least one active (non-Delivered) row before scanning — if empty, stop gracefully with no alerts
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Inventory Alerts
+
+Zapier Prompt
+Build an inventory alerts automation called "Inventory Alerts" that continuously monitors stock levels across Shopify and WooCommerce, syncs all inventory data to a centralised Airtable base in real time, calculates dynamic reorder thresholds based on sales velocity and supplier lead times, fires tiered alerts via Slack when stock hits warning and critical levels, automatically generates and emails purchase orders to suppliers via Gmail when reorder points are breached, tracks outstanding POs until stock is received and levels are restored, and delivers a daily inventory health digest to the operations team — preventing every stockout before it happens.
+
+ZAPIER APPS TO USE:
+- Shopify (new order trigger, product updated trigger, get product, get inventory level, update inventory level — via Shopify API HTTP steps for inventory-specific calls)
+- WooCommerce (new order trigger, product updated trigger, get product, update product stock)
+- Airtable (create record, update record, find record, search records, get record)
+- Gmail (send email with purchase order details, apply label)
+- Slack (post to #inventory-alerts, post to #inventory-critical, post to #inventory-ops, DM to ops manager)
+- Google Sheets (inventory master log, supplier directory, reorder suppression list, PO tracker, daily digest summary, sales velocity table)
+
+BUILD AS SIX SEPARATE ZAPS. Airtable is the centralised inventory hub and system of record. Google Sheets handles suppression/deduplication, supplier lookups, and reporting. All Zaps write to the Inventory Master Log in Google Sheets.
+
+---
+SHARED SETUP — AIRTABLE BASE REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create an Airtable base named "Inventory Control Hub" with the following tables:
+
+1. "Products" — one row per SKU across all platforms
+   Fields: SKU (text, primary) | Product Name | Variant | Platform (Shopify/WooCommerce/Both) | Shopify Variant ID | Shopify Inventory Item ID | Shopify Location ID | WooCommerce Product ID | WooCommerce Variation ID | Current Stock | Reserved Stock | Available Stock | Reorder Point | Reorder Quantity | Safety Stock | Max Stock | Supplier Name | Supplier Email | Supplier Lead Time Days | Unit Cost | Currency | Category | Tags | ABC Class (A/B/C — by revenue contribution) | Last Stock Update | Last Sale Date | Stock Status (Healthy/Low/Critical/Out of Stock/On Order) | Alert Suppressed Until | Pending PO Quantity | Notes
+
+2. "Purchase Orders" — one row per PO issued
+   Fields: PO ID (auto-generated) | SKU | Product Name | Supplier Name | Supplier Email | Quantity Ordered | Unit Cost | Total Cost | Currency | PO Date | Expected Arrival Date | Status (Draft/Sent/Acknowledged/Partially Received/Received/Cancelled) | Shopify Order Updated (checkbox) | WooCommerce Order Updated (checkbox) | Notes
+
+3. "Stock Events" — append-only log of every stock change event
+   Fields: Timestamp | SKU | Product Name | Platform | Event Type (Sale/Return/Manual Adjustment/Reorder Receipt/PO Created) | Quantity Change | Stock Before | Stock After | Order ID | Notes
+
+4. "Alert History" — append-only log of every alert fired
+   Fields: Timestamp | SKU | Alert Type (Low Stock/Critical/Out of Stock/Reorder Triggered) | Stock Level at Alert | Reorder Point | Channel (Slack/Email/Both) | Suppressed (Y/N) | Notes
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED:
+---
+Create a Google Sheets workbook named "Inventory Operations Log" with the following tabs:
+
+1. "Inventory Master Log" — one row per SKU, updated by all Zaps
+   Columns: SKU | Product Name | Platform | Current Stock | Available Stock | Reorder Point | Safety Stock | Reorder Quantity | Supplier | Lead Time Days | Unit Cost | ABC Class | Stock Status | Last Updated | Last Sale Date | Days of Stock Remaining | Avg Daily Sales | Low Stock Alert Sent (Y/N) | Critical Alert Sent (Y/N) | PO Raised (Y/N) | Active PO ID | PO Expected Arrival | Notes
+
+2. "Supplier Directory" — one row per supplier
+   Columns: Supplier Name | Supplier Email | Supplier CC Email | Contact Name | Phone | Lead Time Days (min) | Lead Time Days (max) | Min Order Qty | Payment Terms | Currency | Preferred PO Format | Notes
+
+3. "Reorder Suppression List" — prevents duplicate PO triggers and repeat alerts
+   Columns: SKU | Alert Type | Suppressed At | Suppress Until | Channel | Reason
+
+4. "Sales Velocity Table" — rolling sales history per SKU for reorder calculations
+   Columns: SKU | Product Name | Sales Last 7 Days | Sales Last 14 Days | Sales Last 30 Days | Sales Last 90 Days | Avg Daily Sales (7d) | Avg Daily Sales (30d) | Peak Daily Sales | Last Updated
+
+5. "PO Tracker" — mirrors the Airtable Purchase Orders table for Google Sheets reporting
+   Columns: PO ID | SKU | Product Name | Supplier | Qty Ordered | Unit Cost | Total Cost | PO Date | Expected Arrival | Status | Notes
+
+6. "Daily Digest Summary" — updated by Zap 6
+   Columns: Date | Total SKUs Monitored | Healthy | Low Stock | Critical | Out of Stock | On Order | POs Raised Today | POs Outstanding | Total Inventory Value | Top 5 Low Stock SKUs | Notes
+
+===============================================================
+ZAP 1 — REAL-TIME STOCK SYNC & THRESHOLD CALCULATION
+Trigger: fires on any stock-changing event from either platform
+===============================================================
+
+PURPOSE: Capture every stock-changing event (sale, return, manual adjustment, product update) from Shopify and WooCommerce, sync current stock levels to Airtable, calculate dynamic reorder thresholds using sales velocity, and update the Inventory Master Log — triggering Zaps 2 and 3 by updating Airtable Stock Status.
+
+TRIGGER OPTIONS (build separate versions per event type):
+  Version A — Shopify "New Order": fires on each new Shopify order. Use to detect stock decrements from sales. Extract: id (order_id), line_items (array: variant_id, sku, quantity, product_id), financial_status, fulfillment_status, created_at
+  Version B — Shopify "Product Updated": fires when a product's inventory is manually changed in Shopify admin. Extract: id (product_id), variants (array: id, sku, inventory_quantity, old_inventory_quantity)
+  Version C — WooCommerce "New Order": fires on each new WooCommerce order. Extract: id (order_id), line_items (array: product_id, variation_id, sku, quantity), status, date_created
+  Version D — WooCommerce "Product Updated": fires when WooCommerce product stock is modified. Extract: id (product_id), sku, stock_quantity, manage_stock, stock_status
+  Version E — Schedule (every 2 hours): full inventory poll — pulls all product stock levels from both platforms via HTTP API and syncs any changes to Airtable. Use this as the safety net to catch any events missed by the real-time triggers.
+
+ZAP 1 · STEP 1 — Identify all affected SKUs (Zapier Code — JavaScript):
+Normalise the trigger payload to extract a list of affected SKUs with their new stock quantities:
+const source = shopify_order_id ? "Shopify Sale" : shopify_product_id ? "Shopify Adjustment" : woo_order_id ? "WooCommerce Sale" : woo_product_id ? "WooCommerce Adjustment" : "Scheduled Poll";
+
+let affected_skus = [];
+if (source === "Shopify Sale") {
+  const items = JSON.parse(shopify_line_items_json || "[]");
+  affected_skus = items.map(i => ({ sku: i.sku || "SKU-" + i.variant_id, qty_change: -parseInt(i.quantity), order_id: shopify_order_id }));
+} else if (source === "Shopify Adjustment") {
+  const variants = JSON.parse(shopify_variants_json || "[]");
+  affected_skus = variants.map(v => ({ sku: v.sku, qty_change: parseInt(v.inventory_quantity) - parseInt(v.old_inventory_quantity || 0), variant_id: v.id }));
+} else if (source === "WooCommerce Sale") {
+  const items = JSON.parse(woo_line_items_json || "[]");
+  affected_skus = items.map(i => ({ sku: i.sku || "WC-" + i.product_id, qty_change: -parseInt(i.quantity), order_id: woo_order_id }));
+} else if (source === "WooCommerce Adjustment") {
+  affected_skus = [{ sku: woo_sku || "WC-" + woo_product_id, new_stock: parseInt(woo_stock_quantity) }];
+}
+return { source, affected_skus_json: JSON.stringify(affected_skus), sku_count: affected_skus.length };
+
+ZAP 1 · STEP 2 — Fetch live stock from Shopify for each affected SKU (Zapier Looping + HTTP):
+For each SKU in affected_skus (Zapier "Looping by Zapier"):
+  - Airtable "Find Record" in "Products" table where SKU = sku: retrieve airtable_record_id, shopify_inventory_item_id, shopify_location_id, woo_product_id, reorder_point, safety_stock, reorder_quantity, supplier_name, supplier_email, supplier_lead_time, unit_cost, abc_class, current_stock (stored value), alert_suppressed_until, pending_po_quantity
+  - If SKU not found in Airtable → create new record with available data; flag "New SKU — configure reorder thresholds" in Notes; post to Slack #inventory-ops: "New SKU detected: [sku] — please configure reorder point and supplier in Airtable."
+  - Fetch live Shopify stock via HTTP GET (if Shopify source):
+    https://[your-store].myshopify.com/admin/api/2024-01/inventory_levels.json?inventory_item_ids=[shopify_inventory_item_id]&location_ids=[shopify_location_id]
+    Authorization: Basic [base64 encoded API key:password]
+    Extract: available (integer stock count)
+  - Fetch live WooCommerce stock via HTTP GET (if WooCommerce source):
+    https://[your-store.com]/wp-json/wc/v3/products/[woo_product_id]
+    Authorization: Basic [base64 encoded consumer_key:consumer_secret]
+    Extract: stock_quantity, stock_status
+  - Use the live platform value if available; fall back to (stored_current_stock + qty_change) if API unavailable
+
+ZAP 1 · STEP 3 — Calculate sales velocity and dynamic reorder threshold (Zapier Code — JavaScript):
+For each SKU, load its sales history from Google Sheets "Sales Velocity Table" and calculate:
+const avg_daily_7d = parseFloat(sales_last_7d) / 7;
+const avg_daily_30d = parseFloat(sales_last_30d) / 30;
+// Weighted average: heavier weight on recent 7d trend
+const avg_daily_sales = (avg_daily_7d * 0.6) + (avg_daily_30d * 0.4);
+const lead_time_days = parseInt(supplier_lead_time) || 7;
+const safety_stock_days = 3; // configurable — days of safety buffer
+
+// Dynamic reorder point: stock to cover lead time + safety buffer at current velocity
+const dynamic_reorder_point = Math.ceil(avg_daily_sales * (lead_time_days + safety_stock_days));
+// Dynamic reorder quantity: cover 30 days of sales or existing reorder_quantity, whichever is greater
+const dynamic_reorder_qty = Math.max(parseInt(reorder_quantity) || 0, Math.ceil(avg_daily_sales * 30));
+// Days of stock remaining at current velocity
+const days_of_stock = avg_daily_sales > 0 ? Math.floor(parseInt(new_stock) / avg_daily_sales) : 999;
+
+// Stock status classification
+let stock_status = "Healthy";
+if (parseInt(new_stock) <= 0) stock_status = "Out of Stock";
+else if (parseInt(new_stock) <= Math.ceil(dynamic_reorder_point * 0.5)) stock_status = "Critical";
+else if (parseInt(new_stock) <= dynamic_reorder_point) stock_status = "Low";
+
+// Update reorder point in Airtable if dynamic value differs significantly from stored value (>20% change)
+const stored_rp = parseInt(reorder_point) || 0;
+const should_update_rp = Math.abs(dynamic_reorder_point - stored_rp) / Math.max(stored_rp, 1) > 0.2;
+
+return {
+  new_stock, avg_daily_sales: avg_daily_sales.toFixed(2), dynamic_reorder_point,
+  dynamic_reorder_qty, days_of_stock, stock_status, should_update_rp,
+  effective_reorder_point: should_update_rp ? dynamic_reorder_point : stored_rp,
+  effective_reorder_qty: dynamic_reorder_qty
+};
+
+ZAP 1 · STEP 4 — Update Airtable "Products" record:
+- Airtable "Update Record" using airtable_record_id:
+  Current Stock = new_stock
+  Available Stock = new_stock - parseInt(pending_po_quantity || 0)
+  Stock Status = stock_status
+  Last Stock Update = today ISO timestamp
+  If should_update_rp: Reorder Point = dynamic_reorder_point, Reorder Quantity = dynamic_reorder_qty
+- Airtable "Create Record" in "Stock Events":
+  Timestamp = today, SKU = sku, Platform = source, Event Type = source.includes("Sale") ? "Sale" : "Manual Adjustment", Quantity Change = qty_change, Stock Before = old_stock, Stock After = new_stock, Order ID = order_id (if applicable)
+
+ZAP 1 · STEP 5 — Update Google Sheets Inventory Master Log and Sales Velocity Table:
+- Google Sheets "Find and Update Row" in "Inventory Master Log" where SKU = sku (create row if not found):
+  Current Stock = new_stock, Stock Status = stock_status, Last Updated = today, Days of Stock Remaining = days_of_stock, Avg Daily Sales = avg_daily_sales, Reorder Point = effective_reorder_point
+- Google Sheets "Find and Update Row" in "Sales Velocity Table" where SKU = sku:
+  Avg Daily Sales (7d) = avg_daily_7d, Last Updated = today
+  (Note: populate Sales Last 7/14/30/90 Days via a separate nightly aggregation Zap or manual update using Shopify/WooCommerce order history exports)
+
+ZAP 1 · STEP 6 — Check suppression and trigger downstream Zaps via Airtable status:
+- Google Sheets "Lookup Row" in "Reorder Suppression List" where SKU = sku AND Alert Type = stock_status AND Suppress Until >= today
+- If active suppression found for this SKU and status → set suppressed = true; do NOT trigger downstream alerts
+- If stock_status = "Low" AND NOT suppressed → Airtable status change to "Low" triggers Zap 2
+- If stock_status = "Critical" OR "Out of Stock" AND NOT suppressed → triggers Zap 3
+- If stock_status = "Healthy" and previous status was "Low" or "Critical" → remove suppression entries for this SKU; post to Slack #inventory-ops: "Stock restored: [sku] — [product_name] back to Healthy ([new_stock] units)."
+
+===============================================================
+ZAP 2 — LOW STOCK WARNING ALERT
+Trigger: Airtable "Record Updated" in "Products" where Stock Status changes to "Low"
+===============================================================
+
+PURPOSE: Fire a warning-level alert to the inventory team when a SKU hits its reorder point, providing full context including days of stock remaining, sales velocity, and the recommended reorder quantity — giving the team time to act before the situation becomes critical.
+
+ZAP 2 · STEP 1 — Retrieve full product record from Airtable:
+From trigger record extract: sku, product_name, variant, current_stock, reorder_point, reorder_quantity, safety_stock, days_of_stock, avg_daily_sales, supplier_name, supplier_email, supplier_lead_time, unit_cost, abc_class, platform, pending_po_quantity, last_sale_date, alert_suppressed_until
+
+ZAP 2 · STEP 2 — Deduplication check (Google Sheets "Reorder Suppression List"):
+- Google Sheets "Lookup Row" where SKU = sku AND Alert Type = "Low Stock" AND Suppress Until >= today ISO
+- Zapier Filter: if active suppression found → stop Zap (Low Stock alert already sent for this SKU within the suppression window)
+- Suppression window logic: once a Low Stock alert fires, suppress for supplier_lead_time days (so the team isn't re-alerted daily while waiting for restocking)
+
+ZAP 2 · STEP 3 — Load supplier details (Google Sheets "Supplier Directory" lookup):
+- Google Sheets "Lookup Row" where Supplier Name = supplier_name
+- Extract: supplier_email, supplier_cc_email, contact_name, lead_time_min, lead_time_max, min_order_qty, payment_terms
+- If min_order_qty > reorder_quantity → override reorder_quantity with min_order_qty for the alert
+
+ZAP 2 · STEP 4 — Calculate restocking urgency and cost (Zapier Code — JavaScript):
+const stock = parseInt(current_stock) || 0;
+const daily = parseFloat(avg_daily_sales) || 1;
+const lead = parseInt(supplier_lead_time) || 7;
+const rp = parseInt(reorder_point) || 0;
+const reorder_qty = parseInt(reorder_quantity) || 1;
+const cost = parseFloat(unit_cost) || 0;
+const days_left = Math.floor(stock / daily);
+const stockout_date = new Date();
+stockout_date.setDate(stockout_date.getDate() + days_left);
+const stockout_date_formatted = stockout_date.toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric" });
+const reorder_cost = (reorder_qty * cost).toFixed(2);
+const urgency = days_left <= lead ? "URGENT — order now to avoid stockout" : days_left <= lead * 1.5 ? "Order soon — approaching lead time window" : "Monitor — within reorder zone";
+return { days_left, stockout_date_formatted, reorder_cost, urgency, effective_reorder_qty: Math.max(reorder_qty, parseInt(min_order_qty) || 0) };
+
+ZAP 2 · STEP 5 — Post Low Stock alert to Slack #inventory-alerts:
+- Slack post to #inventory-alerts:
+  "LOW STOCK WARNING
+  ─────────────────────────────
+  SKU: [sku] | [product_name][variant ? ' — ' + variant : '']
+  Platform: [platform] | ABC Class: [abc_class]
+  Current stock: [current_stock] units | Reorder point: [reorder_point] units
+  Days of stock remaining: [days_left] days (est. stockout: [stockout_date_formatted])
+  Avg daily sales: [avg_daily_sales] units/day
+  ─────────────────────────────
+  Urgency: [urgency]
+  Recommended reorder qty: [effective_reorder_qty] units (~$[reorder_cost])
+  Supplier: [supplier_name] | Lead time: [supplier_lead_time] days
+  ─────────────────────────────
+  Pending PO quantity: [pending_po_quantity] units
+  [pending_po_quantity > 0 ? 'A PO is already in progress — verify arrival date.' : 'No active PO — trigger reorder in Airtable or wait for auto-PO on Critical threshold.']"
+
+ZAP 2 · STEP 6 — Send Low Stock warning email (Gmail) to inventory manager:
+- Gmail "Send Email":
+  To: inventory manager email (store as constant)
+  Subject: "Low Stock Warning: [product_name] ([sku]) — [days_left] days of stock remaining"
+  Body:
+  "Hi Team,
+
+  This is an automated low stock warning for the following product:
+
+  Product: [product_name][variant ? ' (' + variant + ')' : '']
+  SKU: [sku] | Platform: [platform] | ABC Class: [abc_class]
+
+  Stock levels:
+  Current stock: [current_stock] units
+  Reorder point: [reorder_point] units
+  Safety stock: [safety_stock] units
+  Pending on order: [pending_po_quantity] units
+
+  Sales velocity:
+  Avg daily sales: [avg_daily_sales] units/day
+  Estimated stockout: [stockout_date_formatted] ([days_left] days)
+
+  Reorder recommendation:
+  Qty to order: [effective_reorder_qty] units
+  Estimated cost: $[reorder_cost]
+  Supplier: [supplier_name] ([supplier_email])
+  Lead time: [supplier_lead_time] days
+
+  Urgency: [urgency]
+
+  Action required:
+  [pending_po_quantity > 0 ? 'A purchase order is already in progress. Please verify the expected arrival date and quantity.' : 'Please confirm reorder in Airtable to trigger an automatic purchase order to the supplier.']
+
+  View inventory dashboard: [google_sheets_url]
+
+  This is an automated alert from the Inventory Management System."
+  Apply Gmail label: "Low Stock Alert — [abc_class]"
+
+ZAP 2 · STEP 7 — Add suppression record and update logs:
+- Google Sheets "Create Row" in "Reorder Suppression List":
+  SKU = sku, Alert Type = "Low Stock", Suppressed At = today, Suppress Until = today + supplier_lead_time days (ISO), Channel = "Both", Reason = "Low Stock alert fired — suppressing for lead time window"
+- Airtable "Create Record" in "Alert History":
+  Timestamp = today, SKU = sku, Alert Type = "Low Stock", Stock Level at Alert = current_stock, Reorder Point = reorder_point, Channel = "Both", Suppressed = "N"
+- Google Sheets "Update Row" in "Inventory Master Log": Low Stock Alert Sent = "Y", Stock Status = "Low"
+
+===============================================================
+ZAP 3 — CRITICAL STOCK & STOCKOUT ALERT
+Trigger: Airtable "Record Updated" in "Products" where Stock Status changes to "Critical" OR "Out of Stock"
+===============================================================
+
+PURPOSE: Fire an urgent, manager-escalating alert when stock drops below 50% of the reorder point or reaches zero — requiring immediate action. This alert bypasses normal suppression windows for Out of Stock events and automatically triggers Zap 4 to raise a purchase order.
+
+ZAP 3 · STEP 1 — Retrieve product record and classify severity:
+From Airtable trigger extract: all product fields
+- Zapier Code step to classify:
+  const is_stockout = parseInt(current_stock) <= 0;
+  const is_critical = parseInt(current_stock) > 0 && parseInt(current_stock) <= Math.ceil(parseInt(reorder_point) * 0.5);
+  const severity = is_stockout ? "OUT OF STOCK" : "CRITICAL";
+  const alert_emoji = is_stockout ? "🚨" : "⚠️";
+  const slack_channel = is_stockout ? "#inventory-critical" : "#inventory-alerts";
+  return { is_stockout, is_critical, severity, alert_emoji, slack_channel };
+
+ZAP 3 · STEP 2 — Bypass suppression for Out of Stock; apply for Critical:
+- If is_stockout = true → skip suppression check entirely; always fire alert
+- If is_critical = true → check Suppression List for "Critical" alert type within last 24 hours; if found → skip Slack but still proceed to trigger Zap 4 PO creation
+
+ZAP 3 · STEP 3 — Load supplier details (same as Zap 2 Step 3):
+- Google Sheets "Supplier Directory" lookup by supplier_name
+- Also retrieve: contact_name, payment_terms, min_order_qty
+
+ZAP 3 · STEP 4 — Calculate revenue impact (Zapier Code — JavaScript):
+const daily_revenue_at_risk = parseFloat(avg_daily_sales) * parseFloat(unit_cost) * 1.5; // 50% margin estimate
+const revenue_at_risk_period = daily_revenue_at_risk * parseInt(supplier_lead_time);
+const lost_sales_per_day = parseFloat(avg_daily_sales) * parseFloat(unit_cost);
+return {
+  daily_revenue_at_risk: daily_revenue_at_risk.toFixed(2),
+  revenue_at_risk_period: revenue_at_risk_period.toFixed(2),
+  lost_sales_per_day: lost_sales_per_day.toFixed(2)
+};
+
+ZAP 3 · STEP 5 — Post to Critical Slack channel and DM ops manager:
+- Slack post to slack_channel (#inventory-critical for stockout, #inventory-alerts for critical):
+  "[alert_emoji] [severity] — IMMEDIATE ACTION REQUIRED
+  ─────────────────────────────
+  SKU: [sku] | [product_name] | [abc_class] class
+  Platform: [platform] | Supplier: [supplier_name]
+  Current stock: [current_stock] units | Reorder point: [reorder_point] units
+  [is_stockout ? 'PRODUCT IS LIVE WITH ZERO STOCK — customers may be placing orders that cannot be fulfilled.' : 'Stock at ' + current_stock + ' units — ' + days_left + ' days until stockout.']
+  ─────────────────────────────
+  Revenue at risk: $[daily_revenue_at_risk]/day | $[revenue_at_risk_period] over lead time
+  Avg daily sales: [avg_daily_sales] units/day
+  Pending PO: [pending_po_quantity] units
+  ─────────────────────────────
+  ACTIONS:
+  1. Automatic PO being generated now for [reorder_quantity] units
+  2. [is_stockout ? 'Consider pausing product listing on storefront if stock cannot arrive in time' : 'Monitor closely — PO will be sent to supplier automatically']
+  3. Notify customer support team of potential fulfillment delays"
+- Slack DM to ops manager Slack ID (store as constant):
+  "[severity]: [product_name] ([sku]) is [is_stockout ? 'OUT OF STOCK' : 'critically low at ' + current_stock + ' units']. Revenue at risk: $[revenue_at_risk_period] over the next [supplier_lead_time] days. Automatic PO being raised now. Please verify supplier contact and expected stock arrival."
+
+ZAP 3 · STEP 6 — If Out of Stock: update storefront to prevent overselling:
+- If is_stockout = true AND platform includes "Shopify":
+  Shopify HTTP PATCH to update inventory level via API:
+  https://[your-store].myshopify.com/admin/api/2024-01/inventory_levels/set.json
+  Body: { "location_id": [shopify_location_id], "inventory_item_id": [shopify_inventory_item_id], "available": 0 }
+  Also consider: Shopify "Update Product" to set "Continue selling when out of stock" = false to prevent new orders
+- If is_stockout = true AND platform includes "WooCommerce":
+  WooCommerce HTTP PATCH: https://[your-store.com]/wp-json/wc/v3/products/[woo_product_id]
+  Body: { "stock_status": "outofstock", "manage_stock": true, "stock_quantity": 0 }
+
+ZAP 3 · STEP 7 — Trigger Zap 4 by updating Airtable PO status:
+- Airtable "Update Record" on the product: Stock Status = severity (Critical/Out of Stock), set a custom field "Reorder Triggered" = true, Pending PO Quantity = reorder_quantity (placeholder until PO is created)
+- (Zap 4 triggers from Airtable "Reorder Triggered" = true field change)
+- Google Sheets "Update Row" in Inventory Master Log: Stock Status = severity, Critical Alert Sent = "Y"
+- Google Sheets "Create Row" in "Reorder Suppression List" (for Critical only, not Stockout):
+  SKU = sku, Alert Type = "Critical", Suppressed At = today, Suppress Until = today + 24 hours, Reason = "Critical alert fired — 24-hour suppression"
+- Airtable "Create Record" in "Alert History": same structure as Zap 2 Step 7 with Alert Type = severity
+
+===============================================================
+ZAP 4 — AUTOMATIC PURCHASE ORDER GENERATION
+Trigger: Airtable "Record Updated" in "Products" where "Reorder Triggered" = true
+===============================================================
+
+PURPOSE: Automatically generate a formatted purchase order, create the PO record in Airtable, send the PO to the supplier via Gmail with all product and delivery details, update Shopify and WooCommerce with expected restock information, and alert the ops team that a PO has been dispatched.
+
+ZAP 4 · STEP 1 — Retrieve all PO data from Airtable:
+From trigger record: sku, product_name, variant, current_stock, reorder_quantity, unit_cost, currency, supplier_name, supplier_email, supplier_lead_time, shopify_variant_id, shopify_inventory_item_id, woo_product_id, abc_class, platform, airtable_record_id
+- Load supplier details from Google Sheets "Supplier Directory": contact_name, supplier_cc_email, min_order_qty, payment_terms, preferred_po_format
+- Override reorder_quantity with max(reorder_quantity, min_order_qty) to meet supplier minimums
+
+ZAP 4 · STEP 2 — Check for existing active PO to prevent duplicate orders (Google Sheets "PO Tracker" lookup):
+- Google Sheets "Lookup Row" in "PO Tracker" where SKU = sku AND Status NOT IN ("Received", "Cancelled") AND PO Date >= 7 days ago
+- Zapier Filter: if active PO found → do NOT create another PO; post to Slack #inventory-ops: "Duplicate PO prevented: [sku] — [product_name] already has an active PO ([existing_po_id]) placed [po_date]. Verify arrival date and escalate if overdue." → update Airtable: reset Reorder Triggered = false → stop Zap
+
+ZAP 4 · STEP 3 — Generate PO number and calculate costs (Zapier Code — JavaScript):
+const now = new Date();
+const po_id = "PO-" + now.getFullYear() + String(now.getMonth()+1).padStart(2,"0") + String(now.getDate()).padStart(2,"0") + "-" + Math.random().toString(36).substring(2,6).toUpperCase();
+const po_date = now.toLocaleDateString("en-US", { year:"numeric", month:"long", day:"numeric" });
+const arrival_date = new Date(now);
+arrival_date.setDate(arrival_date.getDate() + parseInt(supplier_lead_time));
+const arrival_date_formatted = arrival_date.toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric", year:"numeric" });
+const arrival_iso = arrival_date.toISOString().split("T")[0];
+const qty = parseInt(reorder_quantity);
+const unit = parseFloat(unit_cost);
+const subtotal = qty * unit;
+const total_cost = subtotal.toFixed(2);
+const your_company_name = "YOUR COMPANY NAME";
+const your_company_address = "YOUR COMPANY ADDRESS";
+const your_company_email = "YOUR PURCHASING EMAIL";
+return { po_id, po_date, arrival_date_formatted, arrival_iso, qty, total_cost, subtotal: subtotal.toFixed(2), your_company_name, your_company_address, your_company_email };
+
+ZAP 4 · STEP 4 — Create PO record in Airtable "Purchase Orders" table:
+- Airtable "Create Record":
+  PO ID = po_id, SKU = sku, Product Name = product_name, Supplier Name = supplier_name, Supplier Email = supplier_email, Quantity Ordered = qty, Unit Cost = unit_cost, Total Cost = total_cost, Currency = currency, PO Date = today, Expected Arrival Date = arrival_iso, Status = "Sent"
+- Store returned airtable_po_record_id
+
+ZAP 4 · STEP 5 — Send Purchase Order email to supplier via Gmail:
+- Gmail "Send Email":
+  To: supplier_email
+  CC: supplier_cc_email (if populated), your_company_email (for internal records)
+  Reply-To: your_company_email
+  Subject: "Purchase Order [po_id] — [product_name] ([sku]) — [your_company_name]"
+  Body (formal purchase order format):
+  "PURCHASE ORDER
+
+  PO Number: [po_id]
+  PO Date: [po_date]
+  Expected Delivery: [arrival_date_formatted]
+
+  FROM:
+  [your_company_name]
+  [your_company_address]
+  [your_company_email]
+
+  TO:
+  [supplier_name]
+  Attn: [contact_name]
+  [supplier_email]
+
+  ORDER DETAILS:
+  ───────────────────────────────────────
+  SKU         | Product Name     | Qty    | Unit Cost  | Line Total
+  [sku]       | [product_name]   | [qty]  | [currency] [unit_cost] | [currency] [total_cost]
+  ───────────────────────────────────────
+  Subtotal:                                              [currency] [subtotal]
+  Total:                                                 [currency] [total_cost]
+  ───────────────────────────────────────
+
+  Payment Terms: [payment_terms]
+  Currency: [currency]
+
+  DELIVERY INSTRUCTIONS:
+  Please deliver to our warehouse address: [your_company_address]
+  Reference PO number [po_id] on all delivery documentation.
+  Please confirm receipt of this order and expected delivery date by return email.
+
+  Current stock level: [current_stock] units — this order is time-sensitive.
+
+  If you have any questions regarding this order, please contact us at [your_company_email].
+
+  Thank you for your continued partnership.
+
+  [your_company_name] Purchasing Team"
+  Apply Gmail label: "Purchase Orders — Sent / [supplier_name]"
+
+ZAP 4 · STEP 6 — Update Airtable product record and Google Sheets:
+- Airtable "Update Record" on the Products record:
+  Pending PO Quantity = qty
+  Stock Status = "On Order"
+  Reorder Triggered = false (reset so trigger doesn't fire again)
+  Notes = append "PO [po_id] raised [today] for [qty] units. Expected [arrival_date_formatted]."
+- Google Sheets "Create Row" in "PO Tracker":
+  PO ID = po_id, SKU, Product Name, Supplier = supplier_name, Qty Ordered = qty, Unit Cost, Total Cost, PO Date = today, Expected Arrival = arrival_iso, Status = "Sent"
+- Google Sheets "Update Row" in "Inventory Master Log":
+  PO Raised = "Y", Active PO ID = po_id, PO Expected Arrival = arrival_iso, Stock Status = "On Order"
+
+ZAP 4 · STEP 7 — Post PO confirmation to Slack and add Shopify/WooCommerce note:
+- Post to Slack #inventory-ops:
+  "PO RAISED: [po_id]
+  Product: [product_name] ([sku]) | [abc_class] class
+  Supplier: [supplier_name] ([supplier_email])
+  Qty ordered: [qty] units | Total: [currency] [total_cost]
+  Expected arrival: [arrival_date_formatted]
+  PO email sent automatically to [supplier_email]."
+- If Shopify platform:
+  Shopify "Create Product Note" (via HTTP POST to Shopify Metafields API or Order Note): "Restock PO [po_id] raised [po_date]. Expected [arrival_date_formatted]. Qty: [qty] units."
+- If WooCommerce platform:
+  WooCommerce HTTP PATCH to update product meta: { "meta_data": [{ "key": "restock_po", "value": "[po_id] — [qty] units — ETA [arrival_date_formatted]" }] }
+
+===============================================================
+ZAP 5 — PO TRACKING & RESTOCK CONFIRMATION
+Trigger: Schedule — runs every morning at 8:30 AM
+===============================================================
+
+PURPOSE: Scan all outstanding purchase orders, check for overdue deliveries (expected arrival date has passed), escalate overdue POs to the ops manager, and when restocking is confirmed (stock level rises in Shopify/WooCommerce), update the PO status to Received, restore normal stock status, and clear all suppression entries for the restocked SKU.
+
+ZAP 5 · STEP 1 — Load all outstanding POs from Google Sheets "PO Tracker":
+- Google Sheets "Get Many Rows" where Status NOT IN ("Received", "Cancelled")
+- For each PO: calculate days_overdue = (today - Expected Arrival date) in days
+- Filter to only POs where Expected Arrival <= today (arrival date has passed)
+
+ZAP 5 · STEP 2 — For each overdue PO, check if stock has been received (Zapier Looping):
+For each overdue PO:
+  - Airtable "Find Record" in "Products" where SKU = sku
+  - Retrieve current_stock (live synced value from Zap 1), reorder_point, previous stock at time of PO creation (stored in Airtable Notes or Stock Events log)
+  - Use a Zapier Code step:
+    const received = parseInt(current_stock) > parseInt(reorder_point) * 1.5; // stock is now well above reorder point — likely received
+    const days_overdue_count = Math.max(0, Math.floor((new Date() - new Date(expected_arrival)) / 86400000));
+    return { received, days_overdue_count };
+
+ZAP 5 · STEP 3 — Route by receipt status (Zapier Paths):
+
+Path A — received = true (stock appears to have been received):
+  - Google Sheets "Update Row" in "PO Tracker": Status = "Received", Notes = "Stock confirmed received [today] — stock now [current_stock] units"
+  - Airtable "Update Record" in "Purchase Orders": Status = "Received"
+  - Airtable "Update Record" in "Products": Stock Status = "Healthy", Pending PO Quantity = 0
+  - Airtable "Create Record" in "Stock Events": Event Type = "Reorder Receipt", Quantity Change = qty_ordered, Stock After = current_stock, Notes = "PO [po_id] received"
+  - Google Sheets "Delete Row" (or mark Resolved) in "Reorder Suppression List" where SKU = sku
+  - Google Sheets "Update Row" in Inventory Master Log: Stock Status = "Healthy", PO Raised = "No", Active PO ID = "", PO Expected Arrival = ""
+  - Post to Slack #inventory-ops: "RESTOCKED: [product_name] ([sku]) — PO [po_id] received. Stock now [current_stock] units. Suppression cleared. Back to normal monitoring."
+
+Path B — received = false AND days_overdue_count >= 1 (PO overdue, not yet received):
+  - Calculate escalation level:
+    If days_overdue_count >= 7: escalation_level = "Critical Overdue"
+    If days_overdue_count >= 3: escalation_level = "Overdue"
+    Else: escalation_level = "Approaching Due"
+  - Post to Slack #inventory-ops: "[escalation_level]: PO [po_id] for [product_name] ([sku]) was expected [arrival_date_formatted] — now [days_overdue_count] days overdue. Current stock: [current_stock] units. Contact [supplier_name] at [supplier_email] to get ETA."
+  - If escalation_level = "Critical Overdue": DM to ops manager + post to #inventory-critical
+  - Gmail "Send Email" to supplier_email (overdue PO follow-up):
+    Subject: "Follow-up: Purchase Order [po_id] — Overdue Delivery — [product_name]"
+    Body: "Dear [contact_name], We are following up on Purchase Order [po_id] dated [po_date] for [qty] units of [product_name] ([sku]). Our records show the expected delivery date of [arrival_date_formatted] has passed. We are currently at [current_stock] units of stock and this item is in high demand. Could you please provide an updated estimated delivery date at your earliest convenience? PO reference: [po_id]. Thank you, [your_company_name] Purchasing Team"
+  - Google Sheets "Update Row" in "PO Tracker": Notes = append "Overdue follow-up sent [today] — [days_overdue_count] days overdue"
+
+ZAP 5 · STEP 4 — Update Daily Digest with overdue PO count (Google Sheets):
+- Google Sheets "Update Row" in "Daily Digest Summary" for today: POs Outstanding += count of overdue POs
+
+===============================================================
+ZAP 6 — DAILY INVENTORY HEALTH DIGEST
+Trigger: Schedule — every day at 7:00 AM
+===============================================================
+
+PURPOSE: Read current inventory status across all SKUs from the Inventory Master Log and Airtable, calculate portfolio-level health metrics, surface the most urgent restocking needs, flag overdue POs, and deliver a structured daily briefing to the ops team via Slack and Gmail.
+
+ZAP 6 · STEP 1 — Load full inventory snapshot from Google Sheets Inventory Master Log:
+- Google Sheets "Get Many Rows" from "Inventory Master Log" — all rows
+- Google Sheets "Get Many Rows" from "PO Tracker" where Status NOT IN ("Received", "Cancelled")
+
+ZAP 6 · STEP 2 — Calculate inventory health metrics (Zapier Code — JavaScript):
+const products = JSON.parse(inventory_log_json);
+const pos = JSON.parse(po_tracker_json);
+const today = new Date();
+
+const total = products.length;
+const healthy = products.filter(p => p.fields["Stock Status"] === "Healthy").length;
+const low = products.filter(p => p.fields["Stock Status"] === "Low").length;
+const critical = products.filter(p => p.fields["Stock Status"] === "Critical").length;
+const stockout = products.filter(p => p.fields["Stock Status"] === "Out of Stock").length;
+const on_order = products.filter(p => p.fields["Stock Status"] === "On Order").length;
+
+// Top 5 lowest by days of stock remaining
+const urgent = products
+  .filter(p => !["Healthy", "On Order"].includes(p.fields["Stock Status"]))
+  .sort((a,b) => parseInt(a.fields["Days of Stock Remaining"]||999) - parseInt(b.fields["Days of Stock Remaining"]||999))
+  .slice(0, 5)
+  .map(p => p.fields["SKU"] + ": " + p.fields["Product Name"] + " (" + p.fields["Current Stock"] + " units, " + p.fields["Days of Stock Remaining"] + "d left)");
+
+// Total inventory value
+const total_value = products.reduce((s,p) => s + (parseInt(p.fields["Current Stock"]||0) * parseFloat(p.fields["Unit Cost"]||0)), 0);
+
+// POs summary
+const pos_outstanding = pos.length;
+const pos_overdue = pos.filter(p => new Date(p.fields["Expected Arrival"]) < today).length;
+const po_value_outstanding = pos.reduce((s,p) => s + parseFloat(p.fields["Total Cost"]||0), 0);
+
+// ABC class breakdown
+const class_a = products.filter(p => p.fields["ABC Class"] === "A");
+const class_a_healthy_pct = class_a.length > 0 ? Math.round(class_a.filter(p => p.fields["Stock Status"] === "Healthy").length / class_a.length * 100) : 100;
+
+return {
+  total, healthy, low, critical, stockout, on_order,
+  urgent_skus: urgent.join("\n  "),
+  total_value: total_value.toFixed(2),
+  pos_outstanding, pos_overdue, po_value_outstanding: po_value_outstanding.toFixed(2),
+  class_a_healthy_pct,
+  health_score: Math.round(healthy / total * 100)
+};
+
+ZAP 6 · STEP 3 — Update Daily Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Daily Digest Summary":
+  Date = today, Total SKUs Monitored = total, Healthy = healthy, Low Stock = low, Critical = critical, Out of Stock = stockout, On Order = on_order, POs Raised Today = [count from today's PO Tracker rows], POs Outstanding = pos_outstanding, Total Inventory Value = total_value, Top 5 Low Stock SKUs = urgent_skus
+
+ZAP 6 · STEP 4 — Post daily digest to Slack #inventory-ops:
+- Post structured message:
+  "DAILY INVENTORY HEALTH — [today's date]
+  ─────────────────────────────
+  Portfolio health score: [health_score]%
+  Total SKUs: [total] | Healthy: [healthy] | Low: [low] | Critical: [critical] | Stockout: [stockout] | On Order: [on_order]
+  Total inventory value: $[total_value]
+  Class A SKU health: [class_a_healthy_pct]%
+  ─────────────────────────────
+  Most urgent restocking needs:
+  [urgent_skus]
+  ─────────────────────────────
+  Purchase orders outstanding: [pos_outstanding] (value: $[po_value_outstanding])
+  Overdue POs: [pos_overdue] [pos_overdue > 0 ? '— FOLLOW-UP NEEDED' : '— All on track']
+  ─────────────────────────────
+  [stockout > 0 ? 'ACTION REQUIRED: ' + stockout + ' SKU(s) are out of stock — check #inventory-critical for details.' : 'No stockouts today.']"
+- If critical > 0 OR stockout > 0: also post abbreviated alert to #inventory-critical listing only the critical/stockout SKUs
+
+ZAP 6 · STEP 5 — Send Gmail digest to operations team:
+- Gmail "Send Email" to operations team email distribution list (store as constant):
+  Subject: "Daily Inventory Report — [health_score]% Healthy — [today's date]"
+  Body: full digest with all metrics, urgent SKU list, PO summary, and a direct link to the Google Sheets Inventory Master Log and Airtable base
+
+===============================================================
+GLOBAL ERROR HANDLING (all six Zaps):
+===============================================================
+- After every Airtable "Find Record" or "Update Record" action, use a Zapier Filter to confirm a valid record ID was returned; if empty → log to a "Inventory Errors" tab in "Inventory Operations Log" (Timestamp | Zap Name | SKU | Step Failed | Error Message); post to Slack #inventory-ops: "Airtable sync error for SKU [sku] — manual check required"; continue without stopping the Zap
+- After every Shopify or WooCommerce HTTP API call, check the response status code; if 401 (auth failure) or 429 (rate limit) → wait 30 seconds (Zapier Delay) and retry once; if second attempt fails → log the error and fall back to Airtable's last stored stock value for threshold calculations
+- If Gmail "Send Email" fails on PO send (Zap 4) → log the failure; Slack DM to ops manager with the full PO details so they can send manually; do not stop the Zap; mark PO Status in Airtable as "Draft — Send Failed"
+- If Google Sheets Supplier Directory lookup returns no match for a supplier → post to Slack #inventory-ops: "Supplier not found for SKU [sku] — purchase order cannot be auto-generated. Add [supplier_name] to the Supplier Directory and re-trigger." → set Airtable Reorder Triggered = false → stop Zap 4
+- Deduplication / suppression: all alert Zaps (2, 3, 5) must check the Reorder Suppression List before sending any Slack or Gmail message; Out of Stock events in Zap 3 are exempt from suppression
+- If Zapier Looping exceeds 20 iterations per run (large product catalogues) → cap at 20 SKUs per run; the scheduled poll trigger in Zap 1 Version E will catch the remaining SKUs in the next 2-hour cycle
+- All six Zaps must have Zapier's built-in error notification emails enabled, directed to the automation owner's email address
+- For Zap 5 and Zap 6 (scheduled Zaps): add a startup Filter confirming the Inventory Master Log has at least one row before running; if empty → send a Slack alert to #inventory-ops: "Inventory Master Log is empty — stock sync may have failed. Check Zap 1." and stop gracefully
+
+n8n Prompt
+< to be filled later >
+-------------------------------------

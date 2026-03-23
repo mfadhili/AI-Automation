@@ -1,0 +1,690 @@
+
+Prompt Entry
+------------
+
+Hello I want to generate prompts for zapier for my projects. 
+Make them comprehensive ,yet focused  for my protfolio, so that the zapier ai can build the needed nodes specifically
+
+Automation Name
+<from list below>
+
+Desc
+<From list below >
+
+zapier nodes
+<From list below >
+----------------------------------
+
+
+
+--------------
+Automation Name
+Finding Leads
+
+Desc
+Automate prospect discovery across LinkedIn, directories, and intent data sources — filling your pipeline 24/7 without a single hour of manual research.
+
+Zapier Apps
+LinkedIn, Hunter.io, Apollo, Phantombuster, Google Sheets
+
+n8n Nodes
+LinkedIn, Hunter.io, Apollo, HTTP Request, Google Sheets
+--------------
+
+--------------
+Automation Name
+Scraping & Enrichment
+
+Desc
+Automatically enrich raw leads with firmographics, tech stack, and contact data — turning cold lists into sales-ready profiles in minutes.
+
+Zapier Apps
+Clearbit, Clay, Apollo, Hunter.io, Google Sheets
+
+n8n Nodes
+Clearbit, HTTP Request, Apollo, Airtable, Google Sheets
+--------------
+
+--------------
+Automation Name
+Verification
+
+Desc
+Instantly verify and clean email/phone data before it hits your CRM — eliminating bounce rates and protecting sender reputation.
+
+Zapier Apps
+NeverBounce, ZeroBounce, Hunter.io, Mailgun, Google Sheets
+
+n8n Nodes
+NeverBounce, ZeroBounce, HTTP Request, Google Sheets, Airtable
+--------------
+
+--------------
+Automation Name
+Lead Scoring
+
+Desc
+Auto-score inbound leads based on fit and intent signals — so your sales team always calls the hottest prospects first.
+
+Zapier Apps
+HubSpot, Salesforce, Typeform, Google Sheets, Clearbit
+
+n8n Nodes
+HubSpot, Salesforce, Webhook, Google Sheets, Clearbit
+--------------
+
+--------------
+Automation Name
+CRM Updates
+
+Desc
+Auto-log calls, emails, and meetings directly into your CRM — keeping records accurate while giving reps back 5+ hours per week.
+
+Zapier Apps
+HubSpot, Salesforce, Pipedrive, Gmail, Calendly
+
+n8n Nodes
+HubSpot, Salesforce, Pipedrive, Gmail, Calendly
+--------------
+
+--------------
+Automation Name
+Follow-ups
+
+Desc
+Trigger personalised follow-up sequences based on prospect behaviour — so no deal ever goes cold due to a forgotten touchpoint.
+
+Zapier Apps
+HubSpot, Mailchimp, Gmail, Pipedrive, Slack
+
+n8n Nodes
+HubSpot, Gmail, Pipedrive, Slack, SendGrid
+--------------
+
+--------------
+Automation Name
+Deal Tracking
+
+Desc
+Automatically surface stalled deals and alert reps with next-best-action prompts — accelerating pipeline velocity and reducing deal slippage.
+
+Zapier Apps
+Salesforce, HubSpot, Pipedrive, Slack, Google Sheets
+
+n8n Nodes
+Salesforce, HubSpot, Pipedrive, Slack, Google Sheets
+--------------
+
+--------------
+Automation Name
+Quote & Proposal Generation
+
+Desc
+Auto-generate branded proposals the moment a prospect qualifies — cutting quote turnaround from days to minutes.
+
+Zapier Apps
+PandaDoc, DocuSign, HubSpot, Google Docs, Salesforce
+
+n8n Nodes
+PandaDoc, DocuSign, HubSpot, Google Docs, Salesforce
+--------------
+
+--------------
+Automation Name
+Welcome Flows
+
+Desc
+Send contextual, timed welcome sequences the moment a customer signs up — reducing time-to-value and cutting early churn by up to 30%.
+
+Zapier Apps
+Mailchimp, ActiveCampaign, HubSpot, Intercom, Slack
+
+n8n Nodes
+Mailchimp, ActiveCampaign, HubSpot, Intercom, SendGrid
+--------------
+
+--------------
+Automation Name
+Setup Automation
+
+Desc
+Auto-provision accounts, send configuration guides, and trigger setup checklists — getting customers live faster with zero manual effort.
+
+Zapier Apps
+Intercom, HubSpot, Asana, Trello, Gmail
+
+n8n Nodes
+Intercom, HubSpot, Asana, Trello, Gmail
+--------------
+
+--------------
+Automation Name
+Document Delivery
+
+Desc
+Automatically generate and deliver personalised contracts, welcome packs, and compliance docs — eliminating delays and manual errors.
+
+Zapier Apps
+PandaDoc, DocuSign, Google Drive, Gmail, Dropbox
+
+n8n Nodes
+PandaDoc, DocuSign, Google Drive, Gmail, Dropbox
+--------------
+
+--------------
+Automation Name
+Progress Tracking
+
+Desc
+Monitor onboarding milestones automatically and trigger interventions when customers stall — ensuring every account reaches activation.
+
+Zapier Apps
+Intercom, HubSpot, Mixpanel, Slack, Asana
+
+n8n Nodes
+Intercom, HubSpot, Mixpanel, Slack, Airtable
+--------------
+
+--------------
+Automation Name
+Order Processing
+
+Desc
+Automate order intake, validation, and routing the moment a purchase is made — reducing processing time from hours to seconds.
+
+Zapier Apps
+Shopify, WooCommerce, Stripe, Airtable, Gmail
+
+n8n Nodes
+Shopify, WooCommerce, Stripe, Airtable, Gmail
+--------------
+
+--------------
+Automation Name
+Task Assignment
+
+Desc
+Intelligently route tasks to the right team member based on skill, capacity, and priority — maximising throughput with zero manager overhead.
+
+Zapier Apps
+Asana, Trello, Monday.com, Slack, ClickUp
+
+n8n Nodes
+Asana, Trello, Monday.com, Slack, ClickUp
+--------------
+
+--------------
+Automation Name
+Delivery Updates
+
+Desc
+Trigger real-time delivery notifications to customers automatically — slashing inbound support queries by up to 40%.
+
+Zapier Apps
+Shopify, AfterShip, Twilio, Gmail, Slack
+
+n8n Nodes
+Shopify, AfterShip, Twilio, Gmail, Slack
+--------------
+
+--------------
+Automation Name
+Inventory Alerts
+
+Desc
+Automatically monitor stock levels and trigger reorder workflows when thresholds are hit — preventing stockouts and lost revenue.
+
+Zapier Apps
+Shopify, WooCommerce, Airtable, Gmail, Slack
+
+n8n Nodes
+Shopify, WooCommerce, Airtable, Gmail, Slack
+--------------
+
+--------------
+Automation Name
+Win-back Campaigns
+
+Desc
+Identify churned customers and automatically launch personalised re-engagement offers — recovering revenue that would otherwise be permanently lost.
+
+Zapier Apps
+Klaviyo, Mailchimp, HubSpot, ActiveCampaign, Stripe
+
+n8n Nodes
+Klaviyo, Mailchimp, HubSpot, ActiveCampaign, Stripe
+--------------
+
+--------------
+Automation Name
+Follow-ups
+
+Desc
+Send timely, behaviour-triggered follow-ups to lapsed customers — bringing them back into your funnel without any manual outreach.
+
+Zapier Apps
+ActiveCampaign, HubSpot, Gmail, Twilio, Intercom
+
+n8n Nodes
+ActiveCampaign, HubSpot, Gmail, Twilio, Intercom
+--------------
+
+--------------
+Automation Name
+Lifecycle Marketing
+
+Desc
+Automate lifecycle touchpoints from trial to loyal customer — increasing LTV through the right message at exactly the right time.
+
+Zapier Apps
+Klaviyo, ActiveCampaign, Intercom, HubSpot, Segment
+
+n8n Nodes
+Klaviyo, ActiveCampaign, Intercom, HubSpot, Segment
+--------------
+
+--------------
+Automation Name
+Data Entry
+
+Desc
+Eliminate manual data entry by automatically extracting and syncing information across systems — saving teams 10+ hours per week.
+
+Zapier Apps
+Google Sheets, Airtable, Typeform, Zapier Tables, Excel
+
+n8n Nodes
+Google Sheets, Airtable, Typeform, Webhook, Excel
+--------------
+
+--------------
+Automation Name
+Report Generation
+
+Desc
+Auto-generate and distribute daily, weekly, or monthly reports on schedule — so leadership always has insights without anyone lifting a finger.
+
+Zapier Apps
+Google Sheets, Databox, Slack, Gmail, Looker Studio
+
+n8n Nodes
+Google Sheets, Databox, Slack, Gmail, Looker Studio
+--------------
+
+--------------
+Automation Name
+File Processing
+
+Desc
+Automatically sort, rename, convert, and archive incoming files — removing a hidden but costly operational bottleneck.
+
+Zapier Apps
+Google Drive, Dropbox, Box, OneDrive, Gmail
+
+n8n Nodes
+Google Drive, Dropbox, Box, OneDrive, FTP
+--------------
+
+--------------
+Automation Name
+Meeting Summaries
+
+Desc
+Automatically transcribe, summarise, and distribute action points from every meeting — ensuring nothing falls through the cracks.
+
+Zapier Apps
+Otter.ai, Fireflies.ai, Zoom, Slack, Notion
+
+n8n Nodes
+Otter.ai, Fireflies.ai, Zoom, Slack, Notion
+--------------
+
+--------------
+Automation Name
+Invoice Automation
+
+Desc
+Auto-generate, send, and track invoices upon project completion or billing trigger — cutting invoice-to-cash cycles by days.
+
+Zapier Apps
+QuickBooks, Xero, Stripe, FreshBooks, Gmail
+
+n8n Nodes
+QuickBooks, Xero, Stripe, FreshBooks, Gmail
+--------------
+
+--------------
+Automation Name
+Payment Reminders
+
+Desc
+Send escalating, personalised payment reminders automatically — reducing overdue accounts receivable without awkward manual chasing.
+
+Zapier Apps
+Stripe, QuickBooks, Xero, Gmail, Twilio
+
+n8n Nodes
+Stripe, QuickBooks, Xero, Gmail, Twilio
+--------------
+
+--------------
+Automation Name
+Expense Tracking
+
+Desc
+Automatically capture, categorise, and sync expenses from receipts and card feeds — eliminating end-of-month reconciliation headaches.
+
+Zapier Apps
+Expensify, Dext, QuickBooks, Xero, Google Sheets
+
+n8n Nodes
+Expensify, Dext, QuickBooks, Xero, Google Sheets
+--------------
+
+--------------
+Automation Name
+Budget Monitoring
+
+Desc
+Automatically track spend against budget in real time and alert stakeholders when limits are approached — preventing overspend before it happens.
+
+Zapier Apps
+QuickBooks, Xero, Google Sheets, Slack, Gmail
+
+n8n Nodes
+QuickBooks, Xero, Google Sheets, Slack, Gmail
+--------------
+
+--------------
+Automation Name
+Candidate Pipelines
+
+Desc
+Automatically source, screen, and score applicants against job criteria — cutting time-to-shortlist from weeks to hours.
+
+Zapier Apps
+Greenhouse, Lever, LinkedIn, Gmail, Google Sheets
+
+n8n Nodes
+Greenhouse, Lever, LinkedIn, Gmail, Google Sheets
+--------------
+
+--------------
+Automation Name
+Interview Scheduling
+
+Desc
+Let candidates self-schedule interviews via automated calendar sync — eliminating the back-and-forth that wastes hours of recruiter time.
+
+Zapier Apps
+Calendly, Google Calendar, Gmail, Greenhouse, Slack
+
+n8n Nodes
+Calendly, Google Calendar, Gmail, Greenhouse, Slack
+--------------
+
+--------------
+Automation Name
+Employee Onboarding
+
+Desc
+Trigger personalised onboarding journeys from day one — ensuring every new hire gets consistent training, access, and documentation.
+
+Zapier Apps
+BambooHR, Slack, Gmail, Asana, Google Drive
+
+n8n Nodes
+BambooHR, Slack, Gmail, Asana, Google Drive
+--------------
+
+--------------
+Automation Name
+Leave & Absence Management
+
+Desc
+Automate leave request approvals, calendar updates, and payroll notifications — removing admin friction and ensuring policy compliance.
+
+Zapier Apps
+BambooHR, Google Calendar, Slack, Gmail, Gusto
+
+n8n Nodes
+BambooHR, Google Calendar, Slack, Gmail, Gusto
+--------------
+
+--------------
+Automation Name
+Campaigns
+
+Desc
+Launch, monitor, and optimise multi-channel campaigns automatically — enabling small teams to execute at enterprise scale.
+
+Zapier Apps
+Mailchimp, ActiveCampaign, HubSpot, Facebook Ads, Google Ads
+
+n8n Nodes
+Mailchimp, ActiveCampaign, HubSpot, Facebook Ads, Google Ads
+--------------
+
+--------------
+Automation Name
+Email Sequences
+
+Desc
+Build behaviour-triggered email sequences that nurture leads based on real actions — delivering the right message without manual intervention.
+
+Zapier Apps
+ActiveCampaign, Klaviyo, Mailchimp, HubSpot, ConvertKit
+
+n8n Nodes
+ActiveCampaign, Klaviyo, Mailchimp, HubSpot, SendGrid
+--------------
+
+--------------
+Automation Name
+Social Posting
+
+Desc
+Schedule, publish, and recycle high-performing content across all platforms automatically — maintaining a consistent presence at a fraction of the cost.
+
+Zapier Apps
+Buffer, Hootsuite, Later, Twitter, LinkedIn
+
+n8n Nodes
+Buffer, Hootsuite, Later, Twitter, LinkedIn
+--------------
+
+--------------
+Automation Name
+Ad Performance Alerts
+
+Desc
+Automatically monitor ad spend and performance metrics, pausing underperforming ads and alerting teams instantly — protecting budget from waste.
+
+Zapier Apps
+Google Ads, Facebook Ads, Slack, Gmail, Google Sheets
+
+n8n Nodes
+Google Ads, Facebook Ads, Slack, Gmail, Google Sheets
+--------------
+
+--------------
+Automation Name
+KPI Dashboards
+
+Desc
+Auto-populate live KPI dashboards by pulling data from all your tools — giving leadership real-time visibility without analyst bottlenecks.
+
+Zapier Apps
+Google Sheets, Databox, Looker Studio, Slack, Airtable
+
+n8n Nodes
+Google Sheets, Databox, Looker Studio, Slack, Airtable
+--------------
+
+--------------
+Automation Name
+Data Pipelines
+
+Desc
+Automate data extraction, transformation, and loading across systems — ensuring clean, reliable data flows without manual intervention.
+
+Zapier Apps
+Google Sheets, Airtable, MySQL, PostgreSQL, BigQuery
+
+n8n Nodes
+Google Sheets, Airtable, MySQL, PostgreSQL, BigQuery
+--------------
+
+--------------
+Automation Name
+Alerts
+
+Desc
+Set threshold-based alerts that fire automatically when KPIs deviate — catching issues before they become costly problems.
+
+Zapier Apps
+Google Sheets, Datadog, Slack, Gmail, PagerDuty
+
+n8n Nodes
+Google Sheets, Datadog, Slack, Gmail, PagerDuty
+--------------
+
+--------------
+Automation Name
+Client Reporting
+
+Desc
+Auto-generate branded client performance reports on a set cadence — delivering professional insights at scale without hours of manual prep.
+
+Zapier Apps
+Google Sheets, Looker Studio, Gmail, Google Drive, Databox
+
+n8n Nodes
+Google Sheets, Looker Studio, Gmail, Google Drive, Databox
+--------------
+
+--------------
+Automation Name
+Price Monitoring
+
+Desc
+Continuously scrape and track competitor pricing changes — enabling instant repricing decisions that protect margins and win deals.
+
+Zapier Apps
+Phantombuster, Google Sheets, Slack, Gmail, Airtable
+
+n8n Nodes
+HTTP Request, Google Sheets, Slack, Gmail, Airtable
+--------------
+
+--------------
+Automation Name
+Competitor Tracking
+
+Desc
+Automatically monitor competitor websites, job boards, and news — surfacing strategic signals before your competition even knows you're watching.
+
+Zapier Apps
+Google Alerts, Phantombuster, Slack, Airtable, Gmail
+
+n8n Nodes
+HTTP Request, RSS Feed, Slack, Airtable, Gmail
+--------------
+
+--------------
+Automation Name
+Market Data
+
+Desc
+Aggregate and synthesise live market data into structured feeds — keeping your strategy grounded in real-time reality, not last quarter's reports.
+
+Zapier Apps
+Google Sheets, Airtable, Slack, RSS by Zapier, Gmail
+
+n8n Nodes
+HTTP Request, RSS Feed, Google Sheets, Airtable, Slack
+--------------
+
+--------------
+Automation Name
+AI Content Pipelines
+
+Desc
+Deploy AI-powered pipelines that research, draft, and optimise content at scale — multiplying content output without multiplying headcount.
+
+Zapier Apps
+OpenAI, Notion, Google Docs, Airtable, Slack
+
+n8n Nodes
+OpenAI, Notion, Google Docs, Airtable, Slack
+--------------
+
+--------------
+Automation Name
+Publishing Workflows
+
+Desc
+Automate content review, approval, scheduling, and cross-platform publishing — collapsing a 2-day process into a 20-minute automated flow.
+
+Zapier Apps
+WordPress, Webflow, Notion, Buffer, Google Drive
+
+n8n Nodes
+WordPress, Webflow, Notion, Buffer, Google Drive
+--------------
+
+--------------
+Automation Name
+Content Repurposing
+
+Desc
+Automatically transform a single long-form piece into social posts, newsletters, and short clips — maximising content ROI from every asset.
+
+Zapier Apps
+OpenAI, Buffer, Mailchimp, Notion, Google Docs
+
+n8n Nodes
+OpenAI, Buffer, Mailchimp, Notion, Google Docs
+--------------
+
+--------------
+Automation Name
+Ticket Triage & Routing
+
+Desc
+Automatically classify, prioritise, and assign incoming support tickets to the right agent — cutting first-response time and preventing issues getting buried.
+
+Zapier Apps
+Zendesk, Intercom, HubSpot, Slack, Gmail
+
+n8n Nodes
+Zendesk, Intercom, HubSpot, Slack, Gmail
+--------------
+
+--------------
+Automation Name
+AI Chatbot Deflection
+
+Desc
+Deploy AI chatbots that resolve common queries 24/7 — deflecting up to 60% of support volume and freeing agents for complex interactions.
+
+Zapier Apps
+Intercom, Zendesk, OpenAI, Crisp, Freshdesk
+
+n8n Nodes
+Intercom, Zendesk, OpenAI, Crisp, Freshdesk
+--------------
+
+--------------
+Automation Name
+CSAT & Feedback Collection
+
+Desc
+Automatically trigger satisfaction surveys after every resolution and pipe results into dashboards — giving you a real-time pulse on customer experience.
+
+Zapier Apps
+Typeform, Delighted, Zendesk, Google Sheets, Slack
+
+n8n Nodes
+Typeform, Delighted, Zendesk, Google Sheets, Slack
+--------------

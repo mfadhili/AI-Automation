@@ -1,0 +1,1618 @@
+
+---------------------------------------
+Automation Name
+Win-back Campaigns
+
+Zapier Prompt
+Build a win-back campaign automation called "Win-back Campaigns" that continuously identifies churned customers from Stripe cancellation events and HubSpot lifecycle changes, scores each churned customer's recovery probability using their lifetime value, tenure, and cancellation reason, assigns a personalised win-back offer tier, launches a timed multi-touch re-engagement sequence via Klaviyo and Mailchimp with offer-specific content, monitors for reactivation signals in Stripe and HubSpot, closes out the campaign immediately when a customer resubscribes or repurchases, suppresses unsubscribes and recent campaign recipients, and delivers a weekly revenue recovery report to leadership — recovering revenue that would otherwise be permanently lost.
+
+ZAPIER APPS TO USE:
+- Klaviyo (add profile to list, update profile properties, add to flow, remove from flow, track event, get profile, create list if not exists)
+- Mailchimp (add/update subscriber, add tag, add to customer journey, remove tag, update merge fields)
+- HubSpot (get contact, update contact, update lifecycle stage, create task, log note, search contacts, update deal)
+- ActiveCampaign (create/update contact, add to automation, add tag, remove from automation, get contact)
+- Stripe (get subscription, get customer, get invoice, create coupon, retrieve coupon, list charges, get payment method)
+- Google Sheets (win-back master log, offer tier rules, sequence config, suppression list, churn reason mapping, weekly digest summary)
+- Slack (post to #winback-ops, post to #revenue-recovery, DM to CS manager)
+
+BUILD AS SIX SEPARATE ZAPS. Google Sheets is the coordination and deduplication layer. HubSpot is the CRM system of record. Klaviyo is the primary email sequence tool; Mailchimp is the secondary for non-Klaviyo accounts.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Win-back Campaign Engine" with the following tabs:
+
+1. "Win-back Master Log" — one row per churned customer entered into a win-back campaign
+   Columns: Timestamp | Customer ID | Email | First Name | Last Name | Company | Plan Tier | Churn Type (Cancelled/Lapsed/Downgraded/Failed Payment) | Churn Date | Days Since Churn | Cancellation Reason | LTV (lifetime value) | Tenure Months | Win-back Score (0–100) | Recovery Probability (Low/Medium/High) | Offer Tier (None/Basic/Standard/Premium) | Discount % | Coupon Code | Stripe Coupon ID | Campaign Status (Queued/Active/Won/Lost/Suppressed) | Sequence Tool (Klaviyo/Mailchimp) | Klaviyo Profile ID | Mailchimp Subscriber ID | HubSpot Contact ID | ActiveCampaign Contact ID | Stripe Customer ID | Stripe Subscription ID | Email 1 Sent | Email 2 Sent | Email 3 Sent | Email 4 Sent | Reactivated (Y/N) | Reactivation Date | Revenue Recovered | CSM Assigned | Notes
+
+2. "Offer Tier Rules" — maps win-back score and LTV to offer type
+   Columns: Rule ID | Score Min | Score Max | LTV Min | LTV Max | Offer Tier | Discount % | Offer Description | Coupon Prefix | Validity Days | Max Uses | Notes
+   Pre-populate:
+   "1 | 70 | 100 | 500 | 999999 | Premium | 30 | 30% off first 3 months — high-value re-engagement | WB-PREM | 14 | 1 | High score + high LTV"
+   "2 | 50 | 69 | 200 | 999999 | Standard | 20 | 20% off first 2 months | WB-STD | 21 | 1 | Medium score or moderate LTV"
+   "3 | 30 | 49 | 0 | 199 | Basic | 10 | 10% off first month | WB-BASIC | 30 | 1 | Lower probability — softer offer"
+   "4 | 0 | 29 | 0 | 999999 | None | 0 | No discount — goodwill re-engagement only | WB-NONE | 0 | 0 | Low probability — re-nurture only"
+
+3. "Sequence Config" — defines the email schedule per offer tier and sequence tool
+   Columns: Offer Tier | Email # | Delay Days After Churn | Subject Line Template | Klaviyo Flow ID | Klaviyo List ID | Mailchimp Audience ID | Mailchimp Journey ID | AC Automation ID | Send Time Preference | Notes
+   Example:
+   "Premium | 1 | 0 | We miss you, {{first_name}} — a personal note | kl_flow_premium | kl_list_winback | mc_aud_winback | mc_jrn_premium | ac_auto_premium | 10:00 AM | Send immediately"
+   "Premium | 2 | 5 | {{first_name}}, your exclusive offer expires soon | kl_flow_premium | | | | | 10:00 AM | Day 5 nudge"
+   "Premium | 3 | 10 | Last chance — 30% off, just for you | kl_flow_premium | | | | | 10:00 AM | Day 10 final"
+   "Standard | 1 | 0 | Come back, {{first_name}} — here's 20% off | kl_flow_standard | | mc_aud_winback | mc_jrn_standard | ac_auto_standard | 10:00 AM"
+
+4. "Suppression List" — prevents re-entry of ineligible contacts
+   Columns: Email | Suppression Type (Unsubscribed/Max Campaigns/Recently Contacted/Do Not Contact/Reactivated) | Added At | Expires At | Notes
+
+5. "Churn Reason Mapping" — normalises raw cancellation reasons to standard categories
+   Columns: Raw Reason Keyword | Standard Category | Win-back Strategy | Notes
+   Example:
+   "too expensive | Price Sensitivity | Offer discount — highest priority | Most recoverable"
+   "missing feature | Product Gap | Re-engage after feature release | Recoverable if gap filled"
+   "not using | Low Engagement | Focus on value demonstration | Requires re-education"
+   "switching competitor | Competitor | Comparison and differentiation offer | Harder to recover"
+   "budget | Price Sensitivity | Offer discount or pause option | Recoverable"
+   "business closed | Business Closure | No win-back — archive | Not recoverable"
+   "seasonal | Seasonal | Re-engage near last active month | Highly recoverable"
+
+6. "Weekly Digest Summary" — updated by Zap 6 each Monday
+   Columns: Week Of | Churned Entered | Campaigns Launched | Reactivations | Revenue Recovered | Win Rate % | Avg Days to Win-back | Top Offer Tier | Top Churn Reason | Avg Win-back Score | Notes
+
+===============================================================
+ZAP 1 — CHURN DETECTION & INTAKE
+Trigger: customer churns, cancels, or lapses
+===============================================================
+
+PURPOSE: Detect churn events from Stripe subscription cancellations, HubSpot lifecycle changes, and payment failures — normalise all data into a unified churn profile, run suppression checks, and write a "Queued" row to the Win-back Master Log to trigger Zap 2.
+
+TRIGGER OPTIONS (build separate versions — all feed into identical downstream steps):
+  Version A — Stripe "Customer Subscription Deleted" webhook: fires when a subscription is cancelled. Extract: id (subscription_id), customer (stripe_customer_id), plan.id, plan.nickname, status, canceled_at, cancellation_details.reason, cancellation_details.comment, current_period_end, metadata
+  Version B — HubSpot "Contact Property Updated": fires when lifecyclestage changes to "other" OR a custom "Churn Status" property changes to "Churned". Extract: hs_contact_id, email, properties
+  Version C — Stripe "Invoice Payment Failed" (repeated failures): use Stripe "Payment Intent Failed" webhook; if the same customer has had 3+ failed invoices — flag as lapsed/payment churn. Extract: customer_id, invoice_id, amount_due, failure_reason, created
+  Version D — Schedule (daily at 6:00 AM): scan HubSpot for contacts where last_purchase_date > 90 days ago AND lifecycle = "customer" AND not already in win-back campaign — for e-commerce lapsed detection
+
+For all versions, normalise:
+  customer_email (lowercase, trimmed), first_name, last_name, company_name, stripe_customer_id, stripe_subscription_id, plan_tier, churn_date (ISO 8601), churn_type ("Cancelled" / "Failed Payment" / "Lapsed" / "Downgraded"), cancellation_reason (raw text)
+
+ZAP 1 · STEP 1 — Retrieve full customer profile from Stripe:
+- HTTP GET to Stripe Customers API: https://api.stripe.com/v1/customers/[stripe_customer_id]
+  Authorization: Bearer [your Stripe secret key]
+- Extract: email, name, phone, created (customer_since timestamp), metadata
+- HTTP GET to Stripe Charges API: https://api.stripe.com/v1/charges?customer=[stripe_customer_id]&limit=100
+- Calculate LTV: sum of all succeeded charges amount values (divide by 100 for dollars)
+- HTTP GET to Stripe Subscriptions API: https://api.stripe.com/v1/subscriptions?customer=[stripe_customer_id]&status=all&limit=10
+- Calculate tenure_months: (cancelled_at - subscription.start_date) / 2592000 (seconds per month)
+- Extract previous plan details: plan_name, plan_amount, billing_interval
+
+ZAP 1 · STEP 2 — Retrieve HubSpot contact and enrich profile:
+- HubSpot "Find Contact" by email: retrieve hs_contact_id, firstname, lastname, company, jobtitle, phone, lifecyclestage, hs_lead_source, plan_tier (custom property), cancellation_reason (custom property), last_active_date, number_of_sessions, hubspot_owner_id, associated_deal_id
+- If HubSpot contact not found → create a new contact with available Stripe data; store hs_contact_id
+- ActiveCampaign "Find Contact" by email: retrieve ac_contact_id (if exists)
+
+ZAP 1 · STEP 3 — Normalise cancellation reason (Zapier Code — JavaScript):
+Load churn reason mapping from Google Sheets "Churn Reason Mapping" (preloaded as a JSON object).
+const raw = (cancellation_reason || cancellation_details_comment || hs_cancellation_reason || "").toLowerCase();
+const mappings = JSON.parse(churn_reason_mapping_json); // loaded from Google Sheets
+let standard_reason = "Unknown";
+let win_back_strategy = "General re-engagement";
+for (const [keyword, data] of Object.entries(mappings)) {
+  if (raw.includes(keyword)) {
+    standard_reason = data.standard_category;
+    win_back_strategy = data.win_back_strategy;
+    break;
+  }
+}
+// Detect non-recoverable reasons — stop win-back for these
+const non_recoverable = ["business closed", "deceased", "fraud", "legal"];
+const is_recoverable = !non_recoverable.some(k => raw.includes(k));
+return { standard_reason, win_back_strategy, is_recoverable };
+
+ZAP 1 · STEP 4 — Run suppression checks (Google Sheets "Suppression List"):
+Run three lookups sequentially:
+  Check 1: Lookup where Email = customer_email AND Suppression Type = "Unsubscribed" — if found → stop Zap; do not enter into win-back
+  Check 2: Lookup where Email = customer_email AND Suppression Type = "Reactivated" AND Added At >= 90 days ago — if found → stop (customer recently reactivated; respect their current state)
+  Check 3: Lookup where Email = customer_email AND Suppression Type = "Max Campaigns" — if found → stop (customer has been through 3+ win-back cycles with no conversion)
+  Check 4: Lookup where Email = customer_email AND Suppression Type = "Recently Contacted" AND Expires At >= today — if found → stop (contacted within suppression window)
+If any suppression found → log to Win-back Master Log: Campaign Status = "Suppressed", Notes = suppression type + reason → stop Zap
+
+ZAP 1 · STEP 5 — Validate recoverability and minimum criteria (Zapier Code + Filter):
+const ltv = parseFloat(ltv_total) || 0;
+const tenure = parseFloat(tenure_months) || 0;
+const is_worth_pursuing = ltv >= 10 || tenure >= 1; // minimum thresholds — configurable
+// Customers with LTV < $10 AND < 1 month tenure not worth win-back investment
+if (!is_recoverable || !is_worth_pursuing) {
+  // Log to master log as "Suppressed — Not Recoverable / Below Threshold"
+  // Stop Zap
+}
+const days_since_churn = Math.floor((new Date() - new Date(churn_date)) / 86400000);
+// Don't start win-back if churned > 180 days ago (too cold)
+const within_window = days_since_churn <= 180;
+return { ltv, tenure, days_since_churn, within_window, is_worth_pursuing };
+- Zapier Filter: stop if !is_recoverable || !is_worth_pursuing || !within_window
+
+ZAP 1 · STEP 6 — Write to Win-back Master Log (Google Sheets) and trigger Zap 2:
+- Google Sheets "Create Row" in "Win-back Master Log":
+  Timestamp = today, Customer ID = stripe_customer_id, Email = customer_email, First Name = first_name, Last Name = last_name, Company = company_name, Plan Tier = plan_tier, Churn Type = churn_type, Churn Date = churn_date, Days Since Churn = days_since_churn, Cancellation Reason = standard_reason, LTV = ltv, Tenure Months = tenure, Campaign Status = "Queued", HubSpot Contact ID = hs_contact_id, Stripe Customer ID = stripe_customer_id, Stripe Subscription ID = stripe_subscription_id
+- HubSpot "Update Contact":
+  lifecyclestage = "other"
+  "Win-back Status" = "Queued" (custom property)
+  "Churn Date" = churn_date
+  "Churn Reason" = standard_reason
+  "Days Since Churn" = days_since_churn
+- Post to Slack #winback-ops: "New churn detected: [first_name] [last_name] ([customer_email]) | Plan: [plan_tier] | LTV: $[ltv] | Tenure: [tenure] months | Churn type: [churn_type] | Reason: [standard_reason] | Win-back campaign queuing now."
+
+===============================================================
+ZAP 2 — WIN-BACK SCORE CALCULATION
+Trigger: Google Sheets "New Row" in "Win-back Master Log" where Campaign Status = "Queued"
+===============================================================
+
+PURPOSE: Calculate a win-back probability score (0–100) for each queued churned customer using LTV, tenure, churn reason recoverability, days since churn, engagement history, and plan tier — and update the master log with the score and recovery probability tier to trigger Zap 3.
+
+ZAP 2 · STEP 1 — Load full profile from master log trigger row:
+Extract: email, ltv, tenure_months, standard_reason, churn_type, days_since_churn, plan_tier, hs_contact_id, stripe_customer_id
+
+ZAP 2 · STEP 2 — Retrieve engagement signals from HubSpot:
+- HubSpot "Get Contact" by hs_contact_id: retrieve number_of_sessions, num_contacted_notes, num_associated_deals, last_activity_date, email_open_rate (custom property if tracked), nps_score (custom property if tracked), hubspot_owner_id
+
+ZAP 2 · STEP 3 — Calculate win-back score (Zapier Code — JavaScript):
+let score = 0;
+const reasons = [];
+
+// A. Lifetime value score (max 25 pts)
+const ltv_val = parseFloat(ltv) || 0;
+if (ltv_val >= 1000) { score += 25; reasons.push("High LTV: $" + ltv_val); }
+else if (ltv_val >= 500) { score += 20; reasons.push("Strong LTV: $" + ltv_val); }
+else if (ltv_val >= 100) { score += 12; reasons.push("Moderate LTV: $" + ltv_val); }
+else if (ltv_val >= 10) { score += 5; reasons.push("Low LTV: $" + ltv_val); }
+
+// B. Tenure score (max 20 pts) — longer relationship = stronger bond = more recoverable
+const tenure = parseFloat(tenure_months) || 0;
+if (tenure >= 24) { score += 20; reasons.push("Long tenure: " + tenure.toFixed(0) + " months"); }
+else if (tenure >= 12) { score += 15; reasons.push("Solid tenure: " + tenure.toFixed(0) + " months"); }
+else if (tenure >= 6) { score += 10; reasons.push("Medium tenure: " + tenure.toFixed(0) + " months"); }
+else if (tenure >= 1) { score += 5; reasons.push("Short tenure: " + tenure.toFixed(0) + " months"); }
+
+// C. Churn reason recoverability (max 25 pts)
+const reason_scores = {
+  "Price Sensitivity": 25, "Seasonal": 22, "Low Engagement": 18,
+  "Product Gap": 12, "Competitor": 8, "Unknown": 10, "Other": 8
+};
+const reason_pts = reason_scores[standard_reason] || 5;
+score += reason_pts;
+reasons.push("Churn reason: " + standard_reason + " (" + reason_pts + "pts)");
+
+// D. Recency score (max 20 pts) — closer to churn = more recoverable
+const days = parseInt(days_since_churn) || 0;
+if (days <= 7) { score += 20; reasons.push("Recent churn: " + days + " days ago"); }
+else if (days <= 30) { score += 15; reasons.push("Churn < 30 days ago"); }
+else if (days <= 60) { score += 10; reasons.push("Churn < 60 days ago"); }
+else if (days <= 90) { score += 5; reasons.push("Churn < 90 days ago"); }
+else { score += 2; reasons.push("Churn > 90 days ago"); }
+
+// E. Engagement history (max 10 pts)
+const sessions = parseInt(num_sessions) || 0;
+const contacted = parseInt(num_contacted_notes) || 0;
+if (sessions >= 50 || contacted >= 10) { score += 10; reasons.push("High engagement history"); }
+else if (sessions >= 20 || contacted >= 5) { score += 7; reasons.push("Moderate engagement"); }
+else if (sessions >= 5) { score += 4; reasons.push("Some engagement"); }
+else { score += 1; reasons.push("Low engagement history"); }
+
+// Boost for plan tier
+if ((plan_tier || "").toLowerCase().includes("enterprise")) { score = Math.min(100, score + 5); reasons.push("Enterprise tier boost"); }
+
+score = Math.min(100, Math.max(0, Math.round(score)));
+
+let recovery_probability = "Low";
+if (score >= 70) recovery_probability = "High";
+else if (score >= 45) recovery_probability = "Medium";
+
+return { winback_score: score, recovery_probability, score_reasons: reasons.join(" | ") };
+
+ZAP 2 · STEP 4 — Update Win-back Master Log with score:
+- Google Sheets "Update Row" (find by Email = customer_email AND Campaign Status = "Queued"):
+  Win-back Score = winback_score, Recovery Probability = recovery_probability, Notes = score_reasons, Campaign Status = "Scored"
+
+ZAP 2 · STEP 5 — Update HubSpot contact with score:
+- HubSpot "Update Contact":
+  "Win-back Score" = winback_score (custom property)
+  "Recovery Probability" = recovery_probability (custom property)
+  "Win-back Status" = "Scored"
+
+ZAP 2 · STEP 6 — Post score summary to Slack:
+- Post to Slack #winback-ops: "Win-back score: [first_name] [last_name] | Score: [winback_score]/100 | Recovery: [recovery_probability] | Reason: [standard_reason] | LTV: $[ltv] | [tenure] months tenure | Offer assignment next."
+
+===============================================================
+ZAP 3 — OFFER ASSIGNMENT & COUPON CREATION
+Trigger: Google Sheets "Row Updated" in "Win-back Master Log" where Campaign Status changes to "Scored"
+===============================================================
+
+PURPOSE: Look up the correct offer tier from the Offer Tier Rules based on win-back score and LTV, create a unique personalised coupon in Stripe if a discount is warranted, and update all platforms with the offer details — triggering Zap 4 to launch the sequence.
+
+ZAP 3 · STEP 1 — Load scored customer data from trigger row:
+Extract: email, first_name, last_name, winback_score, ltv, plan_tier, stripe_customer_id, stripe_subscription_id, standard_reason, hs_contact_id, ac_contact_id
+
+ZAP 3 · STEP 2 — Load offer tier rules (Google Sheets "Offer Tier Rules" lookup):
+- Google Sheets "Get Many Rows" from "Offer Tier Rules" (all rows, ordered by Rule ID)
+- Use a Zapier Code step to match the customer:
+const score = parseInt(winback_score) || 0;
+const ltv_val = parseFloat(ltv) || 0;
+const rules = JSON.parse(offer_tier_rules_json);
+const matched = rules.find(r =>
+  score >= parseInt(r.score_min) && score <= parseInt(r.score_max) &&
+  ltv_val >= parseFloat(r.ltv_min) && ltv_val <= parseFloat(r.ltv_max)
+) || rules[rules.length - 1]; // fallback to last rule (None tier)
+return {
+  offer_tier: matched.offer_tier,
+  discount_pct: parseInt(matched.discount_pct) || 0,
+  offer_description: matched.offer_description,
+  coupon_prefix: matched.coupon_prefix,
+  validity_days: parseInt(matched.validity_days) || 30,
+  max_uses: parseInt(matched.max_uses) || 1
+};
+
+ZAP 3 · STEP 3 — Generate unique coupon code and create in Stripe (if discount > 0):
+- Zapier Code step to generate coupon code:
+const ts = Date.now().toString(36).toUpperCase().slice(-4);
+const name_part = (first_name || "X").substring(0,3).toUpperCase();
+const coupon_code = coupon_prefix + "-" + name_part + "-" + ts;
+return { coupon_code };
+
+- If discount_pct > 0: Stripe HTTP POST to create coupon:
+  https://api.stripe.com/v1/coupons
+  Authorization: Bearer [Stripe secret key]
+  Body (form-encoded): id=[coupon_code]&percent_off=[discount_pct]&duration=repeating&duration_in_months=3&max_redemptions=[max_uses]&name=[offer_description]&metadata[customer_email]=[customer_email]&metadata[winback_campaign]=true
+  (Adjust duration_in_months based on offer_tier — Premium=3, Standard=2, Basic=1)
+  Extract from response: stripe_coupon_id, coupon valid = true/false
+
+- If discount_pct = 0 (None tier) → set coupon_code = "", stripe_coupon_id = "", skip Stripe API call
+
+- Zapier Filter: if Stripe coupon creation fails → log error; continue with coupon_code from Code step (coupon may need manual creation); flag in master log Notes
+
+ZAP 3 · STEP 4 — Update all platforms with offer details:
+- Google Sheets "Update Row" in Win-back Master Log:
+  Offer Tier = offer_tier, Discount % = discount_pct, Coupon Code = coupon_code, Stripe Coupon ID = stripe_coupon_id, Campaign Status = "Offer Assigned"
+- HubSpot "Update Contact":
+  "Win-back Offer Tier" = offer_tier (custom property)
+  "Win-back Coupon Code" = coupon_code
+  "Win-back Discount %" = discount_pct
+  "Win-back Status" = "Offer Assigned"
+- HubSpot "Create Task" assigned to hubspot_owner_id: "Win-back sequence launching for [first_name] at [company] — [offer_tier] offer ([discount_pct]% off). Monitor for reactivation.", due = today + 14 days, Priority = discount_pct >= 20 ? "HIGH" : "MEDIUM"
+- ActiveCampaign "Update Contact" (if ac_contact_id exists): set custom fields Win-back Offer = offer_tier, Coupon Code = coupon_code
+- Klaviyo HTTP POST (or native integration if available): update profile properties — winback_offer_tier, coupon_code, discount_pct, offer_description, valid_until (today + validity_days)
+
+ZAP 3 · STEP 5 — Post offer assignment to Slack:
+- Post to Slack #winback-ops: "Offer assigned: [first_name] [last_name] | Tier: [offer_tier] | Discount: [discount_pct]% | Code: [coupon_code if set] | Score: [winback_score]/100 | Sequence launching now."
+- If offer_tier = "Premium": also post to #revenue-recovery: "Premium win-back launching: [customer_email] | LTV: $[ltv] | Code: [coupon_code] | Expected value if recovered: ~$[ltv * 0.5] additional revenue"
+
+===============================================================
+ZAP 4 — WIN-BACK SEQUENCE LAUNCH
+Trigger: Google Sheets "Row Updated" in "Win-back Master Log" where Campaign Status changes to "Offer Assigned"
+===============================================================
+
+PURPOSE: Enrol the customer into the correct Klaviyo flow or Mailchimp Customer Journey based on their offer tier and sequence config, update subscriber profiles with all personalisation tokens, send the first touch immediately, and schedule subsequent touches via the email platform's native automation — then add the customer to ActiveCampaign for CRM-side sequence tracking.
+
+ZAP 4 · STEP 1 — Load full customer and sequence config from trigger row:
+Extract all master log fields: email, first_name, last_name, company, plan_tier, offer_tier, discount_pct, coupon_code, ltv, tenure_months, standard_reason, days_since_churn, hs_contact_id, ac_contact_id, stripe_customer_id
+
+- Google Sheets "Lookup Row" in "Sequence Config" where Offer Tier = offer_tier AND Email # = 1
+- Extract: klaviyo_flow_id, klaviyo_list_id, mailchimp_audience_id, mailchimp_journey_id, ac_automation_id
+
+ZAP 4 · STEP 2 — Determine sequence tool and check preference (Zapier Code):
+// Use Klaviyo as primary; fall back to Mailchimp if customer not in Klaviyo
+// Check if customer has a Klaviyo profile
+const use_klaviyo = klaviyo_list_id !== "" && klaviyo_flow_id !== "";
+const use_mailchimp = !use_klaviyo && mailchimp_audience_id !== "";
+const sequence_tool = use_klaviyo ? "Klaviyo" : use_mailchimp ? "Mailchimp" : "ActiveCampaign";
+// Build personalisation token map
+const valid_until = new Date();
+valid_until.setDate(valid_until.getDate() + parseInt(validity_days || 14));
+const valid_until_formatted = valid_until.toLocaleDateString("en-US", { month:"long", day:"numeric", year:"numeric" });
+const reactivation_url = "https://yourapp.com/reactivate?coupon=" + (coupon_code || "") + "&email=" + encodeURIComponent(email);
+return { sequence_tool, valid_until_formatted, reactivation_url };
+
+ZAP 4 · STEP 3 — Enrol in Klaviyo (if sequence_tool = "Klaviyo"):
+- Klaviyo HTTP POST to Profiles API: https://a.klaviyo.com/api/profiles/
+  Authorization: Klaviyo-API-Key [your private API key]
+  Content-Type: application/json
+  Body: create or update profile with all properties:
+  {
+    "data": {
+      "type": "profile",
+      "attributes": {
+        "email": "[email]",
+        "first_name": "[first_name]",
+        "last_name": "[last_name]",
+        "organization": "[company]",
+        "properties": {
+          "winback_offer_tier": "[offer_tier]",
+          "winback_coupon": "[coupon_code]",
+          "winback_discount_pct": "[discount_pct]",
+          "winback_offer_description": "[offer_description]",
+          "winback_valid_until": "[valid_until_formatted]",
+          "winback_reactivation_url": "[reactivation_url]",
+          "previous_plan": "[plan_tier]",
+          "ltv": "[ltv]",
+          "tenure_months": "[tenure_months]",
+          "churn_reason": "[standard_reason]",
+          "days_since_churn": "[days_since_churn]",
+          "winback_campaign_active": true
+        }
+      }
+    }
+  }
+  Store returned klaviyo_profile_id
+
+- Klaviyo HTTP POST to List Members API: https://a.klaviyo.com/api/lists/[klaviyo_list_id]/relationships/profiles/
+  Body: add profile to the win-back list — this triggers the Klaviyo Flow enrolled on this list
+  The Klaviyo flow (pre-built in Klaviyo with 4 email steps at days 0, 5, 10, and 20) handles all subsequent sends automatically using the profile properties as personalisation tokens
+
+ZAP 4 · STEP 4 — Enrol in Mailchimp (if sequence_tool = "Mailchimp"):
+- Mailchimp "Add or Update Subscriber" in mailchimp_audience_id:
+  email_address = email, status = "subscribed"
+  merge_fields: FNAME = first_name, LNAME = last_name, COMPANY = company, OFFER = offer_tier, COUPON = coupon_code, DISCOUNT = discount_pct, VALIDUNTIL = valid_until_formatted, REACTURL = reactivation_url, PLANWAS = plan_tier, LTV = ltv, CHURNED = standard_reason
+  tags: ["winback-active", "winback-" + offer_tier.toLowerCase(), plan_tier.toLowerCase()]
+- Mailchimp "Add to Customer Journey" (mailchimp_journey_id): enrol the subscriber — Mailchimp Journey handles all 4 email steps via its native scheduling
+- Store returned mailchimp_subscriber_id
+
+ZAP 4 · STEP 5 — Enrol in ActiveCampaign for CRM-side tracking:
+- ActiveCampaign "Create or Update Contact": email, first_name, last_name, organisation = company
+  Custom fields: Winback Offer = offer_tier, Coupon = coupon_code, Discount = discount_pct, LTV = ltv, Churn Reason = standard_reason
+- ActiveCampaign "Add to Automation" using ac_automation_id (your win-back tracking automation — not the email sender; use this to log touchpoints and detect clicks in AC)
+- ActiveCampaign "Add Tag": "winback-active", "winback-[offer_tier lowercase]", "churn-[standard_reason slug]"
+
+ZAP 4 · STEP 6 — Update all records and notify:
+- Google Sheets "Update Row" in Win-back Master Log:
+  Campaign Status = "Active", Sequence Tool = sequence_tool, Klaviyo Profile ID = klaviyo_profile_id (if Klaviyo), Mailchimp Subscriber ID = mailchimp_subscriber_id (if Mailchimp), Email 1 Sent = "Y" (Klaviyo/Mailchimp will handle sends — mark Day 0 email as triggered)
+- HubSpot "Update Contact":
+  "Win-back Status" = "Sequence Active"
+  "Win-back Sequence Tool" = sequence_tool
+  "Win-back Campaign Start Date" = today
+- HubSpot "Log Note" on contact: "Win-back campaign launched [today]. Offer tier: [offer_tier]. Coupon: [coupon_code]. Sequence tool: [sequence_tool]. 4-email sequence active over 20 days."
+- Add suppression entry to prevent immediate re-enrolment: Google Sheets "Create Row" in Suppression List: Email = email, Type = "Recently Contacted", Added At = today, Expires At = today + 30 days
+- Post to Slack #winback-ops: "WIN-BACK LAUNCHED: [first_name] [last_name] | [offer_tier] tier | Coupon: [coupon_code] | Tool: [sequence_tool] | 4-email sequence over 20 days active."
+- If offer_tier = "Premium" or recovery_probability = "High": DM to CS manager Slack ID: "High-value win-back active: [first_name] at [company] ($[ltv] LTV). Premium offer sent. Consider a personal outreach call to complement the email sequence."
+
+===============================================================
+ZAP 5 — REACTIVATION CAPTURE & CAMPAIGN CLOSURE
+Trigger: Stripe "Customer Subscription Created" OR HubSpot "Contact Property Updated" where lifecycle changes to "customer"
+===============================================================
+
+PURPOSE: Detect when a churned customer reactivates (new Stripe subscription or purchase), check if they were in an active win-back campaign, immediately close the campaign, remove them from all active sequences, apply the win-back coupon to their new subscription if not already applied, log the revenue recovered, and celebrate the win.
+
+TRIGGER OPTIONS:
+  Version A — Stripe "Customer Subscription Created" webhook: fires on any new subscription. Extract: customer_id (stripe_customer_id), subscription_id (new), plan.id, plan.amount, status, created, discount (check if a coupon was applied: discount.coupon.id)
+  Version B — HubSpot "Contact Property Updated": lifecyclestage changes back to "customer". Extract: hs_contact_id, email, plan_tier
+  Version C — Stripe "Invoice Paid" webhook: if invoice includes a coupon matching WB- prefix → this is a win-back conversion
+
+ZAP 5 · STEP 1 — Identify customer and check win-back campaign status:
+- Google Sheets "Lookup Row" in Win-back Master Log where Customer ID = stripe_customer_id OR Email = customer_email AND Campaign Status = "Active"
+- Zapier Filter: if no active win-back row found → stop Zap (this is a new customer, not a win-back conversion)
+- If found: extract all master log fields, confirm this is a genuine win-back reactivation
+
+ZAP 5 · STEP 2 — Calculate revenue recovered (Zapier Code — JavaScript):
+// Get new plan amount from Stripe subscription
+const new_plan_amount = parseFloat(new_plan_amount_cents) / 100;
+const billing_interval = new_plan_interval || "month";
+const ltv_original = parseFloat(ltv) || 0;
+// Conservative revenue recovered estimate: 12 months of new plan value
+const revenue_recovered_12m = new_plan_amount * 12;
+// Days from churn to reactivation
+const days_to_winback = Math.floor((new Date() - new Date(churn_date)) / 86400000);
+// Check if win-back coupon was applied to the new subscription
+const coupon_applied = (new_subscription_discount_coupon_id || "").toUpperCase() === (stripe_coupon_id || "").toUpperCase();
+return { new_plan_amount, revenue_recovered_12m, days_to_winback, coupon_applied };
+
+ZAP 5 · STEP 3 — Remove customer from all active sequences immediately:
+- If sequence_tool = "Klaviyo":
+  - Klaviyo HTTP DELETE: remove profile from win-back list (https://a.klaviyo.com/api/lists/[klaviyo_list_id]/relationships/profiles/)
+  - Klaviyo HTTP POST: track event "Win-back Converted" for the profile — this suppresses them from future win-back triggers in Klaviyo flows
+  - Klaviyo: update profile property "winback_campaign_active" = false, "winback_converted" = true
+- If sequence_tool = "Mailchimp":
+  - Mailchimp "Remove Tag" from subscriber: remove "winback-active"
+  - Mailchimp "Add Tag": "winback-converted"
+  - Mailchimp "Update Subscriber" merge fields: clear COUPON, OFFER fields
+- ActiveCampaign "Remove from Automation" using ac_automation_id
+- ActiveCampaign "Remove Tag" "winback-active"; add tag "winback-converted"
+
+ZAP 5 · STEP 4 — Apply win-back coupon to new subscription in Stripe (if not already applied):
+- If NOT coupon_applied AND coupon_code is not empty AND discount_pct > 0:
+  - Stripe HTTP POST to apply coupon: https://api.stripe.com/v1/subscriptions/[new_subscription_id]
+    Body: coupon=[stripe_coupon_id]
+    (This applies the win-back discount retroactively to their new subscription if they didn't use the coupon link directly)
+  - Post to Slack #winback-ops: "Coupon [coupon_code] applied retroactively to [customer_email]'s new subscription [new_subscription_id]."
+
+ZAP 5 · STEP 5 — Update all records with win-back conversion:
+- Google Sheets "Update Row" in Win-back Master Log:
+  Campaign Status = "Won", Reactivated = "Y", Reactivation Date = today, Revenue Recovered = revenue_recovered_12m (12-month estimate)
+- Google Sheets "Delete Row" OR update in Suppression List: remove "Recently Contacted" suppression for this email; add "Reactivated" suppression (suppress for 90 days — don't re-enter into win-back while they're an active customer again)
+- HubSpot "Update Contact":
+  lifecyclestage = "customer"
+  "Win-back Status" = "Converted"
+  "Win-back Reactivation Date" = today
+  "Win-back Revenue Recovered" = revenue_recovered_12m
+  "Days to Win-back" = days_to_winback
+  "Win-back Coupon Applied" = coupon_applied ? "Y" : "Retroactively applied"
+- HubSpot "Log Note": "WIN-BACK SUCCESS: Customer reactivated [today]. Days since churn: [days_since_churn]. Days to win-back: [days_to_winback]. Offer tier: [offer_tier]. Coupon applied: [coupon_applied]. Est. 12-month recovery: $[revenue_recovered_12m]."
+- ActiveCampaign "Add Tag": "winback-won"
+
+ZAP 5 · STEP 6 — Celebrate the win across all channels:
+- Post to Slack #revenue-recovery:
+  "WIN-BACK SUCCESS!
+  Customer: [first_name] [last_name] ([customer_email])
+  Offer tier: [offer_tier] | Discount used: [discount_pct]%
+  LTV at churn: $[ltv] | Est. 12-month recovery: $[revenue_recovered_12m]
+  Days to win-back: [days_to_winback] | Churn reason was: [standard_reason]
+  Sequence tool: [sequence_tool] | Coupon: [coupon_code]"
+- Post to Slack #winback-ops: same message with additional: "Campaign closed. Sequences removed. Reactivated suppression added for 90 days."
+- DM to CS manager: "Win-back converted: [first_name] at [company] — $[revenue_recovered_12m] estimated annual recovery. Great result from the [offer_tier] offer campaign."
+
+===============================================================
+ZAP 6 — WEEKLY REVENUE RECOVERY DIGEST
+Trigger: Schedule — every Monday at 7:30 AM
+===============================================================
+
+PURPOSE: Read all win-back campaign activity from the past 7 days and the full active pipeline, calculate recovery metrics, segment performance by offer tier and churn reason, compute estimated revenue recovered, and deliver a structured weekly briefing to leadership.
+
+ZAP 6 · STEP 1 — Load win-back data from Google Sheets:
+- Google Sheets "Get Many Rows" from "Win-back Master Log" — all rows
+- Filter in Code step to last 7 days and active campaigns
+
+ZAP 6 · STEP 2 — Calculate win-back KPIs (Zapier Code — JavaScript):
+const all = JSON.parse(winback_log_json);
+const today = new Date();
+const sevenDaysAgo = new Date(today - 7 * 86400000);
+
+// This week's activity
+const entered_week = all.filter(r => new Date(r.fields["Timestamp"]) >= sevenDaysAgo);
+const launched_week = entered_week.filter(r => ["Active","Won","Lost"].includes(r.fields["Campaign Status"]));
+const won_week = all.filter(r => r.fields["Reactivated"] === "Y" && new Date(r.fields["Reactivation Date"]) >= sevenDaysAgo);
+const active = all.filter(r => r.fields["Campaign Status"] === "Active");
+const suppressed = all.filter(r => r.fields["Campaign Status"] === "Suppressed");
+
+// Revenue recovered this week
+const revenue_recovered = won_week.reduce((s,r) => s + parseFloat(r.fields["Revenue Recovered"]||0), 0);
+// Pipeline value (LTV of all active campaigns)
+const pipeline_ltv = active.reduce((s,r) => s + parseFloat(r.fields["LTV"]||0), 0);
+// Win rate
+const total_concluded = all.filter(r => ["Won","Lost"].includes(r.fields["Campaign Status"])).length;
+const total_won = all.filter(r => r.fields["Campaign Status"] === "Won").length;
+const win_rate = total_concluded > 0 ? Math.round(total_won / total_concluded * 100) : 0;
+// Average days to win-back
+const winback_times = won_week.filter(r => r.fields["Days to Win-back"]).map(r => parseInt(r.fields["Days to Win-back"]||0));
+const avg_days = winback_times.length > 0 ? Math.round(winback_times.reduce((a,b)=>a+b,0)/winback_times.length) : 0;
+// Offer tier performance
+const by_tier = {};
+won_week.forEach(r => { const t=r.fields["Offer Tier"]||"Unknown"; if(!by_tier[t]) by_tier[t]={won:0,total:0}; by_tier[t].won++; });
+active.forEach(r => { const t=r.fields["Offer Tier"]||"Unknown"; if(!by_tier[t]) by_tier[t]={won:0,total:0}; by_tier[t].total++; });
+const tier_breakdown = Object.entries(by_tier).map(([k,v])=>k+": "+v.won+" won").join(" | ");
+// Top churn reason in pipeline
+const reason_counts = {};
+active.forEach(r => { const re=r.fields["Cancellation Reason"]||"Unknown"; reason_counts[re]=(reason_counts[re]||0)+1; });
+const top_reason = Object.entries(reason_counts).sort((a,b)=>b[1]-a[1])[0]?.[0] || "N/A";
+// Avg score
+const avg_score = active.length > 0 ? Math.round(active.reduce((s,r)=>s+parseFloat(r.fields["Win-back Score"]||0),0)/active.length) : 0;
+
+return {
+  entered_this_week: entered_week.length,
+  campaigns_launched: launched_week.length,
+  reactivations_this_week: won_week.length,
+  revenue_recovered: revenue_recovered.toFixed(2),
+  active_campaigns: active.length,
+  pipeline_ltv: pipeline_ltv.toFixed(2),
+  win_rate, avg_days_to_winback: avg_days,
+  tier_breakdown, top_churn_reason: top_reason,
+  avg_winback_score: avg_score,
+  suppressed_count: suppressed.length
+};
+
+ZAP 6 · STEP 3 — Update Weekly Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Weekly Digest Summary":
+  Week Of = today's date, Churned Entered = entered_this_week, Campaigns Launched = campaigns_launched, Reactivations = reactivations_this_week, Revenue Recovered = revenue_recovered, Win Rate % = win_rate, Avg Days to Win-back = avg_days_to_winback, Top Offer Tier = tier_breakdown, Top Churn Reason = top_churn_reason, Avg Win-back Score = avg_winback_score
+
+ZAP 6 · STEP 4 — Post to Slack #revenue-recovery:
+- Post structured message:
+  "WEEKLY WIN-BACK REPORT — [Week of date]
+  ─────────────────────────────
+  New churned entered: [entered_this_week] | Campaigns launched: [campaigns_launched]
+  Reactivations this week: [reactivations_this_week] | Revenue recovered: $[revenue_recovered]
+  ─────────────────────────────
+  Active pipeline: [active_campaigns] campaigns | Pipeline LTV: $[pipeline_ltv]
+  All-time win rate: [win_rate]% | Avg days to win-back: [avg_days_to_winback] days
+  Avg win-back score: [avg_winback_score]/100
+  ─────────────────────────────
+  Offer tier wins: [tier_breakdown]
+  Top churn reason in pipeline: [top_churn_reason]
+  Suppressed (ineligible): [suppressed_count]"
+
+ZAP 6 · STEP 5 — Send Gmail digest to leadership:
+- Gmail "Send Email" to CS and revenue leadership distribution list:
+  Subject: "Weekly Win-back Report — $[revenue_recovered] Recovered — [Win Rate]% Win Rate"
+  Body: full digest with all KPIs plus a section for "High-Value Campaigns to Watch" (list the top 5 active campaigns by LTV from active_campaigns data, with name, email, LTV, score, offer tier, and days since campaign start) — include a link to the Win-back Master Log Google Sheet
+
+===============================================================
+GLOBAL ERROR HANDLING (all six Zaps):
+===============================================================
+- After every Stripe HTTP API call, check the response status code; if 401 → Slack alert to #winback-ops "Stripe auth failure — check API key"; stop Zap; if 429 (rate limit) → Zapier Delay 30 seconds then retry once; if 404 (customer not found) → log to master log Notes and stop Zap gracefully
+- After every Klaviyo HTTP API call, confirm a valid profile ID or list membership result; if 429 (Klaviyo rate limit) → delay 5 seconds and retry; if 400 → log the full error body to master log Notes and Slack alert
+- If Mailchimp "Add Subscriber" returns error 214 (member unsubscribed) → immediately add to Suppression List as "Unsubscribed" and stop the Zap — never attempt to re-subscribe an unsubscribed contact
+- If Google Sheets Offer Tier Rules lookup returns no matching rule → use Rule ID 4 (None tier / no discount) as universal fallback; log "Default offer tier used — check Offer Tier Rules configuration" in master log Notes
+- If ActiveCampaign action fails → log the error; continue with Klaviyo/Mailchimp and HubSpot steps without stopping; flag "AC sync failed" in master log Notes
+- If HubSpot contact not found for a Stripe customer → create a new HubSpot contact with available Stripe data before proceeding; do not stop the Zap on missing HubSpot contact
+- If Stripe coupon creation fails (e.g. coupon code already exists) → append a timestamp suffix to coupon_code and retry once; if second attempt fails → set coupon_code = "" and proceed with a no-discount offer; log "Coupon creation failed" in master log and Slack alert to #winback-ops
+- All six Zaps must have Zapier's built-in error notification emails enabled and directed to the automation owner
+- For all scheduled Zaps (Zap 1 Version D, Zap 6): add a startup Filter confirming the Win-back Master Log has at least one row; if empty → send Slack alert to #winback-ops and stop gracefully
+- Suppression checks in Zaps 1 and 4 are mandatory — a missing suppression check risks sending win-back emails to active customers or unsubscribed contacts. Add a Zapier Filter immediately after each suppression lookup to confirm the check completed successfully before proceeding to any email platform action
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Follow-ups
+
+Zapier Prompt
+Build a lapsed customer follow-up automation called "Follow-ups" that continuously scans for customers who have gone quiet — detecting inactivity signals from HubSpot and ActiveCampaign — scores each lapsed contact on recovery likelihood using engagement history, purchase value, and days lapsed, launches a behaviour-specific multi-touch re-engagement sequence via Gmail and ActiveCampaign, fires supplementary SMS nudges via Twilio at critical touchpoints, delivers contextual in-app messages via Intercom, detects the moment a lapsed customer re-engages and closes the follow-up loop instantly, and reports weekly re-entry rates to leadership — bringing lapsed customers back into the funnel with zero manual outreach.
+
+ZAPIER APPS TO USE:
+- ActiveCampaign (create/update contact, add to automation, remove from automation, add tag, remove tag, get contact, search contacts, create deal)
+- HubSpot (get contact, update contact, search contacts, create task, log note, update lifecycle stage, update deal stage)
+- Gmail (send email, apply label, search messages — for personal 1:1 rep emails on high-value contacts)
+- Twilio (send SMS message — for high-value and critical-stage nudges)
+- Intercom (get user, update user, send in-app message, create conversation, add tag, remove tag, add note)
+- Google Sheets (follow-up master log, lapse tier rules, sequence config, suppression list, re-entry log, weekly digest summary, rep directory)
+- Slack (post to #reengagement-ops, post to #lapsed-critical, DM to assigned rep)
+
+BUILD AS SIX SEPARATE ZAPS. Google Sheets is the coordination and deduplication layer. HubSpot is the CRM system of record. ActiveCampaign is the primary email sequence engine.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Follow-up Engine" with the following tabs:
+
+1. "Follow-up Master Log" — one row per lapsed contact, updated by all Zaps
+   Columns: Timestamp | Contact ID | Email | First Name | Last Name | Company | Segment | Plan Tier | Last Activity Date | Days Lapsed | Lapse Type (Inactive/No Purchase/Disengaged Email/No Login) | Lapse Score (0–100) | Recovery Tier (Low/Medium/High/Critical) | Sequence Name | Sequence Tool (AC/Gmail/Both) | AC Contact ID | HubSpot Contact ID | Intercom User ID | Email 1 Sent | Email 2 Sent | Email 3 Sent | Email 4 Sent (Break-up) | SMS 1 Sent | SMS 2 Sent | Intercom Sent | Re-engaged (Y/N) | Re-engagement Date | Re-engagement Signal | Days to Re-engage | Assigned Rep | Campaign Status (Queued/Active/Re-engaged/Lost/Suppressed) | Suppression Reason | Notes
+
+2. "Lapse Tier Rules" — maps lapse score and days lapsed to recovery tier and sequence
+   Columns: Rule ID | Score Min | Score Max | Days Lapsed Min | Days Lapsed Max | Recovery Tier | Sequence Name | AC Automation ID | Gmail Required (Y/N) | SMS Required (Y/N) | Intercom Required (Y/N) | Rep Outreach Required (Y/N) | Notes
+   Pre-populate:
+   "1 | 70 | 100 | 1 | 30 | Critical | High-Value Re-engagement | ac_auto_critical | Y | Y | Y | Y | High-value contacts lapsed <30d"
+   "2 | 50 | 69 | 1 | 60 | High | Priority Re-engagement | ac_auto_high | Y | Y | Y | N | Solid contacts lapsed <60d"
+   "3 | 30 | 49 | 31 | 90 | Medium | Standard Re-engagement | ac_auto_medium | N | N | Y | N | Mid-tier lapsed 31–90d"
+   "4 | 0 | 29 | 61 | 180 | Low | Nurture Re-engagement | ac_auto_low | N | N | N | N | Low-value or long-lapsed"
+
+3. "Sequence Config" — defines timing and templates per sequence and touch number
+   Columns: Sequence Name | Touch # | Delay Days | Channel (Email/SMS/Intercom) | Subject Line Template | Body Template ID | AC Automation ID | AC Email ID | Twilio From Number | Intercom Message Template | Notes
+   Example:
+   "High-Value Re-engagement | 1 | 0 | Email | We miss you, {{first_name}} — a personal note from {{rep_name}} | tmpl_hv_email1 | ac_auto_critical | | | | Immediate personal email from rep"
+   "High-Value Re-engagement | 2 | 3 | SMS | | | | | +15551234567 | | SMS nudge day 3"
+   "High-Value Re-engagement | 3 | 7 | Email | {{first_name}}, here's something we built for you | tmpl_hv_email2 | | | | | Value-add email day 7"
+   "High-Value Re-engagement | 4 | 14 | Intercom | | | | | | Hi {{first_name}}, just checking in — still there? | In-app day 14"
+   "High-Value Re-engagement | 5 | 21 | Email | Should I close the loop, {{first_name}}? | tmpl_hv_breakup | | | | | Break-up email day 21"
+
+4. "Suppression List" — prevents duplicate follow-ups and ineligible contacts
+   Columns: Email | Suppression Type (Unsubscribed/Active Customer/Max Touches/Recently Contacted/Opted Out SMS/Do Not Contact) | Added At | Expires At | Notes
+
+5. "Re-entry Log" — append-only record of every re-engagement event
+   Columns: Timestamp | Contact ID | Email | Company | Recovery Tier | Re-engagement Signal | Days Lapsed | Days to Re-engage | Touch That Triggered Re-entry | Rep Assigned | Notes
+
+6. "Rep Directory" — maps contact segment/tier to assigned rep
+   Columns: Segment | Plan Tier | Rep Name | Rep Email | Rep Slack ID | HubSpot Owner ID | AC Owner ID | Calendly Link
+
+7. "Weekly Digest Summary" — updated by Zap 6 each Monday
+   Columns: Week Of | Lapsed Detected | Campaigns Launched | Re-engagements | Re-entry Rate % | Avg Days to Re-engage | Top Lapse Type | Top Re-entry Signal | Critical Contacts Active | Notes
+
+===============================================================
+ZAP 1 — LAPSE DETECTION & INTAKE
+Trigger: customer goes quiet — detected from multiple signals
+===============================================================
+
+PURPOSE: Scan HubSpot and ActiveCampaign for customers who have lapsed based on inactivity thresholds, validate them against suppression rules, and write a "Queued" record to the Follow-up Master Log to trigger Zap 2.
+
+TRIGGER OPTIONS (build separate versions — all feed into identical downstream steps):
+  Version A — Schedule (daily at 6:30 AM): scan HubSpot for contacts where:
+    - lifecyclestage = "customer" OR "lead"
+    - last_activity_date or last_contacted <= [lapse_threshold] days ago (configurable: 14 days for active segments, 30 days for standard, 60 days for nurture)
+    - "Follow-up Status" custom property is empty or "None"
+    - "Unsubscribed" property = false
+    HubSpot "Search Contacts" using filter groups — batch up to 100 contacts per run
+  Version B — HubSpot "Contact Property Updated": fires when last_activity_date hasn't changed for X days. Use this in conjunction with a HubSpot workflow that sets a custom property "Lapsed Flag" = true after X days of inactivity — the Zapier trigger detects the property change
+  Version C — ActiveCampaign "Contact Tag Added": fires when AC adds a "lapsed" tag (configure in AC automation: if last email open > 30 days AND last click > 60 days → add tag "lapsed-detected")
+  Version D — Schedule (weekly Sunday 8 PM): scan for contacts who have never made a second purchase — using HubSpot filter: number_of_purchases = 1 AND last_purchase_date > 30 days ago (custom properties)
+
+ZAP 1 · STEP 1 — Retrieve full contact profile from HubSpot:
+- HubSpot "Get Contact" by email or hs_contact_id: retrieve all properties including:
+  hs_contact_id, email, firstname, lastname, company, jobtitle, lifecyclestage, hs_lead_source,
+  plan_tier (custom), last_activity_date, last_contacted, last_purchase_date (custom),
+  number_of_purchases (custom), total_revenue (custom), hubspot_owner_id,
+  hs_email_open_rate (custom if tracked), hs_email_click_rate (custom if tracked),
+  follow_up_status (custom), unsubscribed, associated_deal_id, num_associated_deals,
+  nps_score (custom if tracked), intercom_user_id (custom), segment (custom)
+- ActiveCampaign "Get Contact" by email: retrieve ac_contact_id, ac_tags, ac_score, last_updated, automation_ids_active (to detect if already in an AC automation)
+- Intercom "Get User" by email: retrieve intercom_user_id, session_count, last_seen_at, last_request_at, custom attributes
+
+ZAP 1 · STEP 2 — Calculate lapse metrics (Zapier Code — JavaScript):
+const today = new Date();
+const last_active = new Date(last_activity_date || last_contacted || last_purchase_date || created_at);
+const days_lapsed = Math.floor((today - last_active) / 86400000);
+
+// Classify lapse type
+let lapse_type = "Inactive";
+const email_open_rate = parseFloat(hs_email_open_rate || 0);
+const session_count = parseInt(intercom_session_count || 0);
+const last_seen_days = last_seen_at ? Math.floor((today - new Date(last_seen_at * 1000)) / 86400000) : 999;
+const num_purchases = parseInt(number_of_purchases || 0);
+
+if (num_purchases === 0 || (num_purchases === 1 && days_lapsed >= 30)) lapse_type = "No Purchase";
+else if (email_open_rate < 0.05 && days_lapsed >= 30) lapse_type = "Disengaged Email";
+else if (last_seen_days >= 14 && session_count > 0) lapse_type = "No Login";
+else lapse_type = "Inactive";
+
+// Check if already in active AC automation for re-engagement
+const already_in_sequence = (ac_automation_ids_active || "").includes("ac_auto_");
+
+return { days_lapsed, lapse_type, already_in_sequence, last_seen_days, num_purchases };
+
+ZAP 1 · STEP 3 — Run all suppression checks (Google Sheets "Suppression List"):
+Run four sequential lookups:
+  Check 1: Email + Suppression Type = "Unsubscribed" → if found: stop, log "Suppressed — Unsubscribed"
+  Check 2: Email + Suppression Type = "Active Customer" AND Expires At >= today → if found: stop (contact reactivated recently)
+  Check 3: Email + Suppression Type = "Max Touches" → if found: stop (exhausted all follow-up touches with no response)
+  Check 4: Email + Suppression Type = "Recently Contacted" AND Expires At >= today → if found: stop (re-entry suppression window active)
+  Check 5: already_in_sequence = true → stop (already running in AC re-engagement automation)
+- Zapier Filter: if any suppression found → Google Sheets "Update Row" or "Create Row" in Follow-up Master Log with Campaign Status = "Suppressed", Suppression Reason = [type found] → stop Zap
+
+ZAP 1 · STEP 4 — Validate lapse window and minimum threshold (Zapier Code + Filter):
+const min_lapse_days = 14; // minimum days before follow-up triggers
+const max_lapse_days = 180; // don't pursue contacts lapsed more than 6 months
+const total_rev = parseFloat(total_revenue || 0);
+const min_revenue = 0; // include all contacts; raise if you want revenue-qualified only
+const within_window = days_lapsed >= min_lapse_days && days_lapsed <= max_lapse_days;
+const is_qualified = within_window; // add && total_rev >= min_revenue if needed
+return { is_qualified, within_window, total_rev };
+- Zapier Filter: if !is_qualified → stop gracefully; no log needed for out-of-window contacts
+
+ZAP 1 · STEP 5 — Load rep assignment (Google Sheets "Rep Directory" lookup):
+- Google Sheets "Lookup Row" where Segment = contact_segment AND Plan Tier = plan_tier
+- If no match: use default row where Segment = "Default"
+- Extract: rep_name, rep_email, rep_slack_id, rep_hubspot_owner_id, rep_ac_owner_id, rep_calendly_link
+
+ZAP 1 · STEP 6 — Write to Follow-up Master Log and update HubSpot:
+- Google Sheets "Create Row" in "Follow-up Master Log":
+  Timestamp = today, Contact ID = hs_contact_id, Email = email, First Name = firstname, Last Name = lastname, Company = company, Segment = segment, Plan Tier = plan_tier, Last Activity Date = last_active ISO, Days Lapsed = days_lapsed, Lapse Type = lapse_type, Campaign Status = "Queued", AC Contact ID = ac_contact_id, HubSpot Contact ID = hs_contact_id, Intercom User ID = intercom_user_id, Assigned Rep = rep_name, Notes = ""
+- HubSpot "Update Contact":
+  "Follow-up Status" = "Queued" (custom property)
+  "Days Lapsed" = days_lapsed (custom property)
+  "Lapse Type" = lapse_type (custom property)
+  "Follow-up Campaign Start" = today ISO
+- Post to Slack #reengagement-ops: "Lapsed contact detected: [firstname] [lastname] ([email]) | [company] | Lapsed: [days_lapsed] days | Type: [lapse_type] | LTV: $[total_rev] | Scoring now."
+
+===============================================================
+ZAP 2 — LAPSE SCORE CALCULATION
+Trigger: Google Sheets "New Row" in "Follow-up Master Log" where Campaign Status = "Queued"
+===============================================================
+
+PURPOSE: Score every queued lapsed contact on their re-engagement likelihood using revenue value, tenure, lapse type, engagement depth, and recency — and update the master log with score and recovery tier to trigger Zap 3.
+
+ZAP 2 · STEP 1 — Load contact data from trigger row and HubSpot enrichment:
+From trigger row: email, hs_contact_id, ac_contact_id, days_lapsed, lapse_type, plan_tier, segment, intercom_user_id
+- HubSpot "Get Contact": total_revenue, num_purchases, last_purchase_date, number_of_sessions, hs_email_open_rate, hs_email_click_rate, nps_score, hubspot_owner_id, lifecyclestage, num_associated_deals
+- Intercom "Get User": session_count, last_seen_at, custom_attributes
+
+ZAP 2 · STEP 2 — Calculate lapse score (Zapier Code — JavaScript):
+let score = 0;
+const reasons = [];
+
+// A. Revenue / purchase value (max 30 pts)
+const rev = parseFloat(total_revenue) || 0;
+if (rev >= 5000) { score += 30; reasons.push("High LTV: $" + rev); }
+else if (rev >= 1000) { score += 22; reasons.push("Strong LTV: $" + rev); }
+else if (rev >= 200) { score += 14; reasons.push("Moderate LTV: $" + rev); }
+else if (rev >= 10) { score += 7; reasons.push("Some LTV: $" + rev); }
+else { score += 2; reasons.push("Low LTV"); }
+
+// B. Purchase frequency (max 15 pts)
+const purchases = parseInt(num_purchases) || 0;
+if (purchases >= 5) { score += 15; reasons.push("Repeat buyer: " + purchases + " purchases"); }
+else if (purchases >= 3) { score += 10; reasons.push("Multiple purchases"); }
+else if (purchases >= 1) { score += 5; reasons.push("Single purchase"); }
+
+// C. Lapse recency (max 25 pts) — fewer days = more recoverable
+const days = parseInt(days_lapsed) || 0;
+if (days <= 14) { score += 25; reasons.push("Very recent lapse: " + days + "d"); }
+else if (days <= 30) { score += 20; reasons.push("Recent lapse: " + days + "d"); }
+else if (days <= 60) { score += 13; reasons.push("Moderate lapse: " + days + "d"); }
+else if (days <= 90) { score += 7; reasons.push("Long lapse: " + days + "d"); }
+else { score += 2; reasons.push("Very long lapse: " + days + "d"); }
+
+// D. Lapse type recoverability (max 15 pts)
+const lapse_scores = {
+  "No Login": 15, "No Purchase": 12, "Inactive": 10, "Disengaged Email": 5
+};
+const lapse_pts = lapse_scores[lapse_type] || 8;
+score += lapse_pts;
+reasons.push("Lapse type: " + lapse_type);
+
+// E. Historical engagement (max 15 pts)
+const open_rate = parseFloat(hs_email_open_rate || 0);
+const sessions = parseInt(session_count || 0);
+const nps = parseInt(nps_score || 0);
+if (open_rate >= 0.3 || sessions >= 20 || nps >= 8) { score += 15; reasons.push("Strong engagement history"); }
+else if (open_rate >= 0.15 || sessions >= 5) { score += 10; reasons.push("Moderate engagement"); }
+else if (sessions >= 1) { score += 5; reasons.push("Some session history"); }
+else { score += 2; reasons.push("Low historical engagement"); }
+
+score = Math.min(100, Math.max(0, Math.round(score)));
+
+let recovery_tier = "Low";
+if (score >= 70) recovery_tier = "Critical";
+else if (score >= 50) recovery_tier = "High";
+else if (score >= 30) recovery_tier = "Medium";
+
+return { lapse_score: score, recovery_tier, score_reasons: reasons.join(" | ") };
+
+ZAP 2 · STEP 3 — Load matching lapse tier rule (Google Sheets "Lapse Tier Rules"):
+- Google Sheets "Get Many Rows" from "Lapse Tier Rules"
+- Use Code step to find matching rule:
+const rules = JSON.parse(lapse_tier_rules_json);
+const matched = rules.find(r =>
+  lapse_score >= parseInt(r.score_min) && lapse_score <= parseInt(r.score_max) &&
+  days_lapsed >= parseInt(r.days_lapsed_min) && days_lapsed <= parseInt(r.days_lapsed_max)
+) || rules[rules.length - 1]; // fallback to last rule
+return {
+  sequence_name: matched.sequence_name,
+  ac_automation_id: matched.ac_automation_id,
+  gmail_required: matched.gmail_required === "Y",
+  sms_required: matched.sms_required === "Y",
+  intercom_required: matched.intercom_required === "Y",
+  rep_outreach_required: matched.rep_outreach_required === "Y"
+};
+
+ZAP 2 · STEP 4 — Update master log with score and trigger Zap 3:
+- Google Sheets "Update Row" (find by Email AND Campaign Status = "Queued"):
+  Lapse Score = lapse_score, Recovery Tier = recovery_tier, Sequence Name = sequence_name, Campaign Status = "Scored", Notes = score_reasons
+- HubSpot "Update Contact":
+  "Lapse Score" = lapse_score (custom property)
+  "Recovery Tier" = recovery_tier (custom property)
+  "Follow-up Sequence" = sequence_name (custom property)
+  "Follow-up Status" = "Scored"
+- Post to Slack #reengagement-ops: "Lapse score: [firstname] [lastname] | Score: [lapse_score]/100 | Tier: [recovery_tier] | Lapse: [days_lapsed]d ([lapse_type]) | Sequence: [sequence_name]"
+- If recovery_tier = "Critical": also post to #lapsed-critical: "CRITICAL LAPSED: [firstname] at [company] | Score: [lapse_score] | LTV: $[total_revenue] | [days_lapsed]d lapsed. High-priority re-engagement launching now."
+
+===============================================================
+ZAP 3 — SEQUENCE LAUNCH (EMAIL + INTERCOM)
+Trigger: Google Sheets "Row Updated" in "Follow-up Master Log" where Campaign Status changes to "Scored"
+===============================================================
+
+PURPOSE: Enrol the lapsed contact in the correct ActiveCampaign re-engagement automation, fire a personal Gmail email for high-value contacts, launch a contextual Intercom in-app message if the customer is a product user, update all platform profiles with follow-up metadata, and set the campaign to "Active".
+
+ZAP 3 · STEP 1 — Load full profile from trigger row and resolve all IDs:
+From trigger row: email, firstname, lastname, company, plan_tier, lapse_score, recovery_tier, sequence_name, ac_automation_id, ac_contact_id, hs_contact_id, intercom_user_id, days_lapsed, lapse_type, total_revenue, assigned_rep, gmail_required, sms_required, intercom_required, rep_outreach_required
+- Load rep details: Google Sheets "Lookup Row" in "Rep Directory" by Assigned Rep name → extract rep_name, rep_email, rep_slack_id, rep_calendly_link
+
+ZAP 3 · STEP 2 — Build personalisation token map (Zapier Code — JavaScript):
+const today = new Date();
+const last_active_formatted = new Date(last_activity_date).toLocaleDateString("en-US", { month:"long", day:"numeric", year:"numeric" });
+const reengagement_url = "https://yourapp.com/login?ref=reengagement&email=" + encodeURIComponent(email);
+const first_name_clean = (firstname || email.split("@")[0]).trim();
+// Build a personalised "what they're missing" hook based on lapse type
+let value_hook = "";
+if (lapse_type === "No Login") value_hook = "a lot has changed since you last logged in — here's what's new for you";
+else if (lapse_type === "No Purchase") value_hook = "we'd love to help you find exactly what you're looking for";
+else if (lapse_type === "Disengaged Email") value_hook = "we'll keep this short — just one thing we thought you'd want to know";
+else value_hook = "we noticed you haven't been around lately and wanted to check in";
+
+return { first_name_clean, last_active_formatted, reengagement_url, value_hook, today_formatted: today.toLocaleDateString("en-US", { month:"long", day:"numeric", year:"numeric" }) };
+
+ZAP 3 · STEP 3 — Enrol in ActiveCampaign re-engagement automation:
+- ActiveCampaign "Add to Automation" using ac_automation_id and ac_contact_id
+- ActiveCampaign "Add Tag": "reengagement-active", "reengagement-[recovery_tier lowercase]", "lapse-[lapse_type slug]", "sequence-[sequence_name slug]"
+- ActiveCampaign "Update Contact" custom fields:
+  Lapse Score = lapse_score, Recovery Tier = recovery_tier, Days Lapsed = days_lapsed, Lapse Type = lapse_type, Re-engagement Start = today ISO, Assigned Rep = rep_name, Rep Calendly = rep_calendly_link, Value Hook = value_hook, Reengagement URL = reengagement_url
+- Store confirmation that AC automation was started
+
+ZAP 3 · STEP 4 — Send personal Gmail email for Critical and High tiers (if gmail_required = true):
+- Gmail "Send Email":
+  - To: email
+  - From: rep_email (rep's connected Gmail account)
+  - Reply-To: rep_email
+  - Subject (vary by recovery_tier and lapse_type):
+    Critical: "Been a while, [first_name_clean] — wanted to reach out personally"
+    High: "A quick note, [first_name_clean]"
+    Medium: skipped (AC handles this)
+  - Body (personalised, conversational — NOT marketing-style):
+    "Hi [first_name_clean],
+
+    [value_hook].
+
+    I noticed it's been [days_lapsed] days since we last connected — I wanted to reach out personally rather than send another automated email.
+
+    [If lapse_type = "No Login":] A lot has changed since you were last in [product name]. We've shipped [relevant recent feature relevant to their segment] that I think you'd find genuinely useful for [company].
+
+    [If lapse_type = "No Purchase":] I'd love to understand what you're looking for — a 10-minute call could save us both a lot of back and forth. Here's my calendar if that sounds useful: [rep_calendly_link]
+
+    [If lapse_type = "Disengaged Email":] I'll keep this short — I just wanted to make sure we're still on your radar. No pressure at all.
+
+    Is there anything I can help with? Just reply here — I read every message personally.
+
+    [rep_name]
+    [company name]"
+  - Apply Gmail label: "Re-engagement — [recovery_tier] — [lapse_type]"
+- HubSpot "Log Note" on contact: "Personal re-engagement email sent from [rep_name] to [email] on [today]. Lapse score: [lapse_score]. Recovery tier: [recovery_tier]. Gmail label applied."
+
+ZAP 3 · STEP 5 — Send Intercom in-app message (if intercom_required = true AND user has logged in recently):
+- Intercom "Get User" by email: check last_seen_at — only send Intercom message if last_seen_at within last 90 days (user likely still uses product)
+- Zapier Filter: only proceed with Intercom if last_seen_at is within 90 days
+- Intercom "Send In-App Message":
+  Message type: "chat" (appears as chat bubble on next login)
+  From: rep_name (if recovery_tier = "Critical") OR "The Team"
+  Body (personalised by lapse_type):
+    No Login: "Hey [first_name_clean], we noticed you haven't been in for a while — wanted to make sure everything's OK. A lot has changed since [last_active_formatted]. Can I show you what's new? 👋"
+    No Purchase: "Hi [first_name_clean], still looking for the right fit? I'd love to help — reply here and let me know what you're trying to accomplish."
+    Disengaged Email: "Hi [first_name_clean], just a quick check-in. We've been sending emails but wanted to reach out in here too. Anything I can help with?"
+    Inactive: "Hey [first_name_clean], been a while! Is there anything stopping you from getting value out of [product]? I'm here to help."
+- Intercom "Add Tag": "reengagement-active", "lapse-[lapse_type slug]"
+- Intercom "Update User" custom attributes: reengagement_active = true, reengagement_start = today ISO, lapse_score = lapse_score, rep_name = rep_name
+
+ZAP 3 · STEP 6 — Alert rep and update all records:
+- If rep_outreach_required = true: Slack DM to rep_slack_id:
+  "Re-engagement launched for high-value lapsed contact: [first_name_clean] [lastname] at [company]. Score: [lapse_score]/100 ([recovery_tier]). Lapsed [days_lapsed] days ([lapse_type]). LTV: $[total_revenue]. Personal email sent from your Gmail. Please follow up with a call if no response in 5 days. HubSpot: [hs_contact_link]. Calendly: [rep_calendly_link]."
+- Google Sheets "Update Row" in Follow-up Master Log:
+  Campaign Status = "Active", Email 1 Sent = "Y" (if Gmail sent), Intercom Sent = "Y" (if Intercom sent)
+- HubSpot "Update Contact":
+  "Follow-up Status" = "Sequence Active"
+  "Re-engagement Email Sent" = today ISO (custom property)
+- Add to Suppression List (prevent parallel duplicate campaigns): Google Sheets "Create Row" in Suppression List: Email = email, Type = "Recently Contacted", Added At = today, Expires At = today + 30 days
+- Post to Slack #reengagement-ops: "SEQUENCE ACTIVE: [first_name_clean] [lastname] | [company] | [recovery_tier] tier | [sequence_name] | Tools: AC + [gmail_required ? 'Gmail' : ''] + [intercom_required ? 'Intercom' : ''] | Rep: [rep_name]"
+
+===============================================================
+ZAP 4 — SMS TOUCHPOINTS (TWILIO)
+Trigger: Schedule — runs every weekday at 10:00 AM
+===============================================================
+
+PURPOSE: For every active re-engagement campaign where SMS is required, check the correct touch day, send a personalised Twilio SMS at the right moment in the sequence, and log the send to prevent duplicate sends.
+
+ZAP 4 · STEP 1 — Load all active SMS-eligible contacts from Follow-up Master Log:
+- Google Sheets "Get Many Rows" from "Follow-up Master Log" where Campaign Status = "Active" AND Recovery Tier IN ("Critical", "High")
+- Filter in Code step: only contacts where sms_required = "Y" (based on sequence config)
+- For each contact: calculate days_since_sequence_start = today - Timestamp (from master log row)
+- Load SMS touch schedule from "Sequence Config" for their sequence_name where Channel = "SMS"
+- Determine which SMS touches should fire today based on days_since_sequence_start vs Delay Days in sequence config
+
+ZAP 4 · STEP 2 — For each eligible SMS touch, run dedup check:
+- Google Sheets "Lookup Row" in Suppression List where Email = contact_email AND Suppression Type = "Opted Out SMS" → if found: skip SMS for this contact
+- Check Follow-up Master Log: if SMS 1 Sent = "Y" AND today's touch = Touch 1 → skip (already sent)
+- Check Follow-up Master Log: if SMS 2 Sent = "Y" AND today's touch = Touch 2 → skip
+
+ZAP 4 · STEP 3 — Retrieve contact's phone number from HubSpot:
+- HubSpot "Get Contact" by hs_contact_id: retrieve phone (mobile preferred), mobilephone
+- Normalise phone using Zapier Code: strip non-numeric characters, add +1 country code if US number missing country code
+- Zapier Filter: only proceed if a valid phone number >= 10 digits is available
+
+ZAP 4 · STEP 4 — Send SMS via Twilio (Zapier Looping per eligible contact):
+For each contact on the correct SMS touch day:
+- Twilio "Send SMS Message":
+  - To: normalised_phone
+  - From: twilio_phone_number (stored as constant, from Sequence Config row)
+  - Body (personalised per touch number):
+
+  SMS Touch 1 (Day 3):
+  "Hi [first_name_clean], this is [rep_name] from [company]. I sent you an email a few days ago — just wanted to make sure it didn't get buried. Would love to reconnect. Reply YES to book a call or STOP to opt out."
+
+  SMS Touch 2 (Day 10 — final SMS):
+  "Hey [first_name_clean], [rep_name] here — one last check-in before I close the loop. We'd love to have you back. Here's a quick way to reconnect: [reengagement_url] — or reply STOP to opt out."
+
+  Character limit: keep all SMS under 160 characters. Use a Code step to truncate the reengagement_url with a shortener if needed (or store a short URL constant).
+
+ZAP 4 · STEP 5 — Update Follow-up Master Log and HubSpot per contact:
+- Google Sheets "Update Row" (find by Email): SMS 1 Sent = "Y" (if touch 1) OR SMS 2 Sent = "Y" (if touch 2)
+- HubSpot "Log Note" on contact: "SMS [touch_number] sent via Twilio on [today]. Body preview: [first 80 chars of SMS body]."
+- Post to Slack #reengagement-ops (batch summary at end of scheduled run): "SMS batch complete: [n] messages sent | Touch 1: [n1] | Touch 2: [n2] | Skipped (no phone/opted out): [n_skipped]"
+
+===============================================================
+ZAP 5 — RE-ENTRY DETECTION & CAMPAIGN CLOSURE
+Trigger: multiple signals indicating lapsed contact has re-engaged
+===============================================================
+
+PURPOSE: Detect the moment a lapsed customer re-engages — logging in, opening an email, clicking a link, making a purchase, or replying to an outreach — immediately close the follow-up campaign, remove them from all active sequences, update every platform, and celebrate the re-entry.
+
+TRIGGER OPTIONS (build separate versions — all run the same closure logic):
+  Version A — HubSpot "Contact Property Updated": last_activity_date changes to today's date (contact has become active again)
+  Version B — ActiveCampaign "Contact Tag Added": fires when AC adds a tag "re-engaged" (configure in AC: if email opened AND link clicked within 48 hours → add tag "re-engaged")
+  Version C — HubSpot "Deal Stage Updated" or "New Deal": a new deal is created or a deal advances for this contact (purchase signal)
+  Version D — Intercom "User Event": a "re-engagement-click" or "login" Intercom event fires for a user in the "reengagement-active" tag group
+  Version E — Gmail "New Email Matching Search": incoming email in rep's Gmail from a contact in the re-engagement list (contact replied to outreach)
+
+ZAP 5 · STEP 1 — Identify and confirm the re-engagement signal:
+- Google Sheets "Lookup Row" in Follow-up Master Log where Email = contact_email AND Campaign Status = "Active"
+- Zapier Filter: if no active campaign row found → stop (this is a new contact or their campaign already closed)
+- Extract: all master log fields, sequence_name, ac_automation_id, recovery_tier, lapse_score, days_lapsed, campaign_start_timestamp
+
+ZAP 5 · STEP 2 — Classify re-engagement signal and calculate days to re-engage (Zapier Code — JavaScript):
+const trigger_source = hubspot_property_updated ? "HubSpot Activity" : ac_tag_added ? "AC Email Engagement" : new_deal_created ? "Purchase / Deal" : intercom_event ? "Product Login" : gmail_reply ? "Direct Email Reply" : "Unknown";
+const campaign_start = new Date(campaign_start_timestamp);
+const today = new Date();
+const days_to_reengage = Math.floor((today - campaign_start) / 86400000);
+const is_high_value_signal = ["Purchase / Deal", "Direct Email Reply", "Product Login"].includes(trigger_source);
+return { trigger_source, days_to_reengage, is_high_value_signal };
+
+ZAP 5 · STEP 3 — Remove contact from all active sequences immediately:
+- ActiveCampaign "Remove from Automation" using ac_automation_id and ac_contact_id
+- ActiveCampaign "Remove Tag": "reengagement-active"; "Add Tag": "re-engaged", "reengagement-won"
+- Intercom "Remove Tag" from user: "reengagement-active"; "Add Tag": "re-engaged"
+- Intercom "Update User" custom attributes: reengagement_active = false, re_engaged_date = today ISO, reengagement_signal = trigger_source
+
+ZAP 5 · STEP 4 — Update HubSpot contact and lifecycle:
+- HubSpot "Update Contact":
+  "Follow-up Status" = "Re-engaged" (custom property)
+  "Re-engagement Date" = today ISO
+  "Re-engagement Signal" = trigger_source
+  "Days to Re-engage" = days_to_reengage
+  lifecyclestage = "customer" (if not already)
+  "Lapsed Flag" = false
+  "Days Lapsed" = "" (clear)
+- HubSpot "Create Task" assigned to rep (hubspot_owner_id): "FOLLOW UP: [firstname] at [company] just re-engaged via [trigger_source]! [days_to_reengage] days since campaign start. Strike while the iron is hot — reach out today.", due = today, Priority = is_high_value_signal ? "HIGH" : "MEDIUM"
+- HubSpot "Log Note": "Re-engagement detected [today] via [trigger_source]. Campaign duration: [days_to_reengage] days. Lapse score: [lapse_score]. Recovery tier: [recovery_tier]. All sequences removed."
+
+ZAP 5 · STEP 5 — Update master log and suppression list:
+- Google Sheets "Update Row" in Follow-up Master Log:
+  Campaign Status = "Re-engaged", Re-engaged = "Y", Re-engagement Date = today ISO, Re-engagement Signal = trigger_source, Days to Re-engage = days_to_reengage
+- Google Sheets "Delete Row" OR update Suppression List: remove "Recently Contacted" suppression; add "Active Customer" suppression: Email = email, Type = "Active Customer", Added At = today, Expires At = today + 90 days (suppress from re-engagement for 90 days while they're active)
+- Google Sheets "Create Row" in "Re-entry Log":
+  Timestamp = today, Contact ID = hs_contact_id, Email, Company, Recovery Tier = recovery_tier, Re-engagement Signal = trigger_source, Days Lapsed = days_lapsed, Days to Re-engage = days_to_reengage, Rep Assigned = rep_name
+
+ZAP 5 · STEP 6 — Celebrate the re-entry:
+- Post to Slack #reengagement-ops:
+  "RE-ENTRY DETECTED!
+  Contact: [firstname] [lastname] ([email]) | [company]
+  Signal: [trigger_source] | Recovery tier: [recovery_tier]
+  Days lapsed: [days_lapsed] | Days to re-engage: [days_to_reengage]
+  Lapse score was: [lapse_score]/100 | Sequence: [sequence_name]
+  Rep [rep_name] — task created for follow-up today."
+- If is_high_value_signal = true: Slack DM to rep_slack_id: "HIGH-VALUE RE-ENTRY: [firstname] at [company] just [trigger_source]. This is your moment — reach out now. HubSpot task created. They were lapsed [days_lapsed] days. Don't let this go cold."
+- If recovery_tier = "Critical": also post to #lapsed-critical: "Critical contact re-entered: [firstname] at [company] | LTV: $[total_revenue] | Signal: [trigger_source] | Rep alerted."
+
+===============================================================
+ZAP 6 — WEEKLY RE-ENGAGEMENT DIGEST
+Trigger: Schedule — every Monday at 7:00 AM
+===============================================================
+
+PURPOSE: Read all follow-up campaign activity from the past 7 days and full pipeline state, calculate re-entry rates, touch performance, rep effectiveness, and lapse pattern data, and deliver a structured weekly re-engagement briefing to leadership.
+
+ZAP 6 · STEP 1 — Load follow-up data from Google Sheets:
+- Google Sheets "Get Many Rows" from "Follow-up Master Log" — all rows
+- Google Sheets "Get Many Rows" from "Re-entry Log" filtered to last 7 days
+
+ZAP 6 · STEP 2 — Calculate re-engagement KPIs (Zapier Code — JavaScript):
+const all = JSON.parse(followup_log_json);
+const reentry = JSON.parse(reentry_log_json);
+const today = new Date();
+const sevenDaysAgo = new Date(today - 7 * 86400000);
+
+const detected_week = all.filter(r => new Date(r.fields["Timestamp"]) >= sevenDaysAgo);
+const launched_week = detected_week.filter(r => ["Active","Re-engaged","Lost"].includes(r.fields["Campaign Status"]));
+const reengaged_week = all.filter(r => r.fields["Re-engaged"] === "Y" && new Date(r.fields["Re-engagement Date"]) >= sevenDaysAgo);
+const active_now = all.filter(r => r.fields["Campaign Status"] === "Active");
+const critical_active = active_now.filter(r => r.fields["Recovery Tier"] === "Critical");
+
+// Re-entry rate
+const total_concluded = all.filter(r => ["Re-engaged","Lost"].includes(r.fields["Campaign Status"])).length;
+const total_reengaged = all.filter(r => r.fields["Campaign Status"] === "Re-engaged").length;
+const reentry_rate = total_concluded > 0 ? Math.round(total_reengaged / total_concluded * 100) : 0;
+
+// Avg days to re-engage
+const avg_days = reentry.length > 0 ? Math.round(reentry.reduce((s,r) => s + parseInt(r.fields["Days to Re-engage"]||0), 0) / reentry.length) : 0;
+
+// Top lapse type
+const lapse_counts = {};
+all.forEach(r => { const l = r.fields["Lapse Type"]||"Unknown"; lapse_counts[l]=(lapse_counts[l]||0)+1; });
+const top_lapse = Object.entries(lapse_counts).sort((a,b)=>b[1]-a[1])[0]?.[0] || "N/A";
+
+// Top re-entry signal
+const signal_counts = {};
+reentry.forEach(r => { const s = r.fields["Re-engagement Signal"]||"Unknown"; signal_counts[s]=(signal_counts[s]||0)+1; });
+const top_signal = Object.entries(signal_counts).sort((a,b)=>b[1]-a[1])[0]?.[0] || "N/A";
+
+// Avg lapse score of active contacts
+const avg_score = active_now.length > 0 ? Math.round(active_now.reduce((s,r) => s + parseFloat(r.fields["Lapse Score"]||0), 0) / active_now.length) : 0;
+
+// By recovery tier
+const by_tier = { Critical:0, High:0, Medium:0, Low:0 };
+active_now.forEach(r => { const t = r.fields["Recovery Tier"]||"Low"; if(by_tier[t]!==undefined) by_tier[t]++; });
+const tier_breakdown = Object.entries(by_tier).map(([k,v])=>k+": "+v).join(" | ");
+
+return {
+  detected_this_week: detected_week.length,
+  launched_this_week: launched_week.length,
+  reengaged_this_week: reengaged_week.length,
+  active_campaigns: active_now.length,
+  critical_active: critical_active.length,
+  reentry_rate, avg_days_to_reengage: avg_days,
+  top_lapse_type: top_lapse, top_reentry_signal: top_signal,
+  avg_lapse_score: avg_score, tier_breakdown
+};
+
+ZAP 6 · STEP 3 — Update Weekly Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Weekly Digest Summary":
+  Week Of = today, Lapsed Detected = detected_this_week, Campaigns Launched = launched_this_week, Re-engagements = reengaged_this_week, Re-entry Rate % = reentry_rate, Avg Days to Re-engage = avg_days_to_reengage, Top Lapse Type = top_lapse_type, Top Re-entry Signal = top_reentry_signal, Critical Contacts Active = critical_active, Notes = tier_breakdown
+
+ZAP 6 · STEP 4 — Post weekly digest to Slack #reengagement-ops:
+- Post structured message:
+  "WEEKLY RE-ENGAGEMENT REPORT — [Week of date]
+  ─────────────────────────────
+  Lapsed detected: [detected_this_week] | Launched: [launched_this_week] | Re-engaged: [reengaged_this_week]
+  All-time re-entry rate: [reentry_rate]% | Avg days to re-engage: [avg_days_to_reengage]d
+  ─────────────────────────────
+  Active pipeline: [active_campaigns] | Critical active: [critical_active]
+  Tier breakdown: [tier_breakdown]
+  Avg lapse score in pipeline: [avg_lapse_score]/100
+  ─────────────────────────────
+  Top lapse type: [top_lapse_type]
+  Top re-entry signal: [top_reentry_signal]"
+
+ZAP 6 · STEP 5 — Send Gmail digest to leadership:
+- Gmail "Send Email" to leadership distribution email (constant):
+  Subject: "Weekly Re-engagement Report — [reentry_rate]% Re-entry Rate — [reengaged_this_week] Contacts Recovered"
+  Body: full digest with all KPIs plus a "Top 5 Critical Contacts Still Lapsed" list (name, company, lapse score, days lapsed, last touch) pulled from critical_active contacts in the master log — include Google Sheets link for full pipeline view
+
+===============================================================
+GLOBAL ERROR HANDLING (all six Zaps):
+===============================================================
+- After every HubSpot "Search Contacts" or "Get Contact" action in Zaps 1, 2, and 5, use a Zapier Filter to confirm a valid hs_contact_id was returned; if empty → log to a "Follow-up Errors" tab in "Follow-up Engine" (Timestamp | Zap Name | Email | Step Failed | Error Message); Slack alert to #reengagement-ops; stop Zap for this contact
+- After every ActiveCampaign "Add to Automation" or "Remove from Automation", confirm AC returned a valid response; if error → log the failure; proceed with HubSpot and Gmail/Intercom steps without stopping; flag "AC sync failed" in master log Notes
+- After every Twilio "Send SMS" action, confirm a non-error SID was returned; if 400 (invalid number) → log and flag "Invalid Phone" in master log; do not retry SMS for this contact; continue with email sequence; if 429 (rate limit) → Zapier Delay 5 seconds and retry once
+- If Intercom "Get User" returns empty (user not found) → skip all Intercom steps; log "Intercom user not found" in master log Notes; do not stop the Zap — email and SMS channels continue normally
+- If Gmail send fails (Zap 3) → log the failure to master log Notes and Slack DM to rep with the email subject and body so they can send manually; do not stop the Zap
+- If Google Sheets "Lookup Row" returns no match in Lapse Tier Rules → use the last row (Low / Nurture tier) as the universal fallback; add "Default tier used — check Lapse Tier Rules" to master log Notes
+- Suppression checks in Zaps 1, 3, and 4 are mandatory before any customer-facing touchpoint. Add a Zapier Filter confirming the check completed before proceeding to any send action. A missing suppression check risks contacting opted-out contacts.
+- For Zap 4 (SMS scheduled Zap): add startup Filter confirming at least one "Active" row exists in the master log before running; if none → skip gracefully with no Slack alert
+- For Zap 6 (weekly digest): add startup Filter confirming the master log has at least one row; if empty → send brief Slack message "No re-engagement campaigns active this week" to #reengagement-ops and stop
+- All six Zaps must have Zapier's built-in error notification emails enabled, directed to the automation owner's email address
+- Cap Zapier Looping steps at 25 iterations per run — if more than 25 contacts need processing in a single Zap 4 SMS batch, the next day's scheduled run will process the remainder
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Lifecycle Marketing
+
+Zapier Prompt
+Build a lifecycle marketing automation called "Lifecycle Marketing" that orchestrates the right message to the right person at every stage of the customer journey — from trial signup through activation, conversion, retention, expansion, and loyalty. The system must ingest Segment events in real time to detect stage transitions, update unified customer profiles across Klaviyo, ActiveCampaign, Intercom, and HubSpot simultaneously, trigger the correct stage-specific messaging sequence on each platform, detect when a customer advances or regresses between stages, prevent message collisions through a suppression layer, and deliver a weekly LTV cohort report to leadership — increasing lifetime value through perfectly timed, perfectly relevant communication at every moment.
+
+ZAPIER APPS TO USE:
+- Klaviyo (profile create/update, add to list, add to flow, track event, remove from list, update properties — via Klaviyo API HTTP steps)
+- ActiveCampaign (create/update contact, add to automation, remove from automation, add tag, remove tag, get contact, create deal)
+- Intercom (create/update user, send in-app message, create conversation, add tag, remove tag, update custom attributes, get user)
+- HubSpot (get contact, update contact, update lifecycle stage, create task, log note, search contacts, update deal stage, create deal)
+- Segment (track event via Zapier HTTP POST to Segment's Track API — to write Zap-generated lifecycle events back into Segment for analytics)
+- Google Sheets (lifecycle master log, stage definitions, sequence config, suppression list, persona rules, stage transition log, weekly digest summary)
+- Slack (post to #lifecycle-ops, post to #upgrade-alerts, post to #loyalty-wins, DM to CSM)
+
+BUILD AS SEVEN SEPARATE ZAPS. Google Sheets is the coordination layer. HubSpot is the CRM system of record. Segment is both a trigger source (inbound events) and a write destination (outbound lifecycle events from Zapier).
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Lifecycle Marketing Engine" with the following tabs:
+
+1. "Lifecycle Master Log" — one row per user, updated by all Zaps as stage changes occur
+   Columns: User ID | Email | First Name | Last Name | Company | Persona | Plan Tier | Current Stage | Previous Stage | Stage Entry Date | Days in Current Stage | Trial End Date | Activation Date | Conversion Date | First Expansion Date | Loyalty Tier | LTV | MRR | Klaviyo Profile ID | AC Contact ID | HubSpot Contact ID | Intercom User ID | Segment Anonymous ID | Last Segment Event | Last Segment Event Date | Active Sequences (comma-separated) | Suppressed Until | Stage Transition Count | Notes
+
+2. "Stage Definitions" — defines every lifecycle stage, its criteria, and thresholds
+   Columns: Stage ID | Stage Name | Stage Order | Entry Criteria | Exit Criteria (advance) | Exit Criteria (regress) | Max Days in Stage | Warning Threshold Days | Klaviyo List ID | Klaviyo Flow ID | AC Automation ID | Intercom Tag | HubSpot Lifecycle Stage | HubSpot Deal Stage | Sequence Days | Notes
+   Pre-populate all stages:
+   "S1 | Trial | 1 | User signed up — trial started | Activation milestone completed | Trial expired without activation | 14 | 10 | kl_list_trial | kl_flow_trial | ac_auto_trial | trial-user | lead | Proposal Sent | 14 | 14-day trial window"
+   "S2 | Activated | 2 | Activation milestone reached during trial | Converted to paid | Trial expired after activation | 30 | 25 | kl_list_activated | kl_flow_activated | ac_auto_activated | activated | marketing_qualified_lead | Qualified | 30"
+   "S3 | Converted | 3 | First payment received — paid subscription started | Onboarding complete + 30 days active | Subscription cancelled | — | — | kl_list_converted | kl_flow_converted | ac_auto_converted | paying-customer | customer | Closed Won | 30"
+   "S4 | Retained | 4 | Active paying customer 30+ days with healthy usage | Expansion event (upgrade/add-on) | Subscription lapsed or cancelled | — | — | kl_list_retained | kl_flow_retained | ac_auto_retained | retained-customer | customer | Renewals | 60"
+   "S5 | Expanding | 5 | Upgrade or add-on purchase | Loyalty threshold reached (6+ months, 3+ purchases, LTV > $500) | Downgrade or cancellation | — | — | kl_list_expanding | kl_flow_expanding | ac_auto_expanding | expansion | customer | Upsell | 90"
+   "S6 | Loyal | 6 | 6+ months active + LTV > $500 + 3+ purchases | NPS >= 8 AND referral given | Churn or prolonged inactivity | — | — | kl_list_loyal | kl_flow_loyal | ac_auto_loyal | loyal-advocate | customer | Champion | — | Advocacy stage"
+
+3. "Sequence Config" — defines messages per stage and day within each sequence
+   Columns: Stage | Day | Channel (Klaviyo/AC/Intercom/All) | Trigger Event | Subject/Title | Template ID | Klaviyo Flow ID | AC Email ID | Intercom Message Template | Suppression Rule | Notes
+   Example rows (pre-populate for all 6 stages):
+   "Trial | 0 | All | trial_started | Welcome to your trial, {{first_name}} | tmpl_trial_d0 | kl_flow_trial | | In-app: 'Hi {{first_name}}! Ready to get started?' | None | Immediate on signup"
+   "Trial | 3 | Klaviyo+Intercom | no_activation_3d | Your first win is one step away, {{first_name}} | tmpl_trial_d3 | | | nudge_d3 | Only if not activated | Day 3 activation nudge"
+   "Trial | 7 | AC | no_activation_7d | Halfway through your trial — let's make it count | tmpl_trial_d7 | | ac_email_trial_d7 | | Only if not activated | Mid-trial check-in"
+   "Trial | 11 | All | no_activation_11d | 3 days left, {{first_name}} — need a hand? | tmpl_trial_d11 | kl_flow_trial | ac_email_trial_d11 | intercom_d11 | Only if not activated | Urgency"
+   "Trial | 13 | AC+Intercom | expiry_imminent | Your trial ends tomorrow — upgrade now and keep everything | tmpl_trial_d13 | | ac_email_trial_d13 | intercom_d13 | Only if not activated | Last day"
+   "Activated | 0 | All | activation_event | You did it! Now let's take it further | tmpl_act_d0 | kl_flow_activated | | intercom_activated | None | Immediate on activation"
+   "Converted | 0 | All | first_payment | Welcome to the team, {{first_name}} | tmpl_conv_d0 | kl_flow_converted | ac_auto_converted | intercom_conv | None | Payment confirmed"
+   "Retained | 30 | Klaviyo | 30_day_milestone | 30 days in — here's what you've achieved | tmpl_ret_d30 | kl_flow_retained | | | None | Milestone celebration"
+   "Expanding | 0 | AC+Intercom | upgrade_event | You just levelled up, {{first_name}} | tmpl_exp_d0 | | ac_auto_expanding | intercom_expanding | None | Upgrade trigger"
+   "Loyal | 0 | All | loyalty_threshold_met | You're one of our best — here's a thank you | tmpl_loyal_d0 | kl_flow_loyal | ac_auto_loyal | intercom_loyal | None | Loyalty milestone"
+
+4. "Suppression List" — cross-stage message collision prevention
+   Columns: User ID | Email | Suppressed Stages (comma-separated) | Suppression Type | Added At | Expires At | Notes
+
+5. "Persona Rules" — maps user attributes to persona segments for content personalisation
+   Columns: Rule ID | Job Role Keywords | Company Size | Industry | Plan Tier | Persona Label | Persona Description | Content Angle | CTA Style | Notes
+   Example:
+   "1 | founder,ceo,owner | 1-10 | Any | Any | Solo Founder | Individual operator, time-scarce | ROI and time savings | Direct action CTA"
+   "2 | marketing,growth,demand | Any | Any | Pro | Marketing Lead | Team marketer, metric-driven | Case studies, metrics | Social proof CTA"
+   "3 | engineer,developer,cto | Any | SaaS | Any | Technical User | Builder mindset, detail-oriented | Technical depth, API/docs | Explore features CTA"
+   "4 | director,vp,head | 51-200 | Any | Enterprise | Mid-Market Buyer | Decision maker, ROI focus | Business outcomes | Book demo CTA"
+
+6. "Stage Transition Log" — append-only record of every stage change
+   Columns: Timestamp | User ID | Email | Company | From Stage | To Stage | Trigger Event | Days in Previous Stage | LTV at Transition | Persona | Notes
+
+7. "Weekly Digest Summary" — updated by Zap 7 each Monday
+   Columns: Week Of | Total Users by Stage | New Trials | Activations | Conversions | Expansions | Loyalty Reached | Churned | Trial-to-Activation Rate % | Activation-to-Conversion Rate % | Avg LTV by Stage | Avg Days per Stage | Notes
+
+===============================================================
+ZAP 1 — USER INTAKE, PROFILE UNIFICATION & STAGE INITIALISATION
+Trigger: new user enters the lifecycle — from any source
+===============================================================
+
+PURPOSE: Capture every new user the moment they enter the system, build a unified profile from Segment, HubSpot, and any available data, classify their persona, create or update records simultaneously across all four platforms (Klaviyo, ActiveCampaign, Intercom, HubSpot), initialise them in Stage 1 (Trial), and write their master log entry — all within seconds of signup.
+
+TRIGGER OPTIONS (build separate versions):
+  Version A — Segment Webhook (HTTP): your product sends a Segment "identify" call on signup. Configure Segment to forward identify calls to a Zapier Webhook URL via a Segment Function or Destination. Payload contains: userId, anonymousId, traits (email, firstName, lastName, company, plan, createdAt, role, industry, companySize, signupSource, trialEndDate)
+  Version B — HubSpot "New Contact": fires when a new contact is created in HubSpot with lifecyclestage = "lead" — use this as the fallback trigger for non-Segment sources
+  Version C — Typeform / Form submission: new signup form completed; maps form fields to unified schema
+
+For all versions, extract and normalise:
+  user_id (your internal user ID), email (lowercase), first_name (capitalised), last_name (capitalised), company_name, job_title, industry, company_size (integer), plan_tier, trial_end_date (ISO 8601), signup_source, signup_timestamp (ISO 8601)
+
+ZAP 1 · STEP 1 — Classify persona (Zapier Code — JavaScript):
+Load "Persona Rules" from Google Sheets (preloaded JSON object).
+const title = (job_title || "").toLowerCase();
+const size = parseInt(company_size) || 0;
+const industry_raw = (industry || "").toLowerCase();
+const plan = (plan_tier || "").toLowerCase();
+const rules = JSON.parse(persona_rules_json);
+
+let matched_persona = "General User";
+let content_angle = "Value and ease of use";
+let cta_style = "Explore now";
+
+for (const rule of rules) {
+  const role_match = rule.role_keywords.split(",").some(k => title.includes(k.trim()));
+  const size_range = rule.company_size.split("-").map(s => parseInt(s.trim()));
+  const size_match = rule.company_size === "Any" || (size >= size_range[0] && size <= (size_range[1] || 999999));
+  const plan_match = rule.plan_tier === "Any" || plan.includes(rule.plan_tier.toLowerCase());
+  if (role_match && size_match && plan_match) {
+    matched_persona = rule.persona_label;
+    content_angle = rule.content_angle;
+    cta_style = rule.cta_style;
+    break;
+  }
+}
+const days_until_trial_end = trial_end_date ? Math.floor((new Date(trial_end_date) - new Date()) / 86400000) : 14;
+return { persona: matched_persona, content_angle, cta_style, days_until_trial_end };
+
+ZAP 1 · STEP 2 — Create or update HubSpot contact with full lifecycle initialisation:
+- HubSpot "Create or Update Contact":
+  email, firstname, lastname, company, jobtitle, industry, plan_tier (custom property), persona (custom property), signup_source (custom property), trial_end_date (custom property), lifecyclestage = "lead", current_stage = "Trial" (custom), stage_entry_date = today (custom), follow_up_status = "None"
+- HubSpot "Create Deal" (if not exists): deal name = "[company_name] — Trial", stage = "Proposal Sent", associated to contact
+- Store: hs_contact_id, hs_deal_id
+
+ZAP 1 · STEP 3 — Create or update Klaviyo profile and add to Trial list:
+- Klaviyo HTTP POST to Profiles API: https://a.klaviyo.com/api/profiles/
+  Authorization: Klaviyo-API-Key [your private API key]
+  Body (JSON):
+  {
+    "data": {
+      "type": "profile",
+      "attributes": {
+        "email": "[email]",
+        "first_name": "[first_name]",
+        "last_name": "[last_name]",
+        "organization": "[company_name]",
+        "title": "[job_title]",
+        "properties": {
+          "user_id": "[user_id]",
+          "plan_tier": "[plan_tier]",
+          "persona": "[persona]",
+          "lifecycle_stage": "Trial",
+          "stage_entry_date": "[today ISO]",
+          "trial_end_date": "[trial_end_date]",
+          "days_until_trial_end": "[days_until_trial_end]",
+          "content_angle": "[content_angle]",
+          "cta_style": "[cta_style]",
+          "company_size": "[company_size]",
+          "industry": "[industry]",
+          "signup_source": "[signup_source]"
+        }
+      }
+    }
+  }
+- Store: klaviyo_profile_id
+- Klaviyo HTTP POST: add profile to Trial list (kl_list_trial)
+- Klaviyo HTTP POST: trigger flow (kl_flow_trial) by adding profile to list — the Klaviyo flow handles the full Trial sequence internally
+
+ZAP 1 · STEP 4 — Create or update ActiveCampaign contact and enrol in Trial automation:
+- AC "Create or Update Contact": email, first_name, last_name, organisation = company_name
+  Custom fields: User ID = user_id, Plan Tier = plan_tier, Persona = persona, Lifecycle Stage = "Trial", Stage Entry Date = today, Trial End Date = trial_end_date, Days Until Trial End = days_until_trial_end, Content Angle = content_angle
+- AC "Add Tag": "lifecycle-trial", "persona-[persona slug]", "plan-[plan_tier slug]"
+- AC "Add to Automation": automation ID = ac_auto_trial (your Trial nurture automation in AC — handles email sends on days 3, 7, 11, 13 of trial)
+- Store: ac_contact_id
+
+ZAP 1 · STEP 5 — Create or update Intercom user and send Day 0 welcome message:
+- Intercom "Create or Update User":
+  email, name = first_name + " " + last_name, user_id = user_id, signed_up_at = signup_timestamp
+  custom_attributes: plan_tier, persona, lifecycle_stage = "Trial", trial_end_date, days_until_trial_end, content_angle, company_name, job_title
+- Intercom "Add Tag": "trial-user", "persona-[persona slug]"
+- Intercom "Send In-App Message" (Day 0 welcome — fires on next login):
+  From: "The [Product] Team"
+  Body (persona-adapted):
+    Solo Founder: "Hi [first_name]! You're set up. The fastest way to see value is [key first action for this persona]. Takes 5 minutes — want me to walk you through it?"
+    Marketing Lead: "Hey [first_name]! Your trial is live. Most marketing teams see their first result within 48 hours of doing [key action]. Ready to try it?"
+    Technical User: "Hi [first_name] — your trial is active. Dive straight into the [feature name] or check out the API docs. Let me know if you hit anything confusing."
+    Mid-Market Buyer: "Welcome [first_name]. I'm [rep name] and I'll be your main contact. I'd recommend starting with [key action] — here's a 15-minute walkthrough: [demo_url]."
+    General User: "Hi [first_name], welcome! Here's your personalised quick-start guide: [onboarding_url]. Let me know if I can help!"
+- Store: intercom_user_id
+
+ZAP 1 · STEP 6 — Write to Segment (track lifecycle entry event):
+- HTTP POST to Segment Track API: https://api.segment.io/v1/track
+  Authorization: Basic [base64 encoded write key + ":"]
+  Body:
+  {
+    "userId": "[user_id]",
+    "event": "Lifecycle Stage Entered",
+    "properties": {
+      "stage": "Trial",
+      "persona": "[persona]",
+      "plan_tier": "[plan_tier]",
+      "days_until_trial_end": "[days_until_trial_end]",
+      "source": "Lifecycle Marketing Automation"
+    }
+  }
+
+ZAP 1 · STEP 7 — Write to Lifecycle Master Log and Stage Transition Log:
+- Google Sheets "Create Row" in "Lifecycle Master Log":
+  User ID, Email, First Name, Last Name, Company, Persona, Plan Tier, Current Stage = "Trial", Stage Entry Date = today, Trial End Date = trial_end_date, LTV = 0, MRR = 0, Klaviyo Profile ID, AC Contact ID, HubSpot Contact ID, Intercom User ID, Segment Anonymous ID, Active Sequences = "Trial", Stage Transition Count = 0
+- Google Sheets "Create Row" in "Stage Transition Log":
+  Timestamp, User ID, Email, Company, From Stage = "None", To Stage = "Trial", Trigger Event = "signup", Days in Previous Stage = 0, LTV at Transition = 0, Persona
+- Post to Slack #lifecycle-ops: "New trial: [first_name] [last_name] ([email]) | [company] | Persona: [persona] | Plan: [plan_tier] | Trial ends: [trial_end_date] | All 4 platforms updated."
+
+===============================================================
+ZAP 2 — TRIAL NURTURE & EXPIRY MONITORING
+Trigger: Schedule — runs every day at 7:00 AM AND Segment webhook "trial_expiry_warning" event
+===============================================================
+
+PURPOSE: Monitor all active trial users daily, fire time-sensitive nudges when trials approach expiry without activation, detect expired unconverted trials and move them to a re-engagement state, and send personalised urgency messaging at Days 3, 7, 11, and 13 of the trial — all suppressed immediately on activation.
+
+ZAP 2 · STEP 1 — Load all Trial-stage users from Lifecycle Master Log:
+- Google Sheets "Get Many Rows" from "Lifecycle Master Log" where Current Stage = "Trial"
+- For each user: calculate days_in_trial = today - Stage Entry Date; days_until_expiry = Trial End Date - today
+- Identify groups:
+  Group A: days_until_expiry <= 3 AND no activation (Activation Date is empty) → Expiry Urgency
+  Group B: days_in_trial >= 7 AND days_in_trial < 11 AND no activation → Mid-trial nudge
+  Group C: days_until_expiry <= 0 AND no activation → Trial expired — move to re-engagement
+  Group D: recently activated (Activation Date = today) → skip (Zap 3 handles)
+
+ZAP 2 · STEP 2 — For each user in Group A (Expiry Urgency) — fire urgency sequence (Zapier Looping):
+Load Sequence Config row where Stage = "Trial" AND Day = 11 or 13 (whichever matches days_in_trial).
+- Suppression check: Google Sheets "Suppression List" lookup by User ID — skip if "Trial" in Suppressed Stages and Expires At >= today
+- Intercom "Get User" by email: confirm no activation event in custom attributes (activation_date is empty)
+- Intercom "Send In-App Message" (urgency nudge):
+  Body (persona-specific urgency):
+  Solo Founder: "[first_name], your trial ends in [days_until_expiry] day(s). You're so close — just [key remaining step] left before you see [key outcome]. Want a hand finishing up? Reply here."
+  Marketing Lead: "[days_until_expiry] days left, [first_name]. Your team's results are waiting — most users hit their first [metric] in the last 3 days of trial. Let's not waste yours."
+  Technical User: "Trial ending in [days_until_expiry] days, [first_name]. Haven't explored [feature]? It's worth 20 minutes before you decide. Here: [feature_url]"
+  All others: "[first_name], your trial ends [days_until_expiry == 1 ? 'tomorrow' : 'in ' + days_until_expiry + ' days']. Upgrade now to keep all your progress: [upgrade_url]"
+- ActiveCampaign: verify contact is still in ac_auto_trial — if not, re-add to automation
+- Klaviyo: update profile property days_until_trial_end = days_until_expiry (triggers conditional content in Klaviyo flow)
+- HubSpot "Update Contact": "Days Until Trial End" = days_until_expiry (custom property); "Trial Urgency Flag" = true (custom property)
+
+ZAP 2 · STEP 3 — For each user in Group C (Trial Expired) — move to re-engagement:
+- HubSpot "Update Contact":
+  current_stage = "Trial Expired" (custom)
+  lifecyclestage = "other"
+  "Trial Expired Date" = today
+- ActiveCampaign: "Remove from Automation" (ac_auto_trial); "Add Tag": "trial-expired"; "Add to Automation": ac_auto_trial_expired (your post-trial re-engagement automation)
+- Klaviyo: remove from kl_list_trial; add to kl_list_trial_expired; update profile property lifecycle_stage = "Trial Expired"
+- Intercom: "Update User" custom attributes: lifecycle_stage = "Trial Expired", trial_expired_date = today; "Remove Tag" "trial-user"; "Add Tag" "trial-expired"
+- Google Sheets "Update Row" in Lifecycle Master Log: Current Stage = "Trial Expired", Previous Stage = "Trial"
+- Google Sheets "Create Row" in Stage Transition Log: From Stage = "Trial", To Stage = "Trial Expired", Trigger = "trial_expired"
+- Segment Track: { event: "Lifecycle Stage Entered", properties: { stage: "Trial Expired", days_in_trial: days_in_trial } }
+- Post to Slack #lifecycle-ops: "Trial expired: [first_name] [last_name] ([email]) | [days_in_trial] days | Persona: [persona] | Moving to post-trial re-engagement sequence."
+
+ZAP 2 · STEP 4 — Send daily trial health summary to Slack #lifecycle-ops:
+- Post: "Trial health [today]: [total_trial] active | [group_a_count] expiring in 3d | [group_c_count] expired today | [activated_today] activated today | [trial_to_activation_rate]% activation rate this week"
+
+===============================================================
+ZAP 3 — ACTIVATION DETECTION & STAGE ADVANCE
+Trigger: Segment webhook — "activation_event" fires OR HubSpot property change "Activation Date" populated
+===============================================================
+
+PURPOSE: Detect the exact moment a user reaches the activation milestone, immediately remove them from all Trial sequences, advance them to the "Activated" stage across all four platforms, send a milestone celebration message, and create an upgrade-nudge sequence timed to the end of their remaining trial days.
+
+TRIGGER OPTIONS:
+  Version A — Segment Webhook: your product sends a "track" call with event name matching your activation event (e.g. "first_run_complete", "integration_connected", "workflow_published"). Configure Segment to forward this event to Zapier webhook.
+  Version B — HubSpot "Contact Property Updated": fires when custom property "Activation Date" changes from empty to a date value.
+  Version C — Intercom "User Event": fires when a tracked Intercom event matching your activation event name is fired for a user in the "trial-user" tag group.
+
+ZAP 3 · STEP 1 — Retrieve user profile from Lifecycle Master Log:
+- Google Sheets "Lookup Row" by User ID or Email
+- Confirm Current Stage = "Trial" (if already "Activated" or beyond → stop — duplicate trigger)
+- Extract: days_in_trial, trial_end_date, persona, plan_tier, ac_contact_id, hs_contact_id, klaviyo_profile_id, intercom_user_id
+- Calculate: days_remaining_in_trial = (new Date(trial_end_date) - new Date()) / 86400000
+
+ZAP 3 · STEP 2 — Remove from all Trial sequences immediately:
+- ActiveCampaign "Remove from Automation": remove from ac_auto_trial
+- ActiveCampaign "Remove Tag": "lifecycle-trial"; "Add Tag": "lifecycle-activated", "activation-achieved"
+- Klaviyo: HTTP DELETE from kl_list_trial; HTTP POST add to kl_list_activated
+- Klaviyo: update profile property lifecycle_stage = "Activated", activation_date = today, days_remaining_in_trial = days_remaining_in_trial
+- Intercom "Remove Tag": "trial-user"; "Add Tag": "activated"
+- Intercom "Update User": custom attributes lifecycle_stage = "Activated", activation_date = today
+- HubSpot "Update Contact": current_stage = "Activated", activation_date = today, lifecyclestage = "marketing_qualified_lead"
+
+ZAP 3 · STEP 3 — Launch "Activated" stage messaging sequence:
+- ActiveCampaign "Add to Automation": ac_auto_activated (your Activated stage sequence — sends emails on days 0, 5, 10, 20 after activation encouraging conversion)
+- Klaviyo: trigger kl_flow_activated by adding to kl_list_activated — flow handles timed emails
+- Intercom "Send In-App Message" (activation celebration):
+  From: "The [Product] Team"
+  Body (persona-specific celebration):
+  Solo Founder: "You did it, [first_name]! You've completed your first [activation milestone]. That puts you ahead of 80% of new users. Here's what to explore next to get even more value: [next_step_url]"
+  Marketing Lead: "Activation unlocked! [first_name], your team is set up to see results. Here's a quick benchmark: teams like yours typically see [key metric] within [timeframe]. Let's get you there: [guide_url]"
+  Technical User: "Milestone hit, [first_name]. Here's what opens up now: [advanced_feature_url]. Also worth checking out: [api_docs_url] if you want to push further."
+  All: "You activated! [first_name], everything you've set up is saved and ready. You have [days_remaining_in_trial] days of trial left — upgrade now to keep it all: [upgrade_url]"
+
+ZAP 3 · STEP 4 — Create upgrade nudge if trial has < 7 days remaining:
+- Zapier Filter: only proceed if days_remaining_in_trial <= 7
+- Intercom "Create Conversation" (outbound from CSM or rep for high-value personas):
+  For Mid-Market Buyer or Solo Founder with company_size >= 10:
+  "Hi [first_name], congrats on activating [product]! You've got [days_remaining_in_trial] days of trial left — I'd love to help you make the most of it before it ends. Want a 15-min call to review your setup? [calendly_link]"
+- HubSpot "Create Task": "Activation achieved — upgrade nudge needed. [days_remaining_in_trial] days of trial remaining. Contact [first_name] at [company].", due = today, Priority = HIGH
+
+ZAP 3 · STEP 5 — Update all logs and write to Segment:
+- Google Sheets "Update Row" in Lifecycle Master Log:
+  Current Stage = "Activated", Previous Stage = "Trial", Stage Entry Date = today, Activation Date = today, Active Sequences = "Activated"
+- Google Sheets "Create Row" in Stage Transition Log: From Stage = "Trial", To Stage = "Activated", Trigger Event = activation_event_name, Days in Previous Stage = days_in_trial, LTV = 0 (pre-conversion)
+- Segment Track: { event: "Lifecycle Stage Entered", properties: { stage: "Activated", days_to_activation: days_in_trial, persona, plan_tier } }
+- Post to Slack #lifecycle-ops: "ACTIVATED: [first_name] [last_name] | [company] | [persona] | Day [days_in_trial] of trial | [days_remaining_in_trial] trial days remaining | Upgrade sequence live."
+
+===============================================================
+ZAP 4 — CONVERSION DETECTION & POST-CONVERSION LAUNCH
+Trigger: Segment webhook "subscription_started" OR HubSpot deal stage moves to "Closed Won" OR Stripe "Customer Subscription Created" event forwarded via Segment
+===============================================================
+
+PURPOSE: Detect the moment a trial converts to a paid subscription, celebrate the conversion, advance the user to "Converted" stage across all platforms, launch a paid customer onboarding sequence, update MRR and LTV fields, and trigger CSM assignment for high-value plans.
+
+ZAP 4 · STEP 1 — Retrieve conversion data and validate:
+- Load from Segment payload or HubSpot deal: new_plan_tier, mrr_amount, subscription_id, payment_method
+- Google Sheets "Lookup Row" in Lifecycle Master Log by User ID or Email
+- Confirm Current Stage = "Trial" or "Activated" (not already "Converted") → if already Converted: stop
+- Calculate: days_to_conversion = today - signup_timestamp (from Stage Transition Log)
+
+ZAP 4 · STEP 2 — Remove from all Trial/Activated sequences:
+- ActiveCampaign "Remove from Automation": remove from ac_auto_trial AND ac_auto_activated; "Remove Tag" "lifecycle-trial", "lifecycle-activated"
+- Klaviyo: remove from kl_list_trial and kl_list_activated
+- Intercom: "Remove Tag" "trial-user", "activated"; "Update User" lifecycle_stage = "Converted"
+- HubSpot: "Update Contact" lifecyclestage = "customer", current_stage = "Converted"
+
+ZAP 4 · STEP 3 — Enrol in Converted stage sequences:
+- ActiveCampaign "Add to Automation": ac_auto_converted; "Add Tag": "lifecycle-converted", "paying-customer", "plan-[new_plan_tier slug]"
+- AC "Create Deal": pipeline = "Customer", stage = "Closed Won", value = mrr_amount * 12 (ARR estimate), associated to contact
+- Klaviyo: add to kl_list_converted; update profile properties: lifecycle_stage = "Converted", mrr = mrr_amount, plan_tier = new_plan_tier, conversion_date = today
+- Klaviyo: trigger kl_flow_converted (post-conversion onboarding flow)
+- Intercom: "Add Tag" "paying-customer"; update custom attributes mrr, plan_tier, conversion_date; "Send In-App Message":
+  "Welcome to [Product], [first_name]! Your subscription is active and everything from your trial is ready to go. Here's how to get your team up to speed quickly: [team_guide_url]. Anything I can help with?"
+- HubSpot: "Update Deal" stage = "Closed Won", amount = mrr_amount * 12; "Create Task": "New paid customer — schedule 7-day check-in call", due = today + 7 days, Priority = HIGH
+
+ZAP 4 · STEP 4 — Assign CSM for high-value plans (Zapier Paths):
+Path A — mrr_amount >= 200 (Enterprise/high-value):
+  - Google Sheets "Lookup Row" in "Persona Rules" to find rep assignment
+  - HubSpot "Update Contact": hubspot_owner_id = assigned_csm_hubspot_id
+  - Intercom "Create Conversation" (outbound from CSM): "Hi [first_name], I'm [csm_name] — your dedicated customer success manager. Congrats on joining [product]! I'd love to set up a quick onboarding call this week. Here's my calendar: [csm_calendly_link]. Looking forward to it!"
+  - Slack DM to CSM Slack ID: "New high-value conversion: [first_name] at [company] | Plan: [new_plan_tier] | MRR: $[mrr_amount] | LTV est: $[mrr_amount * 24] | Persona: [persona] | Intercom conversation started. Schedule onboarding call ASAP."
+  - Post to Slack #upgrade-alerts: "CONVERTED: [first_name] at [company] | [new_plan_tier] | $[mrr_amount]/mo | CSM: [csm_name] | Persona: [persona] | Days to convert: [days_to_conversion]"
+
+Path B — mrr_amount < 200 (Self-serve):
+  - No CSM assignment; AC and Klaviyo sequences handle automatically
+  - Post to Slack #lifecycle-ops: "Converted: [first_name] at [company] | [new_plan_tier] | $[mrr_amount]/mo | Day [days_to_conversion] from signup | Self-serve sequence active."
+
+ZAP 4 · STEP 5 — Update all logs:
+- Google Sheets "Update Row" in Lifecycle Master Log: Current Stage = "Converted", MRR = mrr_amount, LTV = mrr_amount (first month), Conversion Date = today, Active Sequences = "Converted"
+- Google Sheets "Create Row" in Stage Transition Log: From Stage = previous_stage, To Stage = "Converted", Trigger = "subscription_started", Days in Previous Stage, LTV at Transition = mrr_amount
+- Segment Track: { event: "Lifecycle Stage Entered", properties: { stage: "Converted", mrr: mrr_amount, plan_tier: new_plan_tier, days_to_conversion } }
+
+===============================================================
+ZAP 5 — RETENTION & EXPANSION DETECTION
+Trigger: Schedule (daily at 8:00 AM) + Segment webhook "upgrade_event" OR "expansion_purchase"
+===============================================================
+
+PURPOSE: Monitor all paying customers for retention milestones (30, 60, 90-day anniversaries) and expansion signals (upgrades, add-on purchases), fire milestone celebration messages, detect customers approaching expansion eligibility, push targeted upgrade nudges via Intercom and Klaviyo, and advance qualifying customers to the "Expanding" stage.
+
+ZAP 5 · STEP 1 — Daily retention milestone scan (Schedule trigger at 8:00 AM):
+- Google Sheets "Get Many Rows" where Current Stage IN ("Converted", "Retained") AND Conversion Date is populated
+- For each contact: calculate days_as_customer = today - Conversion Date
+- Identify milestone groups:
+  Group A: days_as_customer = 30 (± 1 day) → 30-day milestone
+  Group B: days_as_customer = 60 (± 1 day) → 60-day milestone
+  Group C: days_as_customer = 90 (± 1 day) → 90-day milestone → evaluate for Expanding stage
+
+ZAP 5 · STEP 2 — Fire 30-day milestone messages (Zapier Looping for Group A):
+- Klaviyo: update profile property days_as_customer = 30; trigger the 30-day milestone email in kl_flow_retained (flow conditional on days_as_customer = 30)
+- Intercom "Send In-App Message":
+  "30 days in, [first_name]! Here's a quick look at what you've accomplished: [achievement_summary_url]. Curious what [product]'s top users do in month 2? [guide_url]"
+- HubSpot "Log Note": "30-day retention milestone reached. Sequences triggered."
+- Google Sheets "Update Row": Current Stage = "Retained" (if was "Converted"), Stage Entry Date = today (if transitioning to Retained)
+
+ZAP 5 · STEP 3 — Evaluate expansion eligibility at 90-day milestone (Group C — Zapier Paths):
+For each 90-day customer, retrieve LTV and usage signals from HubSpot:
+  total_purchases, plan_tier, feature_usage_score (custom HubSpot property updated by your product), nps_score, team_size (custom property)
+
+Path A — Expansion eligible (plan_tier != "Enterprise" AND total_purchases >= 2 OR feature_usage_score >= 7):
+  - Klaviyo: add to kl_list_expanding; update lifecycle_stage = "Expanding"
+  - ActiveCampaign: "Add to Automation" ac_auto_expanding; "Add Tag": "lifecycle-expanding", "upgrade-candidate"
+  - Intercom "Send In-App Message":
+    "You're 90 days in, [first_name] — and your usage is impressive. Have you explored [next tier feature]? It's designed for teams at your stage. Here's a quick look: [upgrade_feature_url]. Happy to walk through it: [calendly_link]."
+  - HubSpot: current_stage = "Expanding"
+  - Post to Slack #upgrade-alerts: "Expansion candidate: [first_name] at [company] | [plan_tier] | Day 90 | Usage score: [feature_usage_score] | LTV: $[ltv]. Upgrade sequence active."
+
+Path B — Not expansion eligible yet (low usage or already highest tier):
+  - Continue in Retained stage; no change
+  - Intercom "Send In-App Message" (value deepening): "90 days with [product], [first_name]! We'd love to understand how we can deliver even more value for [company]. Would you be open to a quick 10-min call? [calendly_link]"
+
+ZAP 5 · STEP 4 — Real-time expansion event handler (Segment webhook trigger):
+When Segment sends "upgrade_event" or "expansion_purchase":
+  - Load master log record by user_id
+  - Remove from Retained/Expanding sequences: AC "Remove from Automation" (ac_auto_retained, ac_auto_expanding)
+  - AC: "Add Tag" "lifecycle-expanding"; "Add to Automation" ac_auto_expanding
+  - Klaviyo: add to kl_list_expanding; update profile properties: lifecycle_stage = "Expanding", expansion_date = today, new_plan_tier = upgraded_plan
+  - Intercom: "Send In-App Message":
+    "You just levelled up, [first_name]! Your new [upgraded_plan] plan is active — here's what you can now do that you couldn't before: [new_features_url]. I've also unlocked [bonus feature] for your account. Enjoy!"
+  - HubSpot: "Update Contact" current_stage = "Expanding"; "Update Deal" stage = "Upsell", amount = new_mrr * 12
+  - Segment Track: { event: "Lifecycle Stage Entered", properties: { stage: "Expanding", previous_plan: old_plan, new_plan: upgraded_plan } }
+  - Google Sheets: update master log + create stage transition log row
+
+===============================================================
+ZAP 6 — LOYALTY DETECTION & ADVOCACY LAUNCH
+Trigger: Schedule (weekly Sunday 9:00 PM) + Segment webhook "loyalty_threshold_met"
+===============================================================
+
+PURPOSE: Scan all customers for loyalty threshold achievement (6+ months active, LTV > $500, 3+ purchases), advance qualifying customers to the "Loyal" stage, launch an exclusive advocacy and reward sequence, solicit NPS and referrals, and acknowledge loyalty publicly within the team.
+
+ZAP 6 · STEP 1 — Weekly loyalty eligibility scan:
+- Google Sheets "Get Many Rows" where Current Stage IN ("Retained", "Expanding") AND Conversion Date is populated
+- For each contact, calculate:
+  months_as_customer = (today - Conversion Date) / 2592000000 (ms per month)
+  ltv_current = MRR * months_as_customer (approximation; use actual from HubSpot if available)
+  total_purchases = from HubSpot custom property
+- Identify loyalty-eligible contacts: months_as_customer >= 6 AND total_purchases >= 3 AND ltv_current >= 500
+
+ZAP 6 · STEP 2 — Advance eligible contacts to Loyal stage (Zapier Looping):
+For each loyalty-eligible contact:
+  - Suppression check: Google Sheets "Suppression List" where User ID = user_id AND Suppression Type includes "Loyal" — if found: skip (already in loyalty program)
+  - Remove from current stage sequences: AC "Remove from Automation" (ac_auto_retained OR ac_auto_expanding); Klaviyo remove from previous list
+
+ZAP 6 · STEP 3 — Enrol in Loyal stage sequences:
+- ActiveCampaign: "Add to Automation" ac_auto_loyal; "Add Tag": "lifecycle-loyal", "loyalty-advocate"
+- Klaviyo: add to kl_list_loyal; update profile: lifecycle_stage = "Loyal", loyalty_date = today, loyalty_ltv = ltv_current, loyalty_tier = "Advocate"
+- Klaviyo: trigger kl_flow_loyal (loyalty/advocacy flow — sends referral request, exclusive content, reward offer)
+- Intercom "Create Conversation" (personal outreach from a real team member):
+  "Hi [first_name], I'm [team_member_name] — one of the founders/team leads here at [product]. I noticed you've been with us for [months_as_customer] months and I just wanted to say a genuine thank you. Customers like you are the reason we keep building. I'd love to ask you one question, and also share something we're working on that you'll be among the first to see. Reply here when you get a chance — no agenda, just a conversation."
+- Intercom: "Add Tag" "loyal-advocate"; "Remove Tag" any trial/activation tags
+
+ZAP 6 · STEP 4 — Send NPS survey and referral request via ActiveCampaign:
+- AC contact already in ac_auto_loyal — the automation handles the NPS email on Day 0 and referral request on Day 5
+- HubSpot "Update Contact": current_stage = "Loyal", loyalty_date = today, loyalty_ltv = ltv_current (custom properties)
+- HubSpot "Create Task": "Loyal customer — request case study or testimonial. [first_name] at [company].", due = today + 7 days, Priority = MEDIUM
+
+ZAP 6 · STEP 5 — Celebrate internally and update all logs:
+- Post to Slack #loyalty-wins: "LOYAL CUSTOMER ACHIEVED: [first_name] [last_name] | [company] | [months_as_customer] months | LTV: $[ltv_current] | Plan: [plan_tier] | Persona: [persona] | Sequence: Advocacy launched. NPS + referral request in motion."
+- Google Sheets "Update Row" in Lifecycle Master Log: Current Stage = "Loyal", Loyalty Tier = "Advocate", Stage Entry Date = today, LTV = ltv_current
+- Google Sheets "Create Row" in Stage Transition Log: From Stage = previous_stage, To Stage = "Loyal", Days in Previous Stage, LTV at Transition = ltv_current
+- Segment Track: { event: "Lifecycle Stage Entered", properties: { stage: "Loyal", ltv: ltv_current, months_as_customer, persona } }
+
+===============================================================
+ZAP 7 — WEEKLY LIFECYCLE & LTV DIGEST
+Trigger: Schedule — every Monday at 7:00 AM
+===============================================================
+
+PURPOSE: Read the full current state of every user across all lifecycle stages, calculate stage-by-stage conversion rates, average LTV by stage, cohort progression, and retention metrics — then deliver a structured LTV health briefing to leadership via Slack and Gmail.
+
+ZAP 7 · STEP 1 — Load full lifecycle data:
+- Google Sheets "Get Many Rows" from "Lifecycle Master Log" — all rows
+- Google Sheets "Get Many Rows" from "Stage Transition Log" filtered to last 7 days
+
+ZAP 7 · STEP 2 — Calculate lifecycle KPIs (Zapier Code — JavaScript):
+const all = JSON.parse(lifecycle_log_json);
+const transitions = JSON.parse(transition_log_json);
+const today = new Date();
+const sevenDaysAgo = new Date(today - 7 * 86400000);
+
+// Stage counts
+const by_stage = {};
+["Trial","Activated","Converted","Retained","Expanding","Loyal","Trial Expired"].forEach(s => {
+  by_stage[s] = all.filter(r => r.fields["Current Stage"] === s).length;
+});
+
+// This week's transitions
+const new_trials_wk = transitions.filter(r => r.fields["To Stage"] === "Trial").length;
+const activations_wk = transitions.filter(r => r.fields["To Stage"] === "Activated").length;
+const conversions_wk = transitions.filter(r => r.fields["To Stage"] === "Converted").length;
+const expansions_wk = transitions.filter(r => r.fields["To Stage"] === "Expanding").length;
+const loyalty_wk = transitions.filter(r => r.fields["To Stage"] === "Loyal").length;
+const expired_wk = transitions.filter(r => r.fields["To Stage"] === "Trial Expired").length;
+
+// Conversion rates
+const trial_to_activation = by_stage["Trial"] + activations_wk > 0 ? Math.round(activations_wk / (by_stage["Trial"] + activations_wk) * 100) : 0;
+const activation_to_conversion = activations_wk > 0 ? Math.round(conversions_wk / activations_wk * 100) : 0;
+
+// LTV by stage
+const ltv_by_stage = {};
+["Converted","Retained","Expanding","Loyal"].forEach(s => {
+  const contacts = all.filter(r => r.fields["Current Stage"] === s && parseFloat(r.fields["LTV"]||0) > 0);
+  ltv_by_stage[s] = contacts.length > 0 ? Math.round(contacts.reduce((sum,r) => sum + parseFloat(r.fields["LTV"]||0), 0) / contacts.length) : 0;
+});
+
+// Avg days per stage (from transition log all-time)
+const all_transitions = JSON.parse(all_transition_log_json); // load separate full history
+const avg_days_trial = (() => {
+  const t = all_transitions.filter(r => r.fields["From Stage"] === "Trial" && r.fields["Days in Previous Stage"]);
+  return t.length > 0 ? Math.round(t.reduce((s,r) => s + parseInt(r.fields["Days in Previous Stage"]||0), 0) / t.length) : 0;
+})();
+
+// Total MRR estimate
+const total_mrr = all.filter(r => parseFloat(r.fields["MRR"]||0) > 0).reduce((s,r) => s + parseFloat(r.fields["MRR"]||0), 0);
+// Persona breakdown of Loyal stage
+const loyal_personas = {};
+all.filter(r => r.fields["Current Stage"] === "Loyal").forEach(r => {
+  const p = r.fields["Persona"]||"Unknown"; loyal_personas[p]=(loyal_personas[p]||0)+1;
+});
+
+return {
+  by_stage, new_trials_wk, activations_wk, conversions_wk, expansions_wk, loyalty_wk, expired_wk,
+  trial_to_activation_rate: trial_to_activation, activation_to_conversion_rate: activation_to_conversion,
+  ltv_by_stage, avg_days_trial, total_mrr: total_mrr.toFixed(0),
+  loyal_personas: Object.entries(loyal_personas).map(([k,v])=>k+": "+v).join(" | ")
+};
+
+ZAP 7 · STEP 3 — Update Weekly Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Weekly Digest Summary":
+  Week Of = today, Total Users by Stage = JSON.stringify(by_stage), New Trials = new_trials_wk, Activations = activations_wk, Conversions = conversions_wk, Expansions = expansions_wk, Loyalty Reached = loyalty_wk, Churned = expired_wk, Trial-to-Activation Rate % = trial_to_activation_rate, Activation-to-Conversion Rate % = activation_to_conversion_rate, Avg LTV by Stage = JSON.stringify(ltv_by_stage), Avg Days per Stage = avg_days_trial
+
+ZAP 7 · STEP 4 — Write lifecycle state back to Segment for analytics:
+- HTTP POST to Segment Group API for aggregate stats:
+  { "userId": "system", "event": "Weekly Lifecycle Snapshot", "properties": { "trial_count": by_stage.Trial, "activated": by_stage.Activated, "converted": by_stage.Converted, "retained": by_stage.Retained, "expanding": by_stage.Expanding, "loyal": by_stage.Loyal, "total_mrr": total_mrr, "trial_to_activation_rate": trial_to_activation_rate } }
+
+ZAP 7 · STEP 5 — Post weekly digest to Slack #lifecycle-ops:
+- Post structured message:
+  "WEEKLY LIFECYCLE REPORT — [Week of date]
+  ─────────────────────────────
+  Stage pipeline:
+  Trial: [by_stage.Trial] | Activated: [by_stage.Activated] | Converted: [by_stage.Converted]
+  Retained: [by_stage.Retained] | Expanding: [by_stage.Expanding] | Loyal: [by_stage.Loyal]
+  Trial Expired: [by_stage['Trial Expired']]
+  ─────────────────────────────
+  This week:
+  New trials: [new_trials_wk] | Activated: [activations_wk] | Converted: [conversions_wk]
+  Expanded: [expansions_wk] | Loyalty reached: [loyalty_wk] | Expired: [expired_wk]
+  ─────────────────────────────
+  Conversion rates:
+  Trial → Activation: [trial_to_activation_rate]%
+  Activation → Conversion: [activation_to_conversion_rate]%
+  ─────────────────────────────
+  Avg LTV: Converted $[ltv_by_stage.Converted] | Retained $[ltv_by_stage.Retained] | Loyal $[ltv_by_stage.Loyal]
+  Total MRR tracked: $[total_mrr]
+  Loyal personas: [loyal_personas]"
+
+ZAP 7 · STEP 6 — Send Gmail digest to growth and product leadership:
+- Gmail "Send Email" to leadership distribution list:
+  Subject: "Weekly Lifecycle Report — [trial_to_activation_rate]% Trial Activation | [conversions_wk] Conversions This Week"
+  Body: full digest with all metrics, stage-by-stage breakdown, funnel conversion rates, LTV by stage, top loyal personas, and a direct link to the Lifecycle Master Log and Stage Transition Log in Google Sheets
+
+===============================================================
+GLOBAL ERROR HANDLING (all seven Zaps):
+===============================================================
+- After every Klaviyo HTTP API call, confirm response status is 200 or 201; if 429 (rate limit) → Zapier Delay 2 seconds and retry once; if 400 → log full error body to a "Lifecycle Errors" tab in "Lifecycle Marketing Engine" (Timestamp | Zap | User ID | Step | Error); Slack alert to #lifecycle-ops; continue without stopping
+- After every ActiveCampaign action, confirm valid contact ID returned; if AC returns "contact not found" → re-run "Create Contact" before retrying the original action; do not stop Zap
+- After every Intercom action, confirm valid user ID returned; if "user not found" → re-run Intercom "Create User" with current profile data; do not stop Zap
+- After every Segment HTTP Track call, confirm 200 response; if failed → log the event payload to Lifecycle Errors tab for manual replay; do not stop Zap on Segment write failure (Segment is secondary — never block the primary platform updates)
+- If HubSpot "Get Contact" returns empty → attempt to find by email using HubSpot "Search Contacts"; if still not found → create the contact with available data; log "HubSpot contact created on-the-fly" in master log Notes
+- If Google Sheets Lifecycle Master Log lookup returns no row for a User ID or Email → create the row with available data and mark Notes = "Auto-created — missing from initial intake"; Slack alert to #lifecycle-ops
+- Suppression checks in Zaps 2, 5, and 6 must confirm the check completed before any sequence enrolment; add a Zapier Filter after each suppression lookup
+- Stage regression prevention: before any "Add to Automation" action, use a Code step to verify the new stage's Stage Order is greater than or equal to the current stage's Stage Order (from Stage Definitions); if regressing → log the regression, post to #lifecycle-ops, and stop the stage advancement without removing from current sequences
+- All seven Zaps must have Zapier's built-in error notification emails enabled, directed to the automation owner
+- Cap all Zapier Looping steps at 25 contacts per run for scheduled Zaps; the next scheduled run will process the remainder
+- For all scheduled Zaps (2, 5, 6, 7): add a startup Filter confirming the Lifecycle Master Log has at least one row before running; if empty → send Slack alert to #lifecycle-ops and stop gracefully
+
+n8n Prompt
+< to be filled later >
+-------------------------------------

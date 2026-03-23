@@ -1,0 +1,2125 @@
+---------------------------------------
+Automation Name
+KPI Dashboards
+
+Zapier Prompt
+Build a KPI dashboard automation called "KPI Dashboards" that runs every morning and on-demand, pulls live metric data from every connected source tool via HTTP APIs, normalises all metrics into a unified schema, writes them to a Google Sheets data warehouse and an Airtable KPI database simultaneously, pushes each metric to the correct Databox dashboard using the Databox Push API, refreshes the Looker Studio data source by updating the underlying Google Sheets feed, fires threshold alerts via Slack when any KPI falls outside its configured target range, maintains a full data freshness audit trail, and delivers a structured daily leadership digest — giving leadership real-time KPI visibility with zero analyst involvement.
+
+ZAPIER APPS TO USE:
+- Google Sheets (KPI data warehouse — primary data store that feeds Looker Studio; metric config; source registry; alert thresholds; freshness log; digest summary)
+- Databox (HTTP POST to Databox Push API — write metric values directly to Databox databoards for real-time widget updates)
+- Looker Studio (no native Zapier integration needed — Looker Studio reads directly from Google Sheets; Zapier populates the Google Sheets data source, which auto-refreshes in Looker Studio within minutes)
+- Slack (post to #kpi-ops, post to #leadership-alerts, DM to dashboard owner)
+- Airtable (create record, update record, find record — secondary structured database for KPI history, trend calculations, and cross-metric relationships)
+- Gmail (send leadership digest email, send data freshness alert)
+- HTTP by Zapier (pull live data from source tools: Stripe, HubSpot, Google Analytics, Mailchimp, etc. via their REST APIs)
+
+BUILD AS FIVE SEPARATE ZAPS. Google Sheets is the primary data warehouse (feeds Looker Studio automatically). Airtable is the structured analytics store (for trend calculations and cross-metric joins). Databox receives direct metric pushes for real-time dashboard widgets. All five platforms receive coordinated updates from each metric collection run.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "KPI Dashboard Engine" with the following tabs:
+
+1. "KPI Data Warehouse" — the primary data table read by Looker Studio
+   This tab is the Looker Studio data source. Structure it as a flat, clean table with one row per metric per date — this is the format Looker Studio reads best.
+   Columns: Date | Metric Name | Metric Category | Value | Unit (%, $, count, days, ratio) | Period (Daily/Weekly/Monthly) | Source System | Dimension 1 (e.g. Department) | Dimension 2 (e.g. Channel) | Target | Variance from Target | Variance % | Previous Period Value | MoM Change % | WoW Change % | Data Freshness Timestamp | Run ID | Notes
+   IMPORTANT: Never delete rows from this tab. Only append new rows. Looker Studio uses historical rows for trend charts. Each daily run appends fresh rows — Looker Studio filters by the latest Date for current values.
+
+2. "Metric Config" — the master definition of every KPI the system tracks
+   Columns: Metric ID | Metric Name | Metric Category (Revenue/Growth/Marketing/Operations/Finance/Product/HR) | Source System | API Endpoint or Pull Method | API Key Reference | Response Path (JSONPath to extract value e.g. data.mrr.value) | Unit | Period | Target Value | Target Direction (above/below/between) | Target Min | Target Max | Alert Threshold Warning % | Alert Threshold Critical % | Alert Cooldown Hours | Dashboard ID (Databox) | Databox Metric Key | Airtable Table Name | Airtable Field Name | Owner Email | Owner Slack ID | Active (Y/N) | Notes
+   Example rows (pre-populate with your actual metrics):
+   "KPI-001 | MRR | Revenue | Stripe | https://api.stripe.com/v1/charges?created[gte]=[month_start]&limit=100 | STRIPE_KEY | sum(data[].amount) / 100 | $ | Monthly | 50000 | above | 50000 | | 10 | 20 | 24 | db_revenue | $mrr | KPI History | MRR | cfo@co.com | U123ABC | Y | Monthly recurring revenue from Stripe"
+   "KPI-002 | New Signups | Growth | HubSpot | https://api.hubapi.com/crm/v3/objects/contacts/search | HS_TOKEN | total | count | Daily | 50 | above | 50 | | 15 | 30 | 12 | db_growth | $new_signups | KPI History | New Signups | growth@co.com | U456DEF | Y | New HubSpot contacts created today"
+   "KPI-003 | Email Open Rate | Marketing | Mailchimp | https://[server].api.mailchimp.com/3.0/reports?count=1 | MC_KEY | reports[0].open_rate | % | Weekly | 25 | above | 25 | | 15 | 30 | 48 | db_marketing | $email_open_rate | KPI History | Email Open Rate | marketing@co.com | U789GHI | Y | Latest campaign open rate"
+   "KPI-004 | Support Tickets Open | Operations | Zendesk | https://[subdomain].zendesk.com/api/v2/tickets/count.json | ZD_KEY | count.value | count | Daily | 40 | below | | 40 | 20 | 30 | 8 | db_ops | $support_tickets | KPI History | Support Tickets | ops@co.com | U012JKL | Y | Open ticket count"
+   "KPI-005 | Churn Rate | Revenue | Stripe | https://api.stripe.com/v1/subscriptions?status=canceled | STRIPE_KEY | calculated | % | Monthly | 2.0 | below | | 2.0 | 20 | 50 | 72 | db_revenue | $churn_rate | KPI History | Churn Rate | cfo@co.com | U123ABC | Y | Monthly subscription churn"
+   "KPI-006 | Website Sessions | Marketing | GA4 | https://analyticsdata.googleapis.com/v1beta/properties/[id]:runReport | GA4_KEY | rows[0].metricValues[0].value | count | Daily | 1000 | above | 1000 | | 20 | 40 | 24 | db_marketing | $website_sessions | KPI History | Website Sessions | marketing@co.com | U789GHI | Y | Daily GA4 sessions"
+
+3. "Source Registry" — stores API credentials references (never store actual keys here — use references to Zapier stored values or environment variable names)
+   Columns: Source ID | Source Name | Base URL | Auth Type (Bearer/Basic/API Key Header/Query Param) | Auth Header Name | Credential Reference (name of Zapier stored credential or constant) | Rate Limit (requests/min) | Notes
+
+4. "KPI Thresholds & Alerts" — configurable alert rules per metric
+   Columns: Metric ID | Metric Name | Warning Condition | Warning Value | Critical Condition | Critical Value | Breach Condition | Breach Value | Cooldown Hours | Alert Channel | Owner Slack ID | Owner Email | Auto-Notify Leadership (Y/N) | Notes
+
+5. "Data Freshness Log" — records every collection run per metric
+   Columns: Run ID | Metric ID | Metric Name | Source System | Collection Timestamp | Value Retrieved | Collection Status (Success/Failed/Stale/No Data) | Error Message | Data Age (hours since last successful pull) | Notes
+
+6. "Alert Suppression List" — cooldown tracker per metric
+   Columns: Metric ID | Alert Tier | Last Alerted At | Cooldown Hours | Cooldown Expires At | Alert Count This Week | Notes
+
+7. "Weekly Digest Summary" — updated by Zap 5 each Monday
+   Columns: Week Of | Total KPIs Tracked | Healthy | Warning | Critical | Data Gaps | Avg Data Freshness (hours) | Top Performer | Needs Attention | Notes
+
+---
+AIRTABLE BASE SETUP:
+---
+Create an Airtable base named "KPI Analytics Hub" with:
+- Table: "KPI History" — one record per metric per collection run
+  Fields: Run ID | Metric ID | Metric Name | Category | Date | Value | Unit | Target | Variance | Variance % | Previous Value | Change % | Source | Period | Health Status (On Track/Warning/Critical/Breach) | Freshness Timestamp | Notes
+- Table: "KPI Targets" — one record per active KPI with current targets
+  Fields: Metric ID | Metric Name | Category | Current Target | Target Direction | Owner | Last Updated
+
+===============================================================
+ZAP 1 — MULTI-SOURCE METRIC COLLECTION
+Trigger: Schedule — every weekday at 7:00 AM AND on-demand via webhook
+===============================================================
+
+PURPOSE: Pull live metric values from every active source system configured in the Metric Config tab — using HTTP API calls to Stripe, HubSpot, Google Analytics, Mailchimp, Zendesk, and any other configured sources — normalise all responses into a unified metric value, and write raw collected values to a staging area for Zap 2 to process.
+
+TRIGGER OPTIONS:
+  Version A — Schedule (every weekday 7:00 AM): runs all active metrics in a full collection cycle
+  Version B — Webhook (on-demand): allows any upstream system to trigger a specific metric refresh by POSTing { metric_id: "KPI-001" } to a Zapier Catch Hook URL
+
+ZAP 1 · STEP 1 — Load all active metrics from Metric Config:
+- Google Sheets "Get Many Rows" from "Metric Config" where Active = "Y"
+- Generate run metadata:
+const today = new Date();
+const run_id = "RUN-" + today.toISOString().replace(/[-:T.Z]/g,"").slice(0,14);
+const today_iso = today.toISOString().split("T")[0];
+const month_start = new Date(today.getFullYear(), today.getMonth(), 1).toISOString().split("T")[0];
+const week_start = new Date(today - (today.getDay() * 86400000)).toISOString().split("T")[0];
+const yesterday_iso = new Date(today - 86400000).toISOString().split("T")[0];
+return { run_id, today_iso, month_start, week_start, yesterday_iso, metric_count: active_metrics.length };
+
+ZAP 1 · STEP 2 — Collect each metric via HTTP API (Zapier Looping — one loop per active metric):
+For each metric in active_metrics (cap at 20 per run; paginate for larger sets):
+  - Load: metric_id, metric_name, source_system, api_endpoint, api_key_reference, response_path, unit, period, auth_type
+
+  - Build the API request dynamically (Code — JavaScript):
+  // Replace date placeholders in the endpoint URL
+  const endpoint = api_endpoint
+    .replace("[today]", today_iso)
+    .replace("[yesterday]", yesterday_iso)
+    .replace("[month_start]", month_start)
+    .replace("[week_start]", week_start)
+    .replace("[month_end]", today_iso);
+
+  // Build auth headers based on auth_type
+  let headers = { "Content-Type": "application/json" };
+  if (auth_type === "Bearer") headers["Authorization"] = "Bearer " + credential_value;
+  else if (auth_type === "Basic") headers["Authorization"] = "Basic " + btoa(credential_value);
+  else if (auth_type === "API Key Header") headers[auth_header_name] = credential_value;
+
+  return { final_endpoint: endpoint, headers_json: JSON.stringify(headers) };
+
+  - HTTP GET (or POST) to final_endpoint with resolved headers
+  - Parse response and extract value using response_path (Code — JavaScript):
+  function getNestedValue(obj, path) {
+    // Supports dot notation: "data.mrr.value" and array notation: "reports[0].open_rate"
+    return path.split(/[.\[\]]+/).filter(Boolean).reduce((curr, key) => {
+      if (curr === null || curr === undefined) return undefined;
+      return curr[isNaN(key) ? key : parseInt(key)];
+    }, obj);
+  }
+  const response = JSON.parse(http_response_body);
+
+  // Handle aggregate operations (sum, count, avg) in response_path
+  let raw_value = null;
+  if (response_path.startsWith("sum(")) {
+    const array_path = response_path.match(/sum\((.+)\)/)?.[1] || "";
+    const base_path = array_path.split("[").slice(0,-1).join("[");
+    const field_path = array_path.split(".").slice(-1)[0];
+    const arr = getNestedValue(response, base_path.replace(/\[\].*/, "")) || [];
+    raw_value = arr.reduce((s, item) => s + parseFloat(getNestedValue(item, field_path) || 0), 0);
+  } else if (response_path === "calculated") {
+    raw_value = null; // handled by source-specific logic below
+  } else {
+    raw_value = getNestedValue(response, response_path);
+  }
+
+  // Source-specific calculations for "calculated" metrics
+  if (source_system === "Stripe" && metric_name === "Churn Rate") {
+    // Churn = cancelled this month / active at month start * 100
+    const cancelled_count = (response.data || []).length;
+    const active_response = await fetch("https://api.stripe.com/v1/subscriptions?status=active&limit=1", { headers });
+    const active_data = await active_response.json();
+    const total_active = active_data.total_count || 1;
+    raw_value = (cancelled_count / total_active) * 100;
+  }
+  // Add other source-specific calculations here as needed
+
+  const final_value = raw_value !== null ? parseFloat(raw_value) : null;
+  const collection_status = final_value !== null ? "Success" : "No Data";
+  return { final_value, collection_status, response_body_preview: JSON.stringify(response).slice(0,200) };
+
+  - Write to "Data Freshness Log":
+  Google Sheets "Create Row": Run ID = run_id, Metric ID = metric_id, Metric Name = metric_name, Source System = source_system, Collection Timestamp = today ISO, Value Retrieved = final_value, Collection Status = collection_status
+
+ZAP 1 · STEP 3 — Write collected raw values to staging tab (Google Sheets):
+Create a "Collection Staging" tab with columns: Run ID | Metric ID | Metric Name | Category | Raw Value | Unit | Period | Source | Target | Target Direction | Target Min | Target Max | Warning % | Critical % | Databox Metric Key | Airtable Table | Owner Slack ID | Owner Email | Dashboard ID | Collected At
+
+For each successfully collected metric (collection_status = "Success"):
+  - Google Sheets "Create Row" in "Collection Staging": all fields populated
+
+ZAP 1 · STEP 4 — Post collection summary to Slack #kpi-ops:
+- Aggregate results: success_count, failed_count
+- Slack post: "KPI collection run [run_id] complete: [success_count] metrics collected | [failed_count] failed | [today_iso] | Normalising and pushing to dashboards now..."
+
+===============================================================
+ZAP 2 — NORMALISE, CALCULATE TRENDS & STORE
+Trigger: Google Sheets "New Row" in "Collection Staging" where Run ID is newly populated
+===============================================================
+
+PURPOSE: For each collected metric, load its previous period value from Airtable, calculate period-over-period changes (WoW, MoM), classify the metric's health status against targets, write a clean normalised row to the KPI Data Warehouse (for Looker Studio), create/update the Airtable KPI History record, and trigger Zap 3 for dashboard pushing.
+
+ZAP 2 · STEP 1 — Load staged metric from trigger row:
+From trigger row: run_id, metric_id, metric_name, category, raw_value, unit, period, source, target, target_direction, target_min, target_max, warning_pct, critical_pct, databox_metric_key, owner_slack_id, owner_email, collected_at
+
+ZAP 2 · STEP 2 — Retrieve previous period value from Airtable:
+- Airtable "Search Records" in "KPI History" table where Metric ID = metric_id, sorted by Date descending, limit = 2
+- Extract: previous_value = second most recent record's Value field (the most recent before today's run)
+- If no previous record: previous_value = null
+
+ZAP 2 · STEP 3 — Calculate variance, changes, and health status (Code — JavaScript):
+const current = parseFloat(raw_value) || 0;
+const prev = parseFloat(previous_value) || null;
+const target_val = parseFloat(target) || null;
+const t_min = parseFloat(target_min) || null;
+const t_max = parseFloat(target_max) || null;
+const w_pct = parseFloat(warning_pct) || 10;
+const c_pct = parseFloat(critical_pct) || 20;
+
+// Variance from target
+let variance = null;
+let variance_pct = null;
+if (target_val !== null) {
+  variance = current - target_val;
+  variance_pct = target_val !== 0 ? (variance / target_val) * 100 : 0;
+}
+
+// Period-over-period change
+let change_pct = null;
+let wow_pct = null;
+let mom_pct = null;
+if (prev !== null && prev !== 0) {
+  change_pct = ((current - prev) / prev) * 100;
+  if (period === "Daily") wow_pct = change_pct;
+  if (period === "Monthly") mom_pct = change_pct;
+}
+
+// Health status classification
+let health_status = "On Track";
+const is_inverse = target_direction === "below"; // for metrics where lower is better
+
+if (target_direction === "above" && target_val !== null) {
+  const shortfall_pct = target_val > 0 ? ((target_val - current) / target_val) * 100 : 0;
+  if (current < target_val) {
+    if (shortfall_pct >= c_pct) health_status = "Critical";
+    else if (shortfall_pct >= w_pct) health_status = "Warning";
+    else health_status = "At Risk";
+  }
+} else if (target_direction === "below" && t_max !== null) {
+  const excess_pct = t_max > 0 ? ((current - t_max) / t_max) * 100 : 0;
+  if (current > t_max) {
+    if (excess_pct >= c_pct) health_status = "Critical";
+    else if (excess_pct >= w_pct) health_status = "Warning";
+    else health_status = "At Risk";
+  }
+} else if (target_direction === "between" && t_min !== null && t_max !== null) {
+  if (current < t_min || current > t_max) health_status = "Warning";
+}
+
+const formatted_value = unit === "$" ? "$" + current.toLocaleString() : unit === "%" ? current.toFixed(1) + "%" : current.toLocaleString();
+const today_str = new Date().toISOString().split("T")[0];
+
+return {
+  current, prev, variance: variance?.toFixed(2), variance_pct: variance_pct?.toFixed(1),
+  change_pct: change_pct?.toFixed(1), wow_pct: wow_pct?.toFixed(1), mom_pct: mom_pct?.toFixed(1),
+  health_status, formatted_value, today_str
+};
+
+ZAP 2 · STEP 4 — Append row to KPI Data Warehouse (Google Sheets — Looker Studio feed):
+- Google Sheets "Create Row" in "KPI Data Warehouse":
+  Date = today_str, Metric Name = metric_name, Metric Category = category, Value = current, Unit = unit, Period = period, Source System = source, Target = target_val, Variance from Target = variance, Variance % = variance_pct, Previous Period Value = prev, MoM Change % = mom_pct, WoW Change % = wow_pct, Data Freshness Timestamp = collected_at, Run ID = run_id
+  Note: This row is now available to Looker Studio immediately on next data refresh. Looker Studio refreshes its Google Sheets data source every 15 minutes by default — or on manual refresh.
+
+ZAP 2 · STEP 5 — Create/update Airtable KPI History record:
+- Airtable "Create Record" in "KPI History" table:
+  Run ID, Metric ID, Metric Name, Category = category, Date = today_str, Value = current, Unit, Target = target_val, Variance = variance, Variance % = variance_pct, Previous Value = prev, Change % = change_pct, Source = source, Period, Health Status = health_status, Freshness Timestamp = collected_at
+
+- Airtable "Find Record" in "KPI Targets" table where Metric ID = metric_id:
+  - If found: Airtable "Update Record" — update Current Target = target_val, Last Updated = today_str
+  - If not found: Airtable "Create Record" — create new target record
+
+ZAP 2 · STEP 6 — Update Collection Staging row and log health status:
+- Google Sheets "Update Row" in "Collection Staging": add Health Status = health_status, Variance % = variance_pct, Change % = change_pct
+- Post to Slack #kpi-ops (only for non-On Track statuses): "[health_status !== 'On Track' ? '[health_emoji(health_status)] ' + metric_name + ': ' + formatted_value + ' | ' + health_status + ' | Variance: ' + variance_pct + '%' : '']"
+
+===============================================================
+ZAP 3 — PUSH TO DATABOX DASHBOARDS
+Trigger: Google Sheets "Row Updated" in "Collection Staging" where Health Status is newly populated
+===============================================================
+
+PURPOSE: Push every normalised metric value to the correct Databox databoard using the Databox Push API — creating or updating the metric widget in real time — and push secondary derived metrics (health score, variance %) as companion metrics so Databox dashboards show both the raw value and its context.
+
+ZAP 3 · STEP 1 — Load normalised metric from trigger row:
+From trigger row: run_id, metric_id, metric_name, category, current_value, unit, databox_metric_key, variance_pct, change_pct, health_status, formatted_value, today_str, target
+
+ZAP 3 · STEP 2 — Validate Databox metric key exists (Code + Filter):
+const is_valid_key = (databox_metric_key || "").startsWith("$") && databox_metric_key.length >= 3;
+const numeric_value = parseFloat(current_value);
+const is_numeric = !isNaN(numeric_value);
+return { is_valid_key, is_numeric };
+- Zapier Filter: if !is_valid_key OR !is_numeric → log "Invalid Databox key or non-numeric value for [metric_name]" to Data Freshness Log → stop Zap for this metric
+
+ZAP 3 · STEP 3 — Push primary metric value to Databox:
+- HTTP POST to Databox Push API:
+  https://push.databox.com/
+  Authorization: Basic [base64 encoded your_push_token + ":"]
+  Content-Type: application/json
+  Body:
+  {
+    "data": [
+      {
+        "[databox_metric_key]": [numeric_value],
+        "date": "[today_str]"
+      }
+    ]
+  }
+  Note: Databox metric keys must exactly match the key configured in your Databox account (e.g. "$mrr", "$new_signups"). The key in the JSON payload IS the Databox metric key. Pre-configure these metric keys in Databox before running this Zap.
+  - Verify response: check status = "ok" in response body
+  - Store: databox_push_status = response.status
+
+ZAP 3 · STEP 4 — Push companion variance metric to Databox (for trend context widgets):
+If variance_pct is not null AND a companion key is configured (derive as databox_metric_key + "_variance"):
+- HTTP POST to Databox Push API:
+  Body: { "data": [{ "[databox_metric_key]_variance": [parseFloat(variance_pct)], "date": "[today_str]" }] }
+  Note: This allows Databox dashboards to show both "MRR: $48,500" and "MRR vs Target: -3%" as separate widgets
+
+ZAP 3 · STEP 5 — Push health score as numeric signal to Databox:
+Convert health_status to a numeric score for Databox health indicator widgets:
+const health_score = { "On Track": 100, "At Risk": 75, "Warning": 50, "Critical": 25, "Breach": 0 }[health_status] || 50;
+- HTTP POST to Databox Push API:
+  Body: { "data": [{ "[databox_metric_key]_health": [health_score], "date": "[today_str]" }] }
+  This powers RAG (Red/Amber/Green) indicator widgets in Databox when the widget threshold is configured at 75/50/25.
+
+ZAP 3 · STEP 6 — Update Collection Staging and log to Slack:
+- Google Sheets "Update Row" in "Collection Staging": add Databox Push Status = databox_push_status
+- Post to Slack #kpi-ops (summary — not per metric): aggregate at step level: "Databox push: [metric_name] | [formatted_value] | Key: [databox_metric_key] | Status: [databox_push_status]"
+
+Note on Looker Studio: No action required in Zap 3 for Looker Studio. The Google Sheets row written in Zap 2 Step 4 is automatically read by Looker Studio on its next data refresh cycle (default every 15 minutes). To force an immediate refresh: add a step that calls the Looker Studio Data Source refresh endpoint via HTTP if available on your plan. Otherwise, the 15-minute auto-refresh is sufficient for most leadership dashboard use cases.
+
+===============================================================
+ZAP 4 — KPI THRESHOLD ALERTS
+Trigger: Google Sheets "Row Updated" in "Collection Staging" where Health Status changes to "Warning" OR "Critical" OR "Breach"
+===============================================================
+
+PURPOSE: Fire precisely worded Slack alerts and Gmail escalations whenever a KPI drops into an unhealthy range — applying cooldown windows to prevent alert fatigue, routing to the correct channel based on severity, providing actionable context including current value, target, trend direction, and the Looker Studio dashboard link, and escalating Critical/Breach metrics to leadership.
+
+ZAP 4 · STEP 1 — Load alert data from trigger row:
+From trigger row: metric_id, metric_name, category, current_value, formatted_value, unit, health_status, variance_pct, change_pct, target, target_direction, owner_slack_id, owner_email, today_str
+- Zapier Filter: if health_status = "On Track" OR health_status = "At Risk" → stop (alerts only for Warning, Critical, Breach)
+
+ZAP 4 · STEP 2 — Cooldown check (Google Sheets "Alert Suppression List"):
+- Google Sheets "Lookup Row" in "Alert Suppression List" where Metric ID = metric_id AND Alert Tier = health_status AND Cooldown Expires At >= today ISO
+- Zapier Filter: if active cooldown found → stop (suppress repeat alert within cooldown window)
+
+ZAP 4 · STEP 3 — Build alert content (Code — JavaScript):
+const tier_config = {
+  "Warning": { emoji: "⚠️", urgency: "Monitor", channel: "#kpi-ops", dm_owner: true, email_leadership: false },
+  "Critical": { emoji: "🔴", urgency: "Review Now", channel: "#leadership-alerts", dm_owner: true, email_leadership: true },
+  "Breach": { emoji: "🚨", urgency: "Immediate Action", channel: "#leadership-alerts", dm_owner: true, email_leadership: true }
+};
+const cfg = tier_config[health_status] || tier_config["Warning"];
+const trend_arrow = parseFloat(change_pct || 0) > 0 ? "▲" : parseFloat(change_pct || 0) < 0 ? "▼" : "→";
+const looker_url = "https://lookerstudio.google.com/u/0/reporting/[your-looker-report-id]"; // store as constant
+const slack_msg = `${cfg.emoji} *${health_status}: ${metric_name}* (${category})
+Current: *${formatted_value}* | Target: ${unit === "$" ? "$" + parseFloat(target).toLocaleString() : parseFloat(target) + unit}
+Variance: ${variance_pct}% | Trend: ${trend_arrow} ${Math.abs(parseFloat(change_pct || 0)).toFixed(1)}% vs previous
+Urgency: ${cfg.urgency}
+📊 Dashboard: ${looker_url}`;
+return { slack_msg, email_channel: cfg.channel, dm_owner: cfg.dm_owner, email_leadership: cfg.email_leadership, looker_url };
+
+ZAP 4 · STEP 4 — Send Slack alerts (Zapier Paths by health_status):
+
+Path A — health_status = "Warning":
+  - Slack post to #kpi-ops: slack_msg
+  - Slack DM to owner_slack_id: slack_msg + "\nYou own this metric — please review."
+
+Path B — health_status = "Critical":
+  - Slack post to #leadership-alerts: slack_msg
+  - Slack DM to owner_slack_id: slack_msg + "\n🔴 Critical — review and action recommended today."
+  - Load leadership Slack IDs from Metric Config (owner_slack_id + any configured leadership subscribers)
+
+Path C — health_status = "Breach":
+  - Slack post to #leadership-alerts: slack_msg
+  - Slack DM to owner_slack_id: slack_msg + "\n🚨 Breach level — immediate attention required."
+  - Slack DM to CFO/CEO Slack ID (store as constant): same message flagged as escalation
+
+ZAP 4 · STEP 5 — Send Gmail escalation for Critical and Breach:
+- Zapier Filter: only proceed if email_leadership = true
+- Gmail "Send Email":
+  To: owner_email
+  CC: leadership_email (store as constant for Critical/Breach)
+  Subject: "[health_status] KPI Alert: [metric_name] — [formatted_value] vs target [target][unit]"
+  Body:
+  "Hi,
+
+  A [health_status] KPI alert has been triggered for [metric_name] in the [category] category.
+
+  METRIC DETAILS:
+  Current value: [formatted_value]
+  Target: [target][unit]
+  Variance from target: [variance_pct]%
+  Trend vs previous period: [trend_arrow] [Math.abs(change_pct)]%
+  Data collected: [today_str]
+
+  This metric requires your [health_status === 'Critical' ? 'review today' : 'immediate attention'].
+
+  VIEW LIVE DASHBOARD:
+  [looker_url]
+
+  VIEW DETAILED DATA:
+  [google_sheets_warehouse_url — store as constant]
+
+  This alert will not repeat for [cooldown_hours] hours.
+
+  [Company Name] KPI Automation"
+  Apply Gmail label: "KPI Alerts / [health_status]"
+
+ZAP 4 · STEP 6 — Update Alert Suppression List:
+- Google Sheets "Create Row" in "Alert Suppression List":
+  Metric ID, Alert Tier = health_status, Last Alerted At = today ISO, Cooldown Hours = cooldown_hours (from Metric Config), Cooldown Expires At = today + cooldown_hours (ISO), Alert Count This Week += 1
+
+===============================================================
+ZAP 5 — LEADERSHIP DIGEST (DAILY + WEEKLY)
+Trigger: Schedule — every weekday at 7:30 AM (daily) + every Monday at 7:00 AM (weekly rollup)
+===============================================================
+
+PURPOSE: Aggregate all KPI values from the latest collection run into a structured leadership briefing — calculating overall portfolio health score, surfacing the best-performing and most-at-risk metrics, showing week-over-week trends, and delivering a concise digest via Slack and Gmail so leadership has a complete picture without opening any dashboard.
+
+ZAP 5 · STEP 1 — Determine digest type and load data:
+const today = new Date();
+const is_monday = today.getDay() === 1;
+const digest_type = is_monday ? "Weekly" : "Daily";
+const report_label = is_monday ? "Week of " + today.toLocaleDateString("en-US", {month:"short",day:"numeric"}) : today.toLocaleDateString("en-US", {weekday:"long",month:"long",day:"numeric"});
+- Google Sheets "Get Many Rows" from "KPI Data Warehouse" where Date = today_iso (latest run's rows)
+- Google Sheets "Get Many Rows" from "Alert Suppression List" (for alert count this week)
+
+ZAP 5 · STEP 2 — Calculate KPI portfolio health metrics (Code — JavaScript):
+const rows = JSON.parse(kpi_rows_json);
+const today = new Date();
+const today_iso = today.toISOString().split("T")[0];
+
+// Take only today's rows (latest value per metric)
+const today_rows = rows.filter(r => r.fields["Date"] === today_iso);
+const total_kpis = today_rows.length;
+
+// Health classification based on variance % and target direction
+function classify(row) {
+  const v_pct = parseFloat(row.fields["Variance %"] || 0);
+  const direction = row.fields["Target Direction"] || "above";
+  const is_inverse = direction === "below";
+  const abs_v = Math.abs(v_pct);
+  if (is_inverse ? v_pct < 0 : v_pct >= 0) return "On Track"; // positive variance = on track for above; negative for below
+  if (abs_v >= 20) return "Critical";
+  if (abs_v >= 10) return "Warning";
+  return "At Risk";
+}
+
+const on_track = today_rows.filter(r => classify(r) === "On Track").length;
+const at_risk = today_rows.filter(r => classify(r) === "At Risk").length;
+const warning = today_rows.filter(r => classify(r) === "Warning").length;
+const critical = today_rows.filter(r => classify(r) === "Critical").length;
+
+// Portfolio health score: % of KPIs on track, weighted by category
+const health_score = total_kpis > 0 ? Math.round((on_track / total_kpis) * 100) : 0;
+
+// By category summary
+const by_category = {};
+today_rows.forEach(r => {
+  const cat = r.fields["Metric Category"] || "Other";
+  if (!by_category[cat]) by_category[cat] = { total: 0, on_track: 0, worst_variance: 0, metrics: [] };
+  by_category[cat].total++;
+  const status = classify(r);
+  if (status === "On Track") by_category[cat].on_track++;
+  const v_pct = parseFloat(r.fields["Variance %"] || 0);
+  if (Math.abs(v_pct) > Math.abs(by_category[cat].worst_variance)) by_category[cat].worst_variance = v_pct;
+  by_category[cat].metrics.push(r.fields["Metric Name"] + ": " + r.fields["Value"] + " " + r.fields["Unit"]);
+});
+
+const category_lines = Object.entries(by_category)
+  .sort((a,b) => (b[1].on_track/b[1].total) - (a[1].on_track/a[1].total))
+  .map(([cat, d]) => `${cat}: ${d.on_track}/${d.total} on track`).join(" | ");
+
+// Best and worst performers
+const sorted_by_variance = today_rows.sort((a,b) => parseFloat(b.fields["Variance %"]||0) - parseFloat(a.fields["Variance %"]||0));
+const best = sorted_by_variance[0];
+const worst = sorted_by_variance[sorted_by_variance.length - 1];
+
+// Full metric summary lines
+const metric_lines = today_rows.map(r => {
+  const status = classify(r);
+  const emoji = { "On Track": "✅", "At Risk": "🟡", "Warning": "⚠️", "Critical": "🔴" }[status] || "⚪";
+  const v = parseFloat(r.fields["Variance %"] || 0);
+  const v_str = v >= 0 ? "+" + v.toFixed(1) + "%" : v.toFixed(1) + "%";
+  return `${emoji} ${r.fields["Metric Name"]}: ${r.fields["Value"]} ${r.fields["Unit"]} (${v_str} vs target)`;
+}).join("\n");
+
+return {
+  health_score, total_kpis, on_track, at_risk, warning, critical,
+  category_lines, metric_lines,
+  best_metric: best?.fields["Metric Name"] + ": " + best?.fields["Value"] + " " + best?.fields["Unit"],
+  worst_metric: worst?.fields["Metric Name"] + ": " + worst?.fields["Value"] + " " + worst?.fields["Unit"],
+  digest_type, report_label
+};
+
+ZAP 5 · STEP 3 — Update Weekly Digest Summary (if is_monday):
+- If is_monday: Google Sheets "Create Row" in "Weekly Digest Summary": Week Of = today, all metrics
+
+ZAP 5 · STEP 4 — Post digest to Slack #leadership-alerts:
+- Slack post:
+  "*[digest_type] KPI Dashboard — [report_label]*
+  Portfolio health score: *[health_score]%* ([total_kpis] metrics)
+  ─────────────────────────────
+  ✅ On Track: [on_track] | 🟡 At Risk: [at_risk] | ⚠️ Warning: [warning] | 🔴 Critical: [critical]
+  ─────────────────────────────
+  *By category:* [category_lines]
+  ─────────────────────────────
+  *All metrics:*
+  [metric_lines]
+  ─────────────────────────────
+  🏆 Best: [best_metric]
+  📉 Needs attention: [worst_metric]
+  ─────────────────────────────
+  📊 Live dashboard: [looker_url]
+  📊 Databox: [databox_dashboard_url — store as constant]"
+
+ZAP 5 · STEP 5 — Send Gmail leadership digest:
+- Gmail "Send Email" to leadership_email (distribution list constant):
+  Subject: "[digest_type] KPI Report — [health_score]% healthy — [report_label]"
+  Body: full digest with all metrics, category breakdown, trend arrows, and dashboard links
+  Apply Gmail label: "KPI Reports / [digest_type]"
+
+ZAP 5 · STEP 6 — Post freshness health check to #kpi-ops:
+- Google Sheets "Get Many Rows" from "Data Freshness Log" where Collection Status = "Failed" AND Collection Timestamp >= yesterday
+- If any failed pulls: Slack post to #kpi-ops: "⚠️ Data freshness issues: [failed_count] metric(s) failed to pull in the last 24 hours: [list failed metric names]. Dashboard data may be stale for these metrics."
+- Gmail "Send Email" to kpi_ops_email (constant) if failed_count >= 3: "Multiple data collection failures detected — [failed_count] metrics have stale data. Please check the Data Freshness Log."
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every HTTP API call in Zap 1 Step 2, wrap in try-catch logic in the Code step; if the HTTP call returns status 4xx or 5xx → set collection_status = "Failed", final_value = null, write to Data Freshness Log with the error message; do NOT stop the loop — continue to the next metric so one failed source doesn't block all other metrics from collecting
+- After every Databox HTTP POST in Zap 3, check for "status":"ok" in the response body; if not ok → log to Data Freshness Log: "Databox push failed for [metric_name]: [response body]"; Slack post to #kpi-ops: "Databox push error: [metric_name] | [error]"; do not stop — continue to push remaining metrics
+- After every Airtable operation in Zap 2, confirm a valid record ID was returned; if Airtable returns an error → log to Data Freshness Log and continue; Airtable failures should never block the Google Sheets write (Looker Studio feed)
+- Looker Studio data dependency: if Google Sheets "KPI Data Warehouse" write fails in Zap 2 → this is the highest-priority failure; Slack DM to the dashboard owner immediately: "CRITICAL: KPI Data Warehouse write failed for [metric_name] — Looker Studio dashboard may show stale data. Manual update required."
+- Google Sheets Metric Config as single source of truth: if any Zap cannot find a row in Metric Config for a given metric_id → skip that metric and log "Metric config not found for [metric_id] — please add to Metric Config tab" to #kpi-ops
+- Databox Push API rate limit: Databox allows 1,000 push requests per day per token. If you have more than 50 metrics running 20x per day, you will approach this limit. Add a counter in a "Databox Push Count" Google Sheets cell that Zap 3 increments per push; if count >= 900 → pause Databox pushes for the day and alert #kpi-ops
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the KPI ops owner's email address
+- Cooldown suppression check in Zap 4 Step 2 is mandatory — without it, every 7:00 AM run will fire repeat alerts for the same underperforming KPI, creating severe alert fatigue for leadership
+- JSONPath response_path parsing: the Code step in Zap 1 Step 2 handles dot notation and array notation, but some APIs return deeply nested or dynamic response structures. Add a fallback: if getNestedValue returns undefined → try parsing response as a simple number (some APIs return just a numeric value); if still undefined → set collection_status = "Parse Error" and log the response_body_preview to Data Freshness Log for debugging
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Data Pipelines
+
+Zapier Prompt
+Build a data pipeline automation called "Data Pipelines" that runs on a configurable schedule and on-demand, extracts data from Google Sheets and Airtable source tables, applies a full transformation layer — normalising field names, casting data types, computing derived fields, and enforcing a configurable schema — validates every record against business rules before it touches any target system, loads clean records simultaneously into MySQL, PostgreSQL, and BigQuery using upsert logic to prevent duplicates, maintains a full ETL audit trail with run-level and record-level lineage, detects pipeline failures and data quality drops in real time, and delivers a daily pipeline health digest — ensuring clean, reliable data flows without any manual intervention.
+
+ZAPIER APPS TO USE:
+- Google Sheets (pipeline run log, pipeline config, field mapping registry, transformation rules, validation rules, error staging, run history, daily digest summary — also used as a source system for data extraction)
+- Airtable (source data extraction, intermediate staging — Airtable tables serve as both source and staging store for records in flight)
+- MySQL (find record, create row, update row — target database for operational data loads)
+- PostgreSQL (find row, create row, update row — target database for analytical loads)
+- BigQuery (insert rows — target data warehouse for streaming analytics loads; via Google BigQuery native Zapier integration or HTTP POST to BigQuery Streaming Insert API)
+- Slack (post to #data-ops, post to #pipeline-alerts, DM to data engineer)
+- Gmail (send pipeline failure alert, send daily digest)
+- HTTP by Zapier (additional source API calls for enrichment; BigQuery Streaming Insert API)
+
+BUILD AS FIVE SEPARATE ZAPS. Google Sheets is the pipeline orchestration layer (config, logs, staging). All target writes (MySQL, PostgreSQL, BigQuery) happen in Zap 4 after records pass full validation in Zap 3.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Data Pipeline Engine" with the following tabs:
+
+1. "Pipeline Config" — one row per pipeline definition
+   Columns: Pipeline ID | Pipeline Name | Description | Source Type (Google Sheets/Airtable/API/MySQL/PostgreSQL) | Source Reference (sheet name, Airtable table name, or API endpoint) | Source Filter (optional — e.g. "status = active" or date range) | Target MySQL (Y/N) | Target PostgreSQL (Y/N) | Target BigQuery (Y/N) | Target Airtable (Y/N) | MySQL Table Name | PostgreSQL Table Name | BigQuery Dataset | BigQuery Table | Airtable Target Table | Primary Key Field | Upsert Strategy (insert/upsert/replace) | Batch Size | Schedule (cron description) | Active (Y/N) | Last Run At | Last Run Status | Owner Email | Owner Slack ID | Notes
+   Example rows:
+   "PL-001 | Customer Sync | Sync CRM contacts to all databases | Google Sheets | Customers Raw | status=active | Y | Y | Y | Y | customers | customers | crm_dataset | customers | Customers Cleaned | customer_id | upsert | 100 | Daily 6AM | Y | | | data@co.com | U123ABC | Primary CRM sync"
+   "PL-002 | Orders ETL | Load daily orders from Airtable to BigQuery | Airtable | Orders | date=today | N | N | Y | N | | | sales_dataset | orders | | order_id | insert | 500 | Daily 7AM | Y | | | data@co.com | U123ABC | Append-only orders fact table"
+   "PL-003 | Product Catalogue | Sync product data from Sheets to MySQL/PG | Google Sheets | Products | | Y | Y | N | N | products | products | | | | product_sku | upsert | 200 | Daily 8AM | Y | | | data@co.com | U123ABC | Product master sync"
+
+2. "Field Mapping Registry" — maps source field names to target field names per pipeline
+   Columns: Pipeline ID | Source Field Name | Target Field Name | Data Type (string/integer/float/boolean/date/datetime/json/array) | Nullable (Y/N) | Default Value | Transformation Rule | Derived Formula | Notes
+   Example rows:
+   "PL-001 | First Name | first_name | string | N | | trim+lowercase | | Normalise to lowercase"
+   "PL-001 | Last Name | last_name | string | N | | trim+lowercase | | "
+   "PL-001 | Email Address | email | string | N | | trim+lowercase+validate_email | | Primary identifier"
+   "PL-001 | Phone | phone_e164 | string | Y | null | strip_non_numeric+e164_format | | Normalise to E.164"
+   "PL-001 | Sign Up Date | created_at | datetime | N | now() | parse_iso_datetime | | ISO 8601 datetime"
+   "PL-001 | Plan Name | plan_tier | string | N | free | trim+lowercase | | "
+   "PL-001 | Monthly Revenue | mrr_cents | integer | Y | 0 | multiply_100+to_integer | | Store in cents"
+   "PL-001 | | full_name | string | N | | | first_name + ' ' + last_name | Derived: concatenate"
+   "PL-001 | | record_hash | string | N | | | md5(email+created_at+mrr_cents) | Derived: change detection hash"
+   "PL-001 | | ingested_at | datetime | N | | | now() | Derived: pipeline timestamp"
+
+3. "Validation Rules" — configurable business rule checks per pipeline
+   Columns: Rule ID | Pipeline ID | Field Name | Rule Type (not_null/email_format/min_length/max_length/regex/range/enum/unique/referential) | Rule Parameter | Severity (Error/Warning/Info) | Error Message | Notes
+   Example rows:
+   "VR-001 | PL-001 | email | email_format | | Error | Invalid email format — record rejected | Primary key must be valid email"
+   "VR-002 | PL-001 | email | not_null | | Error | email is required — record rejected | "
+   "VR-003 | PL-001 | first_name | min_length | 1 | Error | first_name cannot be empty | "
+   "VR-004 | PL-001 | mrr_cents | range | 0,999999 | Warning | mrr_cents outside expected range | Flag but don't reject"
+   "VR-005 | PL-001 | plan_tier | enum | free,starter,pro,enterprise | Warning | Unrecognised plan tier | "
+   "VR-006 | PL-002 | order_id | not_null | | Error | order_id is required | "
+   "VR-007 | PL-002 | amount_cents | range | 1,10000000 | Error | order amount out of range | "
+
+4. "Pipeline Run Log" — one row per pipeline run (append-only)
+   Columns: Run ID | Pipeline ID | Pipeline Name | Run Type (Scheduled/On-Demand/Retry) | Status (Running/Completed/Failed/Partial) | Started At | Completed At | Duration Seconds | Records Extracted | Records Transformed | Records Validated | Records Passed | Records Failed | Records Loaded MySQL | Records Loaded PostgreSQL | Records Loaded BigQuery | Records Loaded Airtable | Error Count | Warning Count | Error Summary | Notes
+
+5. "Record Staging" — holds records in flight between Extract → Transform → Validate → Load
+   Columns: Staging ID | Run ID | Pipeline ID | Record Index | Primary Key Value | Raw Record (JSON) | Transformed Record (JSON) | Validation Status (Pending/Passed/Failed/Warning) | Validation Errors | Load Status (Pending/Loaded/Failed/Skipped) | MySQL Record ID | PostgreSQL Record ID | BigQuery Insert ID | Loaded At | Notes
+
+6. "Error Log" — append-only record of every data quality error
+   Columns: Error ID | Run ID | Pipeline ID | Record Index | Primary Key Value | Field Name | Rule ID | Rule Type | Error Severity | Error Message | Raw Value | Transformed Value | Timestamp | Notes
+
+7. "Daily Digest Summary" — updated by Zap 5 each morning
+   Columns: Date | Total Pipelines Run | Successful | Partial | Failed | Total Records Processed | Total Errors | Total Warnings | Avg Pipeline Duration | Freshest Pipeline | Stalest Pipeline | Error Rate % | Notes
+
+===============================================================
+ZAP 1 — EXTRACT & STAGE
+Trigger: Schedule (per pipeline config) OR webhook (on-demand trigger)
+===============================================================
+
+PURPOSE: Detect which pipelines are due to run based on their schedule, extract source data from Google Sheets or Airtable, apply source filters, paginate through large datasets, and write raw records to the Record Staging table — creating the initial run record in the Pipeline Run Log.
+
+TRIGGER OPTIONS:
+  Version A — Schedule (every hour): Zap checks which pipelines are due to run based on Last Run At and configured schedule; runs any overdue pipelines
+  Version B — Webhook (on-demand): POST to Zapier Catch Hook with { pipeline_id: "PL-001", run_type: "On-Demand" } to trigger a specific pipeline immediately
+
+ZAP 1 · STEP 1 — Identify pipelines due to run (Code + Google Sheets):
+- Google Sheets "Get Many Rows" from "Pipeline Config" where Active = "Y"
+- Code step to determine which pipelines are due:
+const today = new Date();
+const pipelines = JSON.parse(pipeline_config_json);
+const due = pipelines.filter(p => {
+  const last_run = p.fields["Last Run At"] ? new Date(p.fields["Last Run At"]) : new Date(0);
+  const schedule = (p.fields["Schedule"] || "Daily 6AM").toLowerCase();
+  // Simplified schedule check — extend for full cron parsing
+  const hours_since_run = (today - last_run) / 3600000;
+  if (schedule.includes("hourly")) return hours_since_run >= 1;
+  if (schedule.includes("daily")) return hours_since_run >= 23; // slight buffer for drift
+  if (schedule.includes("weekly")) return hours_since_run >= 167;
+  return false;
+});
+// For webhook trigger: override to the specific pipeline_id
+const target_pipeline_id = webhook_pipeline_id || null;
+const to_run = target_pipeline_id
+  ? pipelines.filter(p => p.fields["Pipeline ID"] === target_pipeline_id)
+  : due;
+const run_id = "RUN-" + today.toISOString().replace(/[-:T.Z]/g,"").slice(0,14);
+return { to_run_json: JSON.stringify(to_run), run_count: to_run.length, run_id };
+- Zapier Filter: if run_count = 0 → post to Slack #data-ops: "No pipelines due at this check — skipping." → stop
+
+ZAP 1 · STEP 2 — Create Pipeline Run Log entry for each pipeline (Zapier Looping):
+For each pipeline in to_run:
+  - Google Sheets "Create Row" in "Pipeline Run Log":
+    Run ID = run_id + "-" + pipeline_id, Pipeline ID = pipeline_id, Pipeline Name = pipeline_name, Run Type = run_type, Status = "Running", Started At = today ISO
+  - Store: run_record_id for later updates
+
+ZAP 1 · STEP 3 — Extract source data per pipeline (Zapier Paths by Source Type):
+
+Path A — Source Type = "Google Sheets":
+  - Google Sheets "Get Many Rows" from the configured Source Reference sheet name
+  - Apply source filter if configured: filter in Code step using the filter condition string
+  - Handle pagination: Google Sheets "Get Many Rows" returns up to 500 rows per call; for larger sheets, use multiple calls with offset — or process in batches using the Batch Size config
+  Code step for filter application:
+  const all_rows = JSON.parse(source_rows_json);
+  const filter = source_filter || "";
+  let filtered = all_rows;
+  if (filter) {
+    // Parse simple filter: "field=value" or "date=today"
+    const [field, value] = filter.split("=").map(s => s.trim());
+    const today_str = new Date().toISOString().split("T")[0];
+    const resolved_value = value === "today" ? today_str : value === "active" ? "active" : value;
+    filtered = all_rows.filter(r => {
+      const row_val = (r.fields?.[field] || r[field] || "").toString().toLowerCase();
+      return row_val === resolved_value.toLowerCase() || resolved_value === "";
+    });
+  }
+  return { filtered_rows: JSON.stringify(filtered), extracted_count: filtered.length };
+
+Path B — Source Type = "Airtable":
+  - Airtable "Search Records" in the configured Source Reference table
+  - Apply Airtable filter formula if source_filter is configured
+  - Paginate through all records (Airtable returns max 100 per page — loop until no offset token)
+  - For large Airtable tables, use Airtable HTTP GET with offset:
+    https://api.airtable.com/v0/[base_id]/[table_name]?pageSize=100&filterByFormula=[url_encoded_formula]&offset=[offset_token]
+    Authorization: Bearer [Airtable API token]
+    Loop while response.offset exists
+
+Path C — Source Type = "MySQL" (change data capture):
+  - MySQL "Find Row" or custom SELECT query via Zapier MySQL integration
+  - Query: SELECT * FROM [source_table] WHERE updated_at >= '[last_run_at]' LIMIT [batch_size]
+  - This pattern extracts only records changed since the last run (incremental extract)
+
+Path D — Source Type = "PostgreSQL":
+  - PostgreSQL query: SELECT * FROM [source_table] WHERE updated_at >= '[last_run_at]' LIMIT [batch_size]
+
+ZAP 1 · STEP 4 — Write raw records to Record Staging (Zapier Looping):
+For each extracted record (cap at batch_size per run):
+  - Generate: staging_id = "STG-" + run_id + "-" + String(index).padStart(4,"0")
+  - Extract primary key value from the record using primary_key_field
+  - Google Sheets "Create Row" in "Record Staging":
+    Staging ID = staging_id, Run ID = run_id, Pipeline ID = pipeline_id, Record Index = index, Primary Key Value = pk_value, Raw Record = JSON.stringify(record), Validation Status = "Pending", Load Status = "Pending"
+
+ZAP 1 · STEP 5 — Update Pipeline Run Log with extract count and notify:
+- Google Sheets "Update Row" in "Pipeline Run Log" (find by Run ID):
+  Records Extracted = extracted_count
+- Post to Slack #data-ops: "Extract complete: [pipeline_name] | Run: [run_id] | [extracted_count] records staged | Source: [source_type]:[source_reference] | Transforming now..."
+
+===============================================================
+ZAP 2 — TRANSFORM & CLEAN
+Trigger: Google Sheets "New Row" in "Record Staging" where Validation Status = "Pending"
+===============================================================
+
+PURPOSE: For each staged raw record, load the field mapping registry for its pipeline, apply every configured transformation (type casting, normalisation, regex cleaning, derived field computation), and write the fully transformed record back to the staging table — ready for validation in Zap 3.
+
+ZAP 2 · STEP 1 — Load staging record and field mappings:
+From trigger row: staging_id, run_id, pipeline_id, record_index, primary_key_value, raw_record_json
+- Google Sheets "Get Many Rows" from "Field Mapping Registry" where Pipeline ID = pipeline_id
+- Parse: field_mappings = all rows for this pipeline
+
+ZAP 2 · STEP 2 — Apply all transformation rules (Code — JavaScript):
+const raw = JSON.parse(raw_record_json);
+const mappings = JSON.parse(field_mappings_json);
+const transformed = {};
+const transform_errors = [];
+
+mappings.forEach(mapping => {
+  const src_field = mapping.fields["Source Field Name"] || "";
+  const tgt_field = mapping.fields["Target Field Name"];
+  const data_type = (mapping.fields["Data Type"] || "string").toLowerCase();
+  const nullable = mapping.fields["Nullable"] === "Y";
+  const default_val = mapping.fields["Default Value"] || null;
+  const transform_rule = (mapping.fields["Transformation Rule"] || "").toLowerCase();
+  const derived_formula = mapping.fields["Derived Formula"] || "";
+
+  // Skip if no target field
+  if (!tgt_field) return;
+
+  let value = src_field ? (raw[src_field] ?? raw[src_field.toLowerCase()] ?? raw[src_field.replace(/ /g,"_")] ?? null) : null;
+
+  // Apply transformation rules
+  if (transform_rule.includes("trim") && value !== null) value = String(value).trim();
+  if (transform_rule.includes("lowercase") && value !== null) value = String(value).toLowerCase();
+  if (transform_rule.includes("uppercase") && value !== null) value = String(value).toUpperCase();
+  if (transform_rule.includes("strip_non_numeric") && value !== null) value = String(value).replace(/[^\d+]/g,"");
+  if (transform_rule.includes("e164_format") && value !== null) {
+    const digits = String(value).replace(/\D/g,"");
+    value = digits.length === 10 ? "+1" + digits : digits.length >= 10 ? "+" + digits : null;
+  }
+  if (transform_rule.includes("validate_email") && value !== null) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(value))) {
+      transform_errors.push("email_format_invalid: " + tgt_field);
+      value = null;
+    }
+  }
+  if (transform_rule.includes("multiply_100") && value !== null) value = parseFloat(value) * 100;
+
+  // Handle derived fields
+  if (derived_formula) {
+    try {
+      const formula = derived_formula
+        .replace(/first_name/g, "'" + (transformed["first_name"] || "") + "'")
+        .replace(/last_name/g, "'" + (transformed["last_name"] || "") + "'")
+        .replace(/email/g, "'" + (transformed["email"] || "") + "'")
+        .replace(/now\(\)/g, "'" + new Date().toISOString() + "'")
+        .replace(/created_at/g, "'" + (transformed["created_at"] || new Date().toISOString()) + "'")
+        .replace(/mrr_cents/g, String(transformed["mrr_cents"] || 0));
+      // Concatenation
+      if (derived_formula.includes("+")) {
+        const parts = derived_formula.split("+").map(p => p.trim().replace(/'/g,""));
+        value = parts.map(p => transformed[p] || "").join(" ").trim();
+      }
+      // Hash for change detection
+      if (derived_formula.toLowerCase().includes("md5(")) {
+        const hash_content = derived_formula.match(/md5\((.+)\)/)?.[1] || "";
+        const fields_to_hash = hash_content.split("+").map(f => String(transformed[f.trim()] || "")).join("|");
+        // Simple hash substitute (Zapier Code doesn't have crypto; use a string fingerprint)
+        let hash = 0;
+        for (let i = 0; i < fields_to_hash.length; i++) {
+          hash = ((hash << 5) - hash + fields_to_hash.charCodeAt(i)) & 0xFFFFFFFF;
+        }
+        value = "h" + Math.abs(hash).toString(16).padStart(8,"0");
+      }
+    } catch(e) {
+      value = null;
+    }
+  }
+
+  // Type casting
+  if (value !== null) {
+    try {
+      if (data_type === "integer") value = Math.round(parseFloat(value));
+      else if (data_type === "float") value = parseFloat(value);
+      else if (data_type === "boolean") value = ["true","1","yes"].includes(String(value).toLowerCase());
+      else if (data_type === "date") value = new Date(value).toISOString().split("T")[0];
+      else if (data_type === "datetime") value = new Date(value).toISOString();
+      else if (data_type === "string") value = String(value);
+    } catch(e) {
+      if (!nullable) transform_errors.push("type_cast_failed: " + tgt_field + " (expected " + data_type + ")");
+      value = null;
+    }
+  }
+
+  // Apply default if null and field is not nullable
+  if (value === null && !nullable && default_val !== null) {
+    value = default_val === "now()" ? new Date().toISOString() : default_val;
+  }
+
+  transformed[tgt_field] = value;
+});
+
+const has_transform_errors = transform_errors.length > 0;
+return {
+  transformed_json: JSON.stringify(transformed),
+  transform_error_count: transform_errors.length,
+  transform_errors: transform_errors.join(" | "),
+  has_transform_errors
+};
+
+ZAP 2 · STEP 3 — Update Record Staging with transformed record:
+- Google Sheets "Update Row" (find by Staging ID):
+  Transformed Record = transformed_json, Validation Status = "Transform Complete"
+  If has_transform_errors: add to Notes = "Transform warnings: " + transform_errors
+
+ZAP 2 · STEP 4 — Post transform summary to Slack #data-ops (batch-level, not per record):
+Note: To avoid spamming Slack for every record, post only at the run level. Use the Run ID to batch: only post when Record Index = last record in the run.
+- If transform_error_count > 0: post to #data-ops: "Transform warnings for run [run_id]: [transform_error_count] field(s) could not be fully transformed. Pipeline continues with defaults applied."
+
+===============================================================
+ZAP 3 — VALIDATE & GATE
+Trigger: Google Sheets "Row Updated" in "Record Staging" where Validation Status = "Transform Complete"
+===============================================================
+
+PURPOSE: Run every transformed record through the full validation rule set — checking nullability, formats, ranges, enums, and business rules — classify each record as Passed, Warning, or Failed, write detailed error logs for rejected records, gate failed records from reaching any target system, and update the run log.
+
+ZAP 3 · STEP 1 — Load transformed record and validation rules:
+From trigger row: staging_id, run_id, pipeline_id, record_index, primary_key_value, transformed_record_json
+- Google Sheets "Get Many Rows" from "Validation Rules" where Pipeline ID = pipeline_id
+
+ZAP 3 · STEP 2 — Run all validation rules (Code — JavaScript):
+const record = JSON.parse(transformed_record_json);
+const rules = JSON.parse(validation_rules_json);
+const errors = [];
+const warnings = [];
+const today = new Date();
+
+rules.forEach(rule => {
+  const field = rule.fields["Field Name"];
+  const rule_type = (rule.fields["Rule Type"] || "").toLowerCase();
+  const param = rule.fields["Rule Parameter"] || "";
+  const severity = rule.fields["Error Severity"] || "Error";
+  const message = rule.fields["Error Message"] || rule_type + " violation on " + field;
+  const value = record[field];
+  const value_str = value !== null && value !== undefined ? String(value) : "";
+  let passes = true;
+
+  switch (rule_type) {
+    case "not_null":
+      passes = value !== null && value !== undefined && value_str.trim() !== "";
+      break;
+    case "email_format":
+      passes = !value_str || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value_str);
+      break;
+    case "min_length":
+      passes = !value_str || value_str.length >= parseInt(param);
+      break;
+    case "max_length":
+      passes = !value_str || value_str.length <= parseInt(param);
+      break;
+    case "regex":
+      passes = !value_str || new RegExp(param).test(value_str);
+      break;
+    case "range":
+      if (param && value !== null) {
+        const [min, max] = param.split(",").map(Number);
+        const num = parseFloat(value);
+        passes = !isNaN(num) && num >= min && num <= max;
+      }
+      break;
+    case "enum":
+      if (param && value_str) {
+        const allowed = param.split(",").map(s => s.trim().toLowerCase());
+        passes = allowed.includes(value_str.toLowerCase());
+      }
+      break;
+    case "unique":
+      // Uniqueness checked at load time (DB constraint) — flag as warning here
+      passes = true;
+      warnings.push({ field, rule_type, message: "Uniqueness enforced at DB level — verify if duplicate", value: value_str });
+      return;
+  }
+
+  if (!passes) {
+    if (severity === "Error") errors.push({ field, rule_type: rule.fields["Rule ID"], message, value: value_str });
+    else warnings.push({ field, rule_type: rule.fields["Rule ID"], message, value: value_str });
+  }
+});
+
+const validation_passed = errors.length === 0;
+const validation_status = errors.length > 0 ? "Failed" : warnings.length > 0 ? "Warning" : "Passed";
+
+return {
+  validation_passed,
+  validation_status,
+  error_count: errors.length,
+  warning_count: warnings.length,
+  errors_json: JSON.stringify(errors),
+  warnings_json: JSON.stringify(warnings),
+  errors_summary: errors.map(e => e.field + ": " + e.message).join(" | "),
+  warnings_summary: warnings.map(w => w.field + ": " + w.message).join(" | ")
+};
+
+ZAP 3 · STEP 3 — Write error log entries for failed records (Zapier Looping — only for failures):
+- Zapier Filter: only proceed with error logging if error_count > 0
+- For each error in errors_json (Zapier Looping):
+  - Google Sheets "Create Row" in "Error Log":
+    Error ID = "ERR-" + Date.now().toString().slice(-8), Run ID, Pipeline ID, Record Index, Primary Key Value, Field Name = error.field, Rule ID = error.rule_type, Error Severity = "Error", Error Message = error.message, Raw Value = error.value, Timestamp = today ISO
+
+ZAP 3 · STEP 4 — Update Record Staging with validation result:
+- Google Sheets "Update Row" (find by Staging ID):
+  Validation Status = validation_status,
+  Validation Errors = errors_summary + (warnings_summary ? " | WARNINGS: " + warnings_summary : ""),
+  Load Status = validation_passed ? "Pending Load" : "Rejected"
+- If validation_status = "Failed": post to Slack #data-ops: "Record rejected: [pipeline_id] | PK: [primary_key_value] | [error_count] error(s): [errors_summary]"
+
+ZAP 3 · STEP 5 — Update Pipeline Run Log validation counts:
+This runs as a post-loop aggregation step. Since Zapier processes one record at a time, use a Zapier Code step to check if this is the last record in the run:
+- If record_index = total_records_in_run − 1 (last record):
+  - Google Sheets "Get Many Rows" from "Record Staging" where Run ID = run_id: count by validation_status
+  - Google Sheets "Update Row" in "Pipeline Run Log":
+    Records Validated = total, Records Passed = passed_count, Records Failed = failed_count, Warning Count = warning_count
+
+===============================================================
+ZAP 4 — LOAD TO TARGET DATABASES
+Trigger: Google Sheets "Row Updated" in "Record Staging" where Load Status = "Pending Load"
+===============================================================
+
+PURPOSE: Load every validation-passed record simultaneously into all configured target systems — using upsert logic for MySQL and PostgreSQL to prevent duplicates, streaming insert for BigQuery, and create/update for Airtable — and update the run log and staging record with load confirmation or failure details.
+
+ZAP 4 · STEP 1 — Load record and target configuration:
+From trigger row: staging_id, run_id, pipeline_id, primary_key_value, transformed_record_json
+- Load pipeline config: target_mysql, target_postgresql, target_bigquery, target_airtable, mysql_table, postgresql_table, bigquery_dataset, bigquery_table, airtable_target_table, primary_key_field, upsert_strategy
+- Parse: record = JSON.parse(transformed_record_json)
+- Build flat record object with all transformed fields (for passing to DB nodes)
+
+ZAP 4 · STEP 2 — Load to MySQL (if target_mysql = "Y"):
+Use upsert logic: check if record exists by primary key, then insert or update.
+
+For upsert_strategy = "upsert":
+  - MySQL "Find Row" in mysql_table_name where [primary_key_field] = primary_key_value
+  - If row found (mysql_existing_id exists): MySQL "Update Row" using existing row ID — set all transformed field values
+  - If not found: MySQL "Create Row" in mysql_table_name — set all transformed field values
+  Note for Zapier AI: map each transformed field to its corresponding MySQL column in the "Create Row" and "Update Row" actions. The field names in the transformed record MUST match the MySQL column names exactly (enforced by the field mapping registry naming convention).
+
+For upsert_strategy = "insert":
+  - MySQL "Create Row" directly — no existence check
+
+For upsert_strategy = "replace":
+  - MySQL "Find Row" → "Delete Row" if exists → "Create Row"
+
+- Store: mysql_record_id, mysql_load_status = "Loaded" or error message
+
+ZAP 4 · STEP 3 — Load to PostgreSQL (if target_postgresql = "Y"):
+Same upsert pattern as MySQL but using PostgreSQL nodes:
+  - PostgreSQL "Find Row" in postgresql_table_name where [primary_key_field] = primary_key_value
+  - If found: PostgreSQL "Update Row"; if not found: PostgreSQL "Create Row"
+  Note: PostgreSQL native Zapier integration handles parameterised queries automatically. Ensure your PostgreSQL connection is configured with SSL and your Zapier IP is allowlisted in your DB's firewall rules.
+  - Store: postgresql_record_id, postgresql_load_status
+
+ZAP 4 · STEP 4 — Stream to BigQuery (if target_bigquery = "Y"):
+BigQuery uses a streaming insert pattern (not upsert — BigQuery is append-optimised):
+
+Option A — Zapier Native BigQuery integration:
+  - BigQuery "Insert Rows" action: select dataset = bigquery_dataset, table = bigquery_table
+  - Map all transformed record fields to BigQuery column names
+  - BigQuery will auto-create the row; deduplication is handled downstream via query-time dedup (using INSERT_ID)
+
+Option B — BigQuery Streaming Insert REST API (HTTP POST):
+  - HTTP POST to: https://bigquery.googleapis.com/bigquery/v2/projects/[project_id]/datasets/[bigquery_dataset]/tables/[bigquery_table]/insertAll
+    Authorization: Bearer [Google OAuth access token for BigQuery]
+    Content-Type: application/json
+    Body:
+    {
+      "rows": [{
+        "insertId": "[primary_key_value]-[run_id]",
+        "json": [transformed_record as flat JSON object — all fields]
+      }],
+      "skipInvalidRows": false,
+      "ignoreUnknownValues": false
+    }
+    Note: insertId = primaryKey + runID ensures idempotency — BigQuery deduplicates identical insertId values within a ~1 minute window, preventing double-inserts on retry.
+  - Check response for insertErrors array; if present → log to Error Log
+  - Store: bigquery_insert_id, bigquery_load_status
+
+ZAP 4 · STEP 5 — Load to Airtable (if target_airtable = "Y"):
+  - Airtable "Find Record" in airtable_target_table where field = primary_key_field matches primary_key_value
+  - If found: Airtable "Update Record" with all transformed fields
+  - If not found: Airtable "Create Record" with all transformed fields
+  - Store: airtable_record_id, airtable_load_status
+
+ZAP 4 · STEP 6 — Update Record Staging with all load results:
+- Google Sheets "Update Row" (find by Staging ID):
+  Load Status = all platforms returned success ? "Loaded" : "Partial Load",
+  MySQL Record ID = mysql_record_id, PostgreSQL Record ID = postgresql_record_id, BigQuery Insert ID = bigquery_insert_id, Loaded At = today ISO
+  If any platform failed: Load Status = "Partial Load", Notes = "Failed: " + [list of failed platforms + error messages]
+
+ZAP 4 · STEP 7 — Update Pipeline Run Log load counts and complete run:
+- Google Sheets "Get Many Rows" from "Record Staging" where Run ID = run_id: count loaded vs failed vs skipped
+- Google Sheets "Update Row" in "Pipeline Run Log":
+  Records Loaded MySQL = mysql_loaded_count (if target), Records Loaded PostgreSQL = pg_loaded_count, Records Loaded BigQuery = bq_loaded_count, Records Loaded Airtable = at_loaded_count, Status = all_loaded ? "Completed" : partial_loads > 0 ? "Partial" : "Failed", Completed At = today ISO, Duration Seconds = (completed_at - started_at) / 1000
+- Update "Pipeline Config": Last Run At = today ISO, Last Run Status = pipeline_status
+- Post to Slack #data-ops: "[status_emoji] Pipeline complete: [pipeline_name] | Run [run_id] | [records_loaded] loaded | [records_failed] rejected | Duration: [duration]s | Targets: [loaded_targets]"
+
+===============================================================
+ZAP 5 — PIPELINE MONITORING & DAILY DIGEST
+Trigger: Schedule — every weekday at 8:30 AM AND real-time trigger on critical failures
+===============================================================
+
+PURPOSE: Scan for pipeline failures and data quality degradation from the last 24 hours, alert the data engineering team immediately for critical failures, calculate pipeline health metrics, and deliver a structured daily digest covering all pipeline runs, error rates, data freshness, and load statistics.
+
+ZAP 5 · STEP 1 — Load yesterday's pipeline run data:
+- Google Sheets "Get Many Rows" from "Pipeline Run Log" where Started At >= yesterday 00:00
+- Google Sheets "Get Many Rows" from "Error Log" where Timestamp >= yesterday 00:00
+- Google Sheets "Get Many Rows" from "Pipeline Config" where Active = "Y"
+
+ZAP 5 · STEP 2 — Detect and alert on critical failures (immediate — not digest):
+- Code step: identify runs with Status = "Failed" or error_count > total_records * 0.1 (>10% error rate)
+const runs = JSON.parse(runs_json);
+const errors = JSON.parse(errors_json);
+const failed_runs = runs.filter(r => r.fields["Status"] === "Failed");
+const high_error_runs = runs.filter(r => {
+  const extracted = parseInt(r.fields["Records Extracted"] || 0);
+  const failed = parseInt(r.fields["Records Failed"] || 0);
+  return extracted > 0 && (failed / extracted) > 0.1;
+});
+const needs_alert = [...new Set([...failed_runs, ...high_error_runs].map(r => r.fields["Pipeline ID"]))];
+
+- For each failed/high-error pipeline:
+  - Slack post to #pipeline-alerts: "🚨 Pipeline failure: *[pipeline_name]* | Run [run_id] | Status: [status] | [records_failed] failed / [records_extracted] extracted | Error rate: [error_rate]% | Started: [started_at] | [error_summary]"
+  - Slack DM to owner_slack_id: same message + "Immediate review required — [records_failed] records did not load."
+  - Gmail "Send Email" to owner_email:
+    Subject: "[PIPELINE FAILURE] [pipeline_name] — [error_rate]% error rate — [today]"
+    Body: full failure details including pipeline ID, run ID, error summary, affected records, and a link to the Pipeline Run Log
+    Apply Gmail label: "Pipeline Alerts / Failure"
+
+ZAP 5 · STEP 3 — Check for stale pipelines (overdue runs):
+- Compare each active pipeline's Last Run At against its configured schedule
+- Flag pipelines that are more than 2x their schedule interval overdue
+- Post to Slack #data-ops if any stale pipelines detected: "⚠️ Stale pipelines: [list of overdue pipeline names] have not run in [x] hours. Check Zap trigger health."
+
+ZAP 5 · STEP 4 — Calculate daily pipeline health metrics (Code — JavaScript):
+const runs = JSON.parse(runs_json);
+const errors = JSON.parse(errors_json);
+const today = new Date();
+const yesterday_str = new Date(today - 86400000).toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric" });
+
+const total_runs = runs.length;
+const successful = runs.filter(r => r.fields["Status"] === "Completed").length;
+const partial = runs.filter(r => r.fields["Status"] === "Partial").length;
+const failed = runs.filter(r => r.fields["Status"] === "Failed").length;
+
+const total_extracted = runs.reduce((s,r) => s + parseInt(r.fields["Records Extracted"]||0), 0);
+const total_loaded = runs.reduce((s,r) =>
+  s + parseInt(r.fields["Records Loaded MySQL"]||0) +
+  parseInt(r.fields["Records Loaded BigQuery"]||0) +
+  parseInt(r.fields["Records Loaded PostgreSQL"]||0), 0);
+const total_errors = runs.reduce((s,r) => s + parseInt(r.fields["Records Failed"]||0), 0);
+const error_rate = total_extracted > 0 ? (total_errors / total_extracted * 100).toFixed(1) : 0;
+
+// Avg duration
+const completed_runs = runs.filter(r => r.fields["Duration Seconds"]);
+const avg_duration = completed_runs.length > 0
+  ? Math.round(completed_runs.reduce((s,r) => s + parseInt(r.fields["Duration Seconds"]||0), 0) / completed_runs.length)
+  : 0;
+
+// Freshness
+const fresh_pipelines = runs.filter(r => r.fields["Status"] === "Completed")
+  .sort((a,b) => new Date(b.fields["Completed At"]) - new Date(a.fields["Completed At"]));
+const freshest = fresh_pipelines[0]?.fields["Pipeline Name"] || "N/A";
+const stalest_active = runs.filter(r => r.fields["Status"] !== "Completed")[0]?.fields["Pipeline Name"] || "All fresh";
+
+// Error breakdown by pipeline
+const by_pipeline = {};
+runs.forEach(r => {
+  const pname = r.fields["Pipeline Name"];
+  if (!by_pipeline[pname]) by_pipeline[pname] = { runs: 0, loaded: 0, failed: 0 };
+  by_pipeline[pname].runs++;
+  by_pipeline[pname].loaded += parseInt(r.fields["Records Extracted"]||0) - parseInt(r.fields["Records Failed"]||0);
+  by_pipeline[pname].failed += parseInt(r.fields["Records Failed"]||0);
+});
+const pipeline_lines = Object.entries(by_pipeline)
+  .map(([name, d]) => `${name}: ${d.loaded} loaded, ${d.failed} failed`)
+  .join("\n  ");
+
+return {
+  yesterday_str, total_runs, successful, partial, failed,
+  total_extracted, total_loaded, total_errors, error_rate,
+  avg_duration, freshest, stalest_active, pipeline_lines
+};
+
+ZAP 5 · STEP 5 — Update Daily Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Daily Digest Summary": Date = yesterday, all calculated metrics
+
+ZAP 5 · STEP 6 — Post daily digest to Slack #data-ops:
+- Slack post:
+  "*Data Pipeline Daily Digest — [yesterday_str]*
+  ─────────────────────────────
+  Pipelines run: [total_runs] | ✅ Successful: [successful] | ⚠️ Partial: [partial] | ❌ Failed: [failed]
+  ─────────────────────────────
+  Records extracted: [total_extracted.toLocaleString()]
+  Records loaded: [total_loaded.toLocaleString()]
+  Records rejected: [total_errors.toLocaleString()] ([error_rate]% error rate)
+  Avg pipeline duration: [avg_duration]s
+  ─────────────────────────────
+  *By pipeline:*
+  [pipeline_lines]
+  ─────────────────────────────
+  Freshest: [freshest] | Stale: [stalest_active]
+  [failed > 0 ? '🚨 ' + failed + ' pipeline(s) failed — check #pipeline-alerts for details' : '✅ All pipelines completed successfully']"
+
+ZAP 5 · STEP 7 — Send Gmail digest to data engineering team:
+- Gmail "Send Email" to data_team_email (constant):
+  Subject: "Daily Pipeline Report — [error_rate]% error rate — [total_runs] runs — [yesterday_str]"
+  Body: full digest + links to Pipeline Run Log and Error Log in Google Sheets
+  Apply Gmail label: "Pipeline Reports / Daily"
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every MySQL "Create Row" or "Update Row" action, check for a valid record ID in the response; if empty or error → log to Error Log with operation details; mark Record Staging Load Status = "Partial Load"; Slack alert to #pipeline-alerts: "MySQL load failed for [pipeline_id] record [primary_key_value]: [error]"; do NOT stop the Zap — continue to PostgreSQL and BigQuery loads
+- After every PostgreSQL operation, same error pattern as MySQL; a failed PostgreSQL write should not block BigQuery or Airtable writes
+- After every BigQuery streaming insert, check the insertErrors array in the HTTP response; if non-empty → log each error to the Error Log with the specific row and field that caused the error; BigQuery streaming insert errors are per-row, not per-batch — one bad row does not reject the whole batch
+- After every Airtable operation, confirm a valid record ID was returned; if error 422 (validation failed by Airtable's own validation) → log to Error Log; if 429 (rate limit: 5 requests/second) → Zapier Delay 1 second and retry once
+- After every Google Sheets write, confirm the response includes the updated range; if empty → log to a "Sheets Write Errors" tab and Slack alert: "Google Sheets staging write failed — pipeline data may be incomplete"
+- Idempotency guard for BigQuery: the insertId = primaryKey + runID ensures that if Zap 4 is re-run (e.g. after a Zapier timeout and retry), BigQuery will not double-insert the same record within its ~1 minute dedup window. For longer retry gaps, add a query-time dedup strategy in your BigQuery views (QUALIFY ROW_NUMBER() OVER (PARTITION BY pk ORDER BY ingested_at DESC) = 1)
+- Record Staging as pipeline state: the Load Status column in Record Staging is the single source of truth for each record's position in the pipeline. Never update Load Status to "Loaded" until ALL configured target systems confirm a successful write — use "Partial Load" to indicate incomplete multi-target loads
+- Zapier timeout limit: Zapier Zaps have a 30-second execution limit per step. For large batch sizes, the Zapier Looping step in Zap 1 (writing staging records) and Zap 4 (loading records) must be capped at the batch_size configured per pipeline. For pipelines requiring 1000+ records per run, break them into multiple Zap runs using an offset/watermark pattern: track the last processed primary key value in Pipeline Config's "Last Run At" field and use it as a source filter on the next run
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the data engineering owner's email address
+- Schema drift detection: if Zap 2's transformation code encounters a source field that has no mapping in the Field Mapping Registry (i.e. a new column appeared in the source), log a "Schema drift detected: unmapped field [field_name] in source [source_reference]" warning to the Error Log and Slack #data-ops. Do not fail the record — simply omit the unmapped field from the transformed record. Update the Field Mapping Registry to map or ignore it going forward
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Alerts
+
+Zapier Prompt
+Build an alerts automation called "Alerts" that runs every 30 minutes on a schedule and in real time from Datadog webhook events, pulls current KPI values from Google Sheets and the Datadog Metrics API, evaluates every active metric against a configurable multi-tier threshold system — Warning, Critical, and Breach — applies per-metric cooldown windows to suppress repeat alerts, fires precisely tiered Slack channel posts and DMs, sends Gmail escalation emails to metric owners for Critical and Breach tiers, triggers PagerDuty incidents with full context for P1 and P2 severity breaches, auto-resolves open alerts and PagerDuty incidents when metrics return to healthy range, maintains a full alert audit log with resolution tracking, and delivers a daily alert health digest to the operations team — catching every KPI deviation before it becomes a costly problem.
+
+ZAPIER APPS TO USE:
+- Google Sheets (alert config, KPI data source, alert master log, cooldown tracker, incident log, escalation chain config, daily digest summary, resolved alert log)
+- Datadog (receive alert webhook — Datadog fires a webhook to Zapier when a monitor triggers or resolves; also pull metric values via Datadog Metrics API HTTP calls)
+- Slack (post to #monitoring-ops, post to #alerts-critical, post to #alerts-p1, DM to metric owner, DM to on-call engineer)
+- Gmail (send Critical/Breach escalation email to metric owner and leadership; send daily digest)
+- PagerDuty (create incident, resolve incident, get incident — via PagerDuty Events API v2 HTTP calls)
+
+BUILD AS FIVE SEPARATE ZAPS. Google Sheets is the alert config store, KPI data warehouse, cooldown tracker, and full audit log. Datadog serves both as a trigger source (webhooks) and a metric data source (API). PagerDuty receives incidents only for P1 and P2 severity breaches.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Alert Engine" with the following tabs:
+
+1. "Alert Config" — one row per monitored KPI, the authoritative threshold and routing config
+   Columns: Alert ID | Metric Name | Metric Category (Business/Infrastructure/Security/Product/Financial) | Source (Google Sheets Tab/Datadog Monitor ID/API) | Source Reference (tab name or monitor ID) | Source Field (column name or metric key) | Unit (%, $, count, ms, ratio) | Direction (above/below/between) | Warning Threshold | Critical Threshold | Breach Threshold | Warning Cooldown Hours | Critical Cooldown Hours | Breach Cooldown Hours | Slack Warning Channel | Slack Critical Channel | Slack P1 Channel | PagerDuty Service Key | PagerDuty Severity (P1/P2/P3/P4) | Auto-Resolve (Y/N) | Resolve Threshold | Owner Name | Owner Email | Owner Slack ID | Escalation Chain ID | Active (Y/N) | Notes
+   Example rows:
+   "AL-001 | Error Rate % | Infrastructure | Datadog | dd_monitor_12345 | error_rate | % | above | 1.0 | 3.0 | 5.0 | 1 | 0.5 | 0 | #monitoring-ops | #alerts-critical | #alerts-p1 | pd_svc_key_abc | P1 | Y | 0.5 | Alice Chen | alice@co.com | U123ABC | EC-001 | Y | Application error rate"
+   "AL-002 | API Response Time ms | Infrastructure | Datadog | dd_monitor_23456 | p95_latency | ms | above | 500 | 1000 | 2000 | 2 | 1 | 0 | #monitoring-ops | #alerts-critical | #alerts-p1 | pd_svc_key_abc | P2 | Y | 300 | Alice Chen | alice@co.com | U123ABC | EC-001 | Y | API p95 latency"
+   "AL-003 | MRR | Financial | Google Sheets | KPI Data | MRR | $ | below | 45000 | 40000 | 35000 | 24 | 12 | 6 | #business-ops | #alerts-critical | | | P3 | N | 50000 | Bob Lee | bob@co.com | U456DEF | EC-002 | Y | Monthly recurring revenue"
+   "AL-004 | Churn Rate % | Business | Google Sheets | KPI Data | Churn Rate | % | above | 2.5 | 4.0 | 6.0 | 48 | 24 | 12 | #business-ops | #alerts-critical | | | P3 | N | 2.0 | Bob Lee | bob@co.com | U456DEF | EC-002 | Y | Monthly churn"
+   "AL-005 | Disk Usage % | Infrastructure | Datadog | dd_monitor_34567 | disk_used_percent | % | above | 70 | 85 | 95 | 4 | 2 | 0 | #monitoring-ops | #alerts-critical | #alerts-p1 | pd_svc_key_abc | P1 | Y | 60 | Alice Chen | alice@co.com | U123ABC | EC-001 | Y | Server disk usage"
+
+2. "Alert Master Log" — append-only record of every alert event
+   Columns: Alert Log ID | Alert ID | Metric Name | Category | Alert Tier (Warning/Critical/Breach) | Severity (P1/P2/P3/P4) | Current Value | Threshold Breached | Unit | Direction | Alert Timestamp | Slack Sent (Y/N) | Slack Channel | Email Sent (Y/N) | PagerDuty Incident ID | PagerDuty Created (Y/N) | Resolved (Y/N) | Resolved At | Resolution Value | Resolution Method (Auto/Manual) | Dedup Key | Owner Notified | Cooldown Expires At | Notes
+
+3. "Active Incidents" — current open alerts and their PagerDuty incident state
+   Columns: Incident ID | Alert ID | Metric Name | Alert Tier | PagerDuty Incident ID | PagerDuty Status (triggered/acknowledged/resolved) | Opened At | Last Escalated At | Escalation Level | Current Value | Owner Slack ID | On-Call Slack ID | Status (Open/Acknowledged/Resolved) | Notes
+
+4. "Cooldown Tracker" — prevents alert spam within cooldown windows
+   Columns: Alert ID | Alert Tier | Last Fired At | Cooldown Hours | Cooldown Expires At | Fire Count This Week | Notes
+
+5. "Escalation Chain Config" — defines multi-level escalation per chain
+   Columns: Chain ID | Level | Delay Minutes | Contact Name | Contact Email | Contact Slack ID | Contact Type (Owner/Manager/VP/CTO/On-Call) | PagerDuty Escalate (Y/N) | Notes
+   Example rows:
+   "EC-001 | 1 | 0 | Alice Chen | alice@co.com | U123ABC | Owner | N | Immediate notify"
+   "EC-001 | 2 | 15 | Alice Manager | mgr@co.com | U234BCD | Manager | N | Escalate to manager after 15min no ack"
+   "EC-001 | 3 | 30 | CTO | cto@co.com | U345CDE | CTO | Y | Escalate to CTO + PD after 30min"
+   "EC-002 | 1 | 0 | Bob Lee | bob@co.com | U456DEF | Owner | N"
+   "EC-002 | 2 | 60 | CFO | cfo@co.com | U567EFG | VP | N | Business KPIs escalate slower"
+
+6. "Resolved Alerts" — archive of resolved alert records (moved from Active Incidents)
+   Columns: same as Active Incidents + Resolved At | Resolution Value | MTTR Minutes | Notes
+
+7. "Daily Digest Summary" — updated by Zap 5 each morning
+   Columns: Date | Total Alerts Fired | By Tier | By Category | PagerDuty Incidents Created | Auto-Resolved | Manual Resolved | Open Incidents | Avg MTTR Minutes | Noisiest Alert | Most Improved | Notes
+
+===============================================================
+ZAP 1 — KPI SCAN & METRIC COLLECTION
+Trigger: Schedule — every 30 minutes on weekdays AND Datadog webhook (real-time)
+===============================================================
+
+PURPOSE: Pull current metric values from all active alert sources — Google Sheets KPI data and Datadog Metrics API — normalise all values into a unified metric snapshot, and write scan records to a staging area for Zap 2 to evaluate. Datadog webhook events bypass the scheduled scan and route directly to Zap 2 with pre-packaged alert context.
+
+TRIGGER OPTIONS:
+  Version A — Schedule (every 30 minutes): pulls all active metrics from all sources
+  Version B — Datadog webhook: Datadog fires a POST to a Zapier Catch Hook URL when a monitor changes state (alert/warn/ok/no data). Configure in Datadog → Monitors → [monitor] → Settings → Webhooks. Payload contains: alert_id (Datadog), alert_metric, alert_status (Alert/Warn/OK/No Data), alert_value, last_updated, alert_title, event_type, monitor_id
+
+ZAP 1 · STEP 1 — For webhook trigger: normalise Datadog event directly to alert format:
+If source = "Datadog Webhook":
+  - Extract: dd_monitor_id, alert_status, alert_value, alert_metric, last_updated
+  - Map DD status to internal tier: "Alert" → "Breach", "Warn" → "Warning", "OK" → "Resolved"
+  - Google Sheets "Lookup Row" in "Alert Config" where Source Reference = dd_monitor_id
+  - If found: extract all config fields; route directly to Zap 2 staging
+  - If not found: Slack post to #monitoring-ops: "Untracked Datadog monitor fired: [dd_monitor_id] | Status: [alert_status] | Value: [alert_value]. Add to Alert Config to track."
+
+ZAP 1 · STEP 2 — For scheduled trigger: load all active alert configs:
+- Google Sheets "Get Many Rows" from "Alert Config" where Active = "Y" AND Source != "Datadog" (Datadog handled by webhook)
+- Generate: scan_id = "SCAN-" + Date.now().toString().slice(-10), scan_timestamp = today ISO
+
+ZAP 1 · STEP 3 — Pull current metric values per source (Zapier Looping):
+For each active alert config where Source = "Google Sheets":
+  - Google Sheets "Lookup Row" in the Source Reference tab where the latest row for this metric exists
+  - Extract the value from the Source Field column
+  - Return: { alert_id, metric_name, current_value: parseFloat(field_value), unit, scan_timestamp }
+
+For each alert config where Source = "Datadog" (scheduled poll backup for monitors not on webhook):
+  - HTTP GET to Datadog Metrics API:
+    https://api.datadoghq.com/api/v1/query?query=[source_field]&from=[unix_timestamp_5min_ago]&to=[unix_timestamp_now]
+    DD-API-KEY: [your_datadog_api_key]
+    DD-APPLICATION-KEY: [your_datadog_application_key]
+  - Parse: series[0].pointlist[-1][1] (last data point value)
+  - Return: { alert_id, metric_name, current_value: last_value, unit, scan_timestamp }
+
+ZAP 1 · STEP 4 — Write metric snapshots to staging tab (Google Sheets "Metric Snapshots"):
+Create a "Metric Snapshots" tab: Scan ID | Alert ID | Metric Name | Current Value | Unit | Scan Timestamp | Evaluation Status
+For each collected metric:
+  - Google Sheets "Create Row" in "Metric Snapshots": all fields, Evaluation Status = "Pending"
+- Post to Slack #monitoring-ops: "KPI scan [scan_id]: [metric_count] metrics collected | Evaluation starting now"
+
+===============================================================
+ZAP 2 — THRESHOLD EVALUATION & BREACH CLASSIFICATION
+Trigger: Google Sheets "New Row" in "Metric Snapshots" where Evaluation Status = "Pending"
+OR: Webhook payload passes directly from Zap 1 Version B
+===============================================================
+
+PURPOSE: For each metric snapshot, load its full threshold config, evaluate the current value against all three threshold tiers, check the cooldown tracker to suppress repeat alerts, classify the breach severity, check for auto-resolution of previously open alerts, and write alert records to the Alert Master Log — triggering Zap 3 for routing.
+
+ZAP 2 · STEP 1 — Load metric snapshot and alert config:
+From trigger row: scan_id, alert_id, metric_name, current_value, unit, scan_timestamp
+- Google Sheets "Lookup Row" in "Alert Config" where Alert ID = alert_id
+- Extract all config fields: direction, warning_threshold, critical_threshold, breach_threshold, warning_cooldown, critical_cooldown, breach_cooldown, slack_warning_channel, slack_critical_channel, slack_p1_channel, pagerduty_service_key, pagerduty_severity, auto_resolve, resolve_threshold, owner_email, owner_slack_id, escalation_chain_id
+
+ZAP 2 · STEP 2 — Evaluate thresholds and determine alert tier (Code — JavaScript):
+const value = parseFloat(current_value);
+const direction = alert_direction || "above";
+const warn = parseFloat(warning_threshold);
+const crit = parseFloat(critical_threshold);
+const breach = parseFloat(breach_threshold);
+const resolve_val = parseFloat(resolve_threshold || warn * 0.9);
+const is_above = direction === "above";
+
+let alert_tier = null;
+let threshold_breached = null;
+
+if (is_above) {
+  if (value >= breach) { alert_tier = "Breach"; threshold_breached = breach; }
+  else if (value >= crit) { alert_tier = "Critical"; threshold_breached = crit; }
+  else if (value >= warn) { alert_tier = "Warning"; threshold_breached = warn; }
+} else {
+  // direction = "below" — lower is bad (e.g. MRR dropping)
+  if (value <= breach) { alert_tier = "Breach"; threshold_breached = breach; }
+  else if (value <= crit) { alert_tier = "Critical"; threshold_breached = crit; }
+  else if (value <= warn) { alert_tier = "Warning"; threshold_breached = warn; }
+}
+
+// Check for resolution: value returned to healthy range
+const is_resolved = is_above ? value <= resolve_val : value >= resolve_val;
+
+// Determine PagerDuty severity
+let pd_severity = pagerduty_severity || "P3"; // use config default
+if (alert_tier === "Breach") pd_severity = pagerduty_severity; // use configured severity
+else if (alert_tier === "Critical" && pd_severity === "P1") pd_severity = "P2"; // downgrade Critical to P2 if config is P1
+
+const create_pagerduty = ["P1","P2"].includes(pd_severity) && alert_tier === "Breach";
+const dedup_key = alert_id + "-" + alert_tier;
+
+return {
+  alert_tier, threshold_breached, is_resolved, pd_severity, create_pagerduty, dedup_key,
+  has_alert: alert_tier !== null,
+  value_formatted: unit === "$" ? "$" + value.toLocaleString() : unit === "%" ? value.toFixed(1) + "%" : value.toLocaleString() + (unit !== "count" ? " " + unit : "")
+};
+
+ZAP 2 · STEP 3 — Cooldown suppression check (Google Sheets "Cooldown Tracker"):
+- Google Sheets "Lookup Row" in "Cooldown Tracker" where Alert ID = alert_id AND Alert Tier = alert_tier AND Cooldown Expires At >= today ISO
+- Zapier Filter: if active cooldown found AND !is_resolved → update "Metric Snapshots" row: Evaluation Status = "Suppressed" → stop Zap (no duplicate alert within cooldown window)
+
+ZAP 2 · STEP 4 — Check for open incident to auto-resolve (Google Sheets "Active Incidents"):
+- Google Sheets "Lookup Row" in "Active Incidents" where Alert ID = alert_id AND Status = "Open"
+- If open incident found AND is_resolved = true → set resolve_open_incident = true, store incident_id, pagerduty_incident_id
+- If no alert_tier AND no open incident → update Metric Snapshots: Evaluation Status = "Healthy" → stop Zap
+
+ZAP 2 · STEP 5 — Write to Alert Master Log and update Metric Snapshots:
+- If alert_tier is not null (new alert):
+  - Google Sheets "Create Row" in "Alert Master Log":
+    Alert Log ID = "ALG-" + Date.now().toString().slice(-8), Alert ID, Metric Name, Category, Alert Tier, Severity = pd_severity, Current Value = current_value, Threshold Breached = threshold_breached, Unit, Direction, Alert Timestamp = today ISO, Resolved = "N", Dedup Key = dedup_key
+  - Google Sheets "Create Row" in "Active Incidents":
+    Incident ID = "INC-" + Date.now().toString().slice(-8), Alert ID, Metric Name, Alert Tier, Opened At = today ISO, Current Value, Owner Slack ID, Status = "Open", Escalation Level = 1
+  - Google Sheets "Create Row" in "Cooldown Tracker":
+    Alert ID, Alert Tier, Last Fired At = today ISO, Cooldown Hours = [appropriate cooldown from config], Cooldown Expires At = today + cooldown_hours (ISO)
+- Update "Metric Snapshots": Evaluation Status = alert_tier !== null ? "Alert Queued" : is_resolved ? "Resolved" : "Healthy"
+
+===============================================================
+ZAP 3 — ALERT ROUTING (SLACK + GMAIL + PAGERDUTY)
+Trigger: Google Sheets "Row Updated" in "Metric Snapshots" where Evaluation Status = "Alert Queued"
+===============================================================
+
+PURPOSE: Route each classified alert to the correct channel — posting to the right Slack channel based on tier, sending Gmail to the owner for Critical and Breach, creating a PagerDuty incident for P1/P2 severity breaches, updating the Active Incidents record with the PagerDuty incident ID, and triggering the escalation chain.
+
+ZAP 3 · STEP 1 — Load alert data from Alert Master Log (latest entry for this alert_id):
+- Google Sheets "Lookup Row" in "Alert Master Log" where Alert ID = alert_id AND Resolved = "N" — get most recent row
+- Load all alert fields from the master log entry
+- Load escalation chain: Google Sheets "Get Many Rows" from "Escalation Chain Config" where Chain ID = escalation_chain_id AND Level = "1"
+
+ZAP 3 · STEP 2 — Build alert message content (Code — JavaScript):
+const tier_config = {
+  "Warning": {
+    emoji: "⚠️",
+    urgency: "Monitor",
+    action: "This metric is approaching a critical threshold. No immediate action required but monitor closely.",
+    color: "warning"
+  },
+  "Critical": {
+    emoji: "🔴",
+    urgency: "Review Now",
+    action: "This metric has exceeded the critical threshold. Immediate investigation recommended.",
+    color: "danger"
+  },
+  "Breach": {
+    emoji: "🚨",
+    urgency: "Immediate Action Required",
+    action: "This metric has breached the maximum threshold. Escalating to PagerDuty. Immediate intervention required.",
+    color: "danger"
+  }
+};
+
+const cfg = tier_config[alert_tier] || tier_config["Warning"];
+const threshold_fmt = unit === "$" ? "$" + parseFloat(threshold_breached).toLocaleString() : parseFloat(threshold_breached).toFixed(direction === "above" || unit === "%" ? 1 : 0) + (unit !== "count" ? " " + unit : "");
+const trend_arrow = direction === "above" ? "▲" : "▼";
+
+const slack_msg = `${cfg.emoji} *${alert_tier}: ${metric_name}* (${category})
+Value: *${value_formatted}* ${trend_arrow} | Threshold: ${threshold_fmt} | Direction: ${direction}
+Urgency: ${cfg.urgency}
+${cfg.action}
+Owner: ${owner_name} | Severity: ${pd_severity}`;
+
+const email_subject = `[${alert_tier}] ${metric_name} KPI Alert — ${value_formatted} (${pd_severity})`;
+
+return { slack_msg, email_subject, urgency: cfg.urgency, action_text: cfg.action };
+
+ZAP 3 · STEP 3 — Send Slack alerts (Zapier Paths by alert_tier):
+
+Path A — alert_tier = "Warning":
+  - Slack post to slack_warning_channel: slack_msg
+  - No DM for Warning tier (keep low noise)
+
+Path B — alert_tier = "Critical":
+  - Slack post to slack_critical_channel: slack_msg
+  - Slack DM to owner_slack_id: slack_msg + "\n🔴 You own this metric — please review and acknowledge."
+
+Path C — alert_tier = "Breach":
+  - Slack post to slack_critical_channel: slack_msg
+  - Slack post to slack_p1_channel (if configured): slack_msg + "\n🚨 PagerDuty incident being created."
+  - Slack DM to owner_slack_id: slack_msg + "\n🚨 Breach detected — PagerDuty escalating now."
+  - If escalation chain Level 2+ has on-call engineer: Slack DM to on_call_slack_id (from Escalation Chain Config Level 1): "You are on-call — Breach alert: [metric_name] at [value_formatted]. PagerDuty incident incoming."
+
+ZAP 3 · STEP 4 — Send Gmail escalation for Critical and Breach:
+- Zapier Filter: only proceed if alert_tier IN ("Critical", "Breach")
+- Gmail "Send Email":
+  To: owner_email
+  CC: [Level 2 contact email from Escalation Chain Config if alert_tier = "Breach"]
+  Subject: email_subject
+  Body:
+  "Hi [owner_name],
+
+  A [alert_tier] alert has been triggered for a KPI you own:
+
+  METRIC: [metric_name] ([category])
+  CURRENT VALUE: [value_formatted]
+  THRESHOLD BREACHED: [threshold_breached][unit] ([direction] limit)
+  ALERT TIER: [alert_tier] | SEVERITY: [pd_severity]
+  DETECTED AT: [alert_timestamp formatted]
+
+  REQUIRED ACTION:
+  [action_text]
+
+  [alert_tier === 'Breach' ? 'A PagerDuty incident has been created. Please acknowledge immediately.' : 'Please review the metric and take corrective action.']
+
+  View live dashboard: [dashboard_url — store as constant]
+  View alert log: [alert_log_url — store as constant]
+
+  This alert will not repeat for [cooldown_hours] hours.
+
+  [Company Name] Monitoring System"
+  Apply Gmail label: "Alerts / [alert_tier]"
+
+ZAP 3 · STEP 5 — Create PagerDuty incident (if create_pagerduty = true):
+- HTTP POST to PagerDuty Events API v2:
+  https://events.pagerduty.com/v2/enqueue
+  Content-Type: application/json
+  Body:
+  {
+    "routing_key": "[pagerduty_service_key]",
+    "event_action": "trigger",
+    "dedup_key": "[dedup_key]",
+    "payload": {
+      "summary": "[alert_tier]: [metric_name] at [value_formatted] — [category]",
+      "severity": "[pd_severity === 'P1' ? 'critical' : pd_severity === 'P2' ? 'error' : 'warning']",
+      "source": "Zapier Alert Engine",
+      "timestamp": "[alert_timestamp]",
+      "component": "[category]",
+      "group": "[metric_name]",
+      "class": "KPI Alert",
+      "custom_details": {
+        "metric_name": "[metric_name]",
+        "current_value": "[value_formatted]",
+        "threshold": "[threshold_breached][unit]",
+        "direction": "[direction]",
+        "owner": "[owner_name] ([owner_email])",
+        "alert_tier": "[alert_tier]",
+        "alert_id": "[alert_id]",
+        "dashboard_url": "[dashboard_url]"
+      }
+    },
+    "links": [{ "href": "[dashboard_url]", "text": "View Dashboard" }]
+  }
+  Note: dedup_key = alert_id + "-" + alert_tier ensures PagerDuty deduplicates repeat triggers for the same open incident.
+- Extract from response: dedup_key (confirmation), status = "success"
+- Store: pagerduty_incident_created = true, pd_dedup_key = dedup_key
+
+ZAP 3 · STEP 6 — Update all logs and Active Incidents:
+- Google Sheets "Update Row" in "Alert Master Log" (find by Alert Log ID):
+  Slack Sent = "Y", Slack Channel = [appropriate channel], Email Sent = alert_tier IN ("Critical","Breach") ? "Y" : "N", PagerDuty Created = create_pagerduty ? "Y" : "N", PagerDuty Incident ID = pd_dedup_key, Owner Notified = "Y", Cooldown Expires At = cooldown_expiry
+- Google Sheets "Update Row" in "Active Incidents" (find by Alert ID and Status = "Open"):
+  PagerDuty Incident ID = pd_dedup_key, PagerDuty Status = create_pagerduty ? "triggered" : "N/A", Last Escalated At = today ISO, On-Call Slack ID = on_call_slack_id
+
+===============================================================
+ZAP 4 — AUTO-RESOLVE & INCIDENT CLOSURE
+Trigger: Google Sheets "Row Updated" in "Metric Snapshots" where Evaluation Status = "Resolved"
+AND: Datadog webhook with alert_status = "OK" (metric recovered)
+AND: Schedule (hourly) — scans Active Incidents for stale open incidents to escalate
+===============================================================
+
+PURPOSE: Detect when a previously alerting metric has returned to its healthy range, automatically resolve the PagerDuty incident, post a resolution confirmation to Slack, update all incident and alert log records, calculate MTTR, and handle stale incident escalation for incidents that have been open too long without acknowledgement.
+
+ZAP 4 · STEP 1 — Load resolution event data:
+From trigger: alert_id, current_value, source (Metric Snapshots trigger or Datadog webhook)
+- Google Sheets "Lookup Row" in "Active Incidents" where Alert ID = alert_id AND Status IN ("Open", "Acknowledged")
+- If no active incident found → stop (nothing to resolve)
+- Extract: incident_id, pagerduty_incident_id, alert_tier, opened_at, metric_name, owner_slack_id, category
+
+ZAP 4 · STEP 2 — Resolve PagerDuty incident (if pagerduty_incident_id exists):
+- HTTP POST to PagerDuty Events API v2:
+  https://events.pagerduty.com/v2/enqueue
+  Body:
+  {
+    "routing_key": "[pagerduty_service_key from Alert Config]",
+    "event_action": "resolve",
+    "dedup_key": "[pagerduty_incident_id]"
+  }
+  Note: Using the same dedup_key as the original trigger tells PagerDuty to resolve that specific incident.
+- Verify response: status = "success"
+
+ZAP 4 · STEP 3 — Calculate MTTR and post resolution to Slack:
+const opened = new Date(opened_at);
+const resolved_at = new Date();
+const mttr_minutes = Math.round((resolved_at - opened) / 60000);
+const mttr_str = mttr_minutes >= 60
+  ? Math.floor(mttr_minutes/60) + "h " + (mttr_minutes%60) + "m"
+  : mttr_minutes + "m";
+
+- Slack post to the same channel the alert was originally sent to (load from Alert Master Log):
+  "✅ *RESOLVED: [metric_name]* ([category])
+  Value returned to healthy range: *[current_value_formatted]*
+  Was: [last_alert_value_formatted] | Tier was: [alert_tier]
+  MTTR: [mttr_str] | Resolved: [resolved_at formatted]
+  [pagerduty_incident_id ? 'PagerDuty incident resolved automatically.' : '']"
+
+- If mttr_minutes > 60: also post to Slack #monitoring-ops: "🕐 Extended incident resolved: [metric_name] | MTTR: [mttr_str] | Tier: [alert_tier]"
+
+ZAP 4 · STEP 4 — Update all records with resolution:
+- Google Sheets "Update Row" in "Active Incidents": Status = "Resolved", PagerDuty Status = "resolved"
+- Google Sheets "Update Row" in "Alert Master Log" (find latest open entry for alert_id):
+  Resolved = "Y", Resolved At = today ISO, Resolution Value = current_value, Resolution Method = "Auto"
+- Google Sheets "Create Row" in "Resolved Alerts": copy all Active Incidents row fields + Resolved At + Resolution Value + MTTR Minutes = mttr_minutes
+- Remove row from "Active Incidents" (or mark Status = "Resolved" — do NOT delete rows to preserve history)
+- Remove active cooldown entry from "Cooldown Tracker" for this alert_id (so new alerts can fire immediately after resolution):
+  Google Sheets "Lookup Row" in "Cooldown Tracker" where Alert ID = alert_id → "Delete Row" or update Cooldown Expires At = today (expire immediately)
+
+ZAP 4 · STEP 5 — Hourly stale incident escalation (Schedule trigger):
+- Load all "Active Incidents" where Status = "Open" AND Opened At <= 30 minutes ago (configurable)
+- For each stale incident: check Escalation Level vs time elapsed → escalate to next level
+- Load next escalation level from Escalation Chain Config:
+  - If Level 2 time elapsed → Slack DM to Level 2 contact + Gmail to Level 2 email
+  - If Level 3 time elapsed AND PagerDuty Escalate = "Y" → HTTP POST to PagerDuty to escalate:
+    https://api.pagerduty.com/incidents/[pd_incident_id]
+    Authorization: Token token=[PD API token]
+    Body: { "incident": { "type": "incident_reference", "escalation_level": 2 } }
+  - Update "Active Incidents": Escalation Level += 1, Last Escalated At = today ISO
+- Post to Slack #monitoring-ops: "Escalation fired: [metric_name] | Level [new_level] contact notified | Open for [minutes_open] minutes"
+
+===============================================================
+ZAP 5 — DAILY ALERT HEALTH DIGEST
+Trigger: Schedule — every weekday at 8:00 AM
+===============================================================
+
+PURPOSE: Aggregate all previous day's alert activity, calculate system health metrics including MTTR, alert volume trends, noisiest metrics, and open incident count, post a structured digest to the operations team, and identify any metrics that may have misconfigured thresholds (too many alerts = threshold too tight).
+
+ZAP 5 · STEP 1 — Load yesterday's alert and incident data:
+- Google Sheets "Get Many Rows" from "Alert Master Log" where Alert Timestamp >= yesterday 00:00
+- Google Sheets "Get Many Rows" from "Active Incidents" where Status = "Open" (still unresolved)
+- Google Sheets "Get Many Rows" from "Resolved Alerts" where Resolved At >= yesterday 00:00
+
+ZAP 5 · STEP 2 — Calculate alert health metrics (Code — JavaScript):
+const alerts = JSON.parse(alerts_json);
+const open_incidents = JSON.parse(open_incidents_json);
+const resolved = JSON.parse(resolved_json);
+const today = new Date();
+const yesterday_str = new Date(today - 86400000).toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric" });
+
+// Alert counts by tier
+const warnings = alerts.filter(a => a.fields["Alert Tier"] === "Warning").length;
+const criticals = alerts.filter(a => a.fields["Alert Tier"] === "Critical").length;
+const breaches = alerts.filter(a => a.fields["Alert Tier"] === "Breach").length;
+const total_alerts = alerts.length;
+
+// PagerDuty incidents
+const pd_created = alerts.filter(a => a.fields["PagerDuty Created"] === "Y").length;
+const pd_resolved = resolved.filter(r => r.fields["PagerDuty Incident ID"]).length;
+
+// MTTR
+const mttr_values = resolved.filter(r => r.fields["MTTR Minutes"]).map(r => parseInt(r.fields["MTTR Minutes"]||0));
+const avg_mttr = mttr_values.length > 0 ? Math.round(mttr_values.reduce((s,v)=>s+v,0)/mttr_values.length) : 0;
+const avg_mttr_str = avg_mttr >= 60 ? Math.floor(avg_mttr/60) + "h " + (avg_mttr%60) + "m" : avg_mttr + "m";
+
+// By category
+const by_category = {};
+alerts.forEach(a => {
+  const cat = a.fields["Category"] || "Unknown";
+  by_category[cat] = (by_category[cat] || 0) + 1;
+});
+const category_breakdown = Object.entries(by_category).sort((a,b)=>b[1]-a[1]).map(([k,v])=>k+": "+v).join(" | ");
+
+// Noisiest alert (most fires in 24h)
+const by_metric = {};
+alerts.forEach(a => {
+  const m = a.fields["Metric Name"];
+  by_metric[m] = (by_metric[m] || 0) + 1;
+});
+const noisiest = Object.entries(by_metric).sort((a,b)=>b[1]-a[1])[0];
+const noisiest_str = noisiest ? noisiest[0] + " (" + noisiest[1] + " fires)" : "None";
+
+// Most improved: highest MTTR improvement (fastest resolved)
+const fastest_resolved = resolved.sort((a,b) => parseInt(a.fields["MTTR Minutes"]||999) - parseInt(b.fields["MTTR Minutes"]||999))[0];
+const most_improved = fastest_resolved ? fastest_resolved.fields["Metric Name"] + " (" + fastest_resolved.fields["MTTR Minutes"] + "m MTTR)" : "N/A";
+
+// Auto-resolve rate
+const auto_resolved = resolved.filter(r => r.fields["Resolution Method"] === "Auto").length;
+const auto_resolve_rate = resolved.length > 0 ? Math.round(auto_resolved/resolved.length*100) : 0;
+
+return {
+  yesterday_str, total_alerts, warnings, criticals, breaches,
+  pd_created, pd_resolved, open_count: open_incidents.length,
+  avg_mttr: avg_mttr_str, category_breakdown, noisiest_str, most_improved,
+  auto_resolve_rate, auto_resolved, manual_resolved: resolved.length - auto_resolved
+};
+
+ZAP 5 · STEP 3 — Update Daily Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Daily Digest Summary": Date = yesterday, all calculated metrics
+
+ZAP 5 · STEP 4 — Post daily digest to Slack #monitoring-ops:
+- Slack post:
+  "*Alert Health Digest — [yesterday_str]*
+  ─────────────────────────────
+  Total alerts: [total_alerts] | ⚠️ Warning: [warnings] | 🔴 Critical: [criticals] | 🚨 Breach: [breaches]
+  PagerDuty incidents created: [pd_created] | Resolved: [pd_resolved]
+  Currently open: [open_count] incident(s)
+  ─────────────────────────────
+  Avg MTTR: [avg_mttr] | Auto-resolved: [auto_resolve_rate]% ([auto_resolved] incidents)
+  ─────────────────────────────
+  By category: [category_breakdown]
+  ─────────────────────────────
+  🔊 Noisiest alert: [noisiest_str]
+  ⚡ Fastest resolved: [most_improved]
+  [open_count > 0 ? '🔴 ' + open_count + ' incident(s) still open — check #alerts-p1 for details' : '✅ No open incidents']"
+
+ZAP 5 · STEP 5 — Send Gmail digest to operations leadership:
+- Gmail "Send Email" to ops_leadership_email (constant):
+  Subject: "Daily Alert Report — [total_alerts] alerts | [open_count] open | [yesterday_str]"
+  Body: full digest + alert log link + open incidents detail
+  Apply Gmail label: "Alert Reports / Daily"
+
+ZAP 5 · STEP 6 — Noise analysis — flag over-alerting metrics:
+- For each metric where fire_count_this_week >= 5: this threshold may be too tight
+- If any metrics fire 5+ times in 24 hours: Slack post to #monitoring-ops: "📢 Noise alert: [noisiest_metric] fired [count] times yesterday. Consider reviewing threshold sensitivity in Alert Config. Excessive alerts reduce team response quality."
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every PagerDuty Events API call, check for status = "success" in the response; if status = "invalid routing key" → Slack alert to #monitoring-ops: "PagerDuty routing key invalid for [alert_id] — incident NOT created. Check Alert Config PagerDuty Service Key."; if status = "throttle" → wait 2 seconds and retry once
+- After every Datadog Metrics API call, check for status = "ok" in the response; if 403 (invalid API key) → Slack alert "Datadog API key expired — metric pull paused for [metric_name]"; if the metric returns no data points → set current_value = null and Evaluation Status = "No Data" — do NOT alert on null values (no data is not the same as a breach)
+- After every Google Sheets write to Alert Master Log, confirm a valid row was returned; if write fails → Slack DM to data engineer: "Alert log write failed for [metric_name] — alert may be untracked. Investigate immediately."
+- Cooldown suppression check in Zap 2 Step 3 is the most critical safeguard — without it, a 30-minute scan schedule will fire repeat Slack alerts every 30 minutes for the same breach, making the entire alert system unusable. Always confirm the cooldown check ran before queuing any alert
+- PagerDuty dedup_key is essential for idempotency — using alert_id + alert_tier as the dedup_key ensures that if Zap 3 runs twice for the same event (Zapier retry), PagerDuty will not create a duplicate incident. Never omit the dedup_key from PagerDuty event triggers
+- Auto-resolve Cooldown Tracker cleanup (Zap 4 Step 4): when a metric resolves, always expire or delete its Cooldown Tracker entry so the next genuine breach fires immediately — a resolved metric that re-breaches within the cooldown window should not be silently suppressed
+- Datadog webhook vs scheduled scan: when both a webhook and a scheduled scan fire for the same metric simultaneously, use the Alert Master Log Dedup Key to detect the duplicate — if a row with the same dedup_key was already written within the last 5 minutes, skip the second write
+- Noise threshold (Zap 5 Step 6): if any metric fires more than 5 alerts in a single day, automatically increase its Warning threshold by 10% and log the change to Alert Config Notes. This prevents runaway alert noise from a metric in transient instability — always post the change to #monitoring-ops for human review
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the on-call engineering owner's email address
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Client Reporting
+
+Zapier Prompt
+Build a client reporting automation called "Client Reporting" that runs on a configurable per-client cadence, detects which clients are due for a report each morning, pulls each client's performance data from their dedicated Google Sheets data tab and Databox snapshot, calculates period-over-period metrics and commentary, populates a client-specific Google Sheets data feed that powers their Looker Studio dashboard, generates a personalised report email with key metric highlights, attaches or links the Looker Studio report, archives a timestamped copy to the client's Google Drive folder, logs every delivery with open-tracking metadata, and delivers a weekly agency-level summary of all reports sent — delivering professional performance insights at scale without any manual prep.
+
+ZAPIER APPS TO USE:
+- Google Sheets (report config per client, client data tabs, metric calculation engine, report master log, delivery log, agency digest summary, dedup tracker, report templates)
+- Looker Studio (no native Zapier trigger needed — Looker Studio reads from Google Sheets data feeds populated by this automation; Zapier writes to those feeds and Looker Studio auto-refreshes within 15 minutes)
+- Gmail (send personalised report email per client with Looker Studio dashboard link and metric summary; optional attachment)
+- Google Drive (copy report template, create client folder, archive report snapshot with timestamp)
+- Databox (HTTP GET to Databox snapshot API to pull metric values; HTTP POST to push new metric data for client dashboards)
+
+BUILD AS FIVE SEPARATE ZAPS. Google Sheets is the orchestration layer, client config store, data engine, and audit log. Looker Studio reads directly from Google Sheets data feeds (one tab per client). Google Drive stores permanent timestamped report archives.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Client Reporting Engine" with the following tabs:
+
+1. "Client Config" — one row per client, the authoritative configuration record
+   Columns: Client ID | Client Name | Client Short Name | Primary Contact Name | Primary Contact Email | CC Emails (comma-separated) | Account Manager Name | Account Manager Email | Account Manager Slack ID | Report Cadence (Weekly/Bi-weekly/Monthly) | Report Day (Mon/Tue/.../1st/15th) | Report Time | Timezone | Report Template ID | Looker Studio Report URL | Looker Studio Data Feed Tab | Databox Dashboard ID | Databox Token | Drive Client Folder ID | Service Type (SEO/PPC/Social/Full-Service/Custom) | Currency | KPIs Tracked (comma-separated metric names) | Last Report Sent | Next Report Due | Status (Active/Paused/Offboarded) | Branding Theme | Notes
+   Example rows:
+   "CL-001 | Acme Corp | Acme | Sarah Johnson | sarah@acme.com | finance@acme.com | Jane Smith | jane@agency.com | U123ABC | Monthly | 1st | 09:00 | America/New_York | RPT-TMPL-001 | https://lookerstudio.google.com/u/0/reporting/[id1] | Acme Data Feed | db_dash_acme | db_token_acme | gdrive_folder_acme | PPC+SEO | USD | Impressions,Clicks,CTR,Conversions,CPA,ROAS | | 2026-04-01 | Active | blue | Google Ads + SEO client"
+   "CL-002 | Beta Retail | Beta | Mark Torres | mark@betaretail.com | | Tom Brown | tom@agency.com | U456DEF | Weekly | Mon | 08:00 | America/Los_Angeles | RPT-TMPL-002 | https://lookerstudio.google.com/u/0/reporting/[id2] | Beta Data Feed | db_dash_beta | db_token_beta | gdrive_folder_beta | Social | USD | Reach,Impressions,Engagement Rate,Follower Growth,Link Clicks | | | Active | green | Social media client"
+
+2. "Report Templates" — one row per template defining email structure and metric layout
+   Columns: Template ID | Template Name | Service Type | Email Subject Template | Email Intro Template | Metric Section Order (comma-separated metric categories) | Show MoM (Y/N) | Show WoW (Y/N) | Show Targets (Y/N) | Show Recommendations (Y/N) | Recommendation Rules (JSON) | CTA Text | CTA Type (Dashboard Link/PDF/Both) | Notes
+   Example rows:
+   "RPT-TMPL-001 | PPC + SEO Monthly | PPC+SEO | [Client] Performance Report — [Period] | Hi [Contact], here's your [Period] performance summary... | Paid Search,Organic Search,Highlights | Y | N | Y | Y | {high_cpa:'Consider adjusting bid strategy',low_ctr:'Creative refresh recommended'} | View Full Dashboard | Dashboard Link | Full-service PPC + SEO report"
+   "RPT-TMPL-002 | Social Weekly | Social | [Client] Weekly Social Report — [Period] | Hi [Contact], here's your weekly social media summary... | Reach & Impressions,Engagement,Growth | N | Y | N | Y | {low_engagement:'Post frequency review recommended'} | View Dashboard | Dashboard Link | Social media weekly"
+
+3. "Client Data Feed — [Client Short Name]" tabs (one per client, auto-populated by Zap 2)
+   Each client gets their own data tab — this is the Looker Studio data source for that client.
+   Columns: Date | Period Label | Metric Name | Metric Category | Value | Unit | Previous Period Value | Change % | Target | vs Target % | Source | Notes
+   This tab is APPEND-ONLY — Looker Studio reads all historical rows for trend charts.
+   Looker Studio connects to this tab and filters by the latest Date for current period values.
+
+4. "Report Master Log" — one row per report generation event
+   Columns: Report ID | Client ID | Client Name | Report Period | Period Label | Report Cadence | Template ID | Status (Generating/Ready/Delivered/Failed/Skipped) | Data Collected (Y/N) | Metrics Count | Email Sent (Y/N) | Email Subject | Sent To | CC'd | Sent At | Drive Archive URL | Looker Studio URL | Delivery Confirmed (Y/N) | Account Manager Notified (Y/N) | Notes
+
+5. "Delivery Log" — append-only record of every email delivery attempt
+   Columns: Delivery ID | Report ID | Client ID | Client Name | Sent To | Sent At | Gmail Message ID | Delivery Status | Open Tracking (Y/N) | Notes
+
+6. "Dedup Tracker" — prevents double-sending a report in the same period
+   Columns: Client ID | Period Label | Report ID | Created At | Status | Notes
+
+7. "Agency Weekly Summary" — updated by Zap 5 each Monday
+   Columns: Week Of | Total Reports Sent | By Cadence | By Service Type | On-Time Rate % | Failed Count | Avg Metrics Per Report | Total Clients Active | Notes
+
+===============================================================
+ZAP 1 — REPORT SCHEDULE DETECTOR
+Trigger: Schedule — every weekday at 7:00 AM
+===============================================================
+
+PURPOSE: Scan the Client Config tab each morning to detect which clients are due for a report today, validate their data readiness, queue report generation jobs in the Report Master Log, and suppress any clients whose report was already sent in this period — handing off to Zap 2 via the "Generating" status.
+
+ZAP 1 · STEP 1 — Load all active clients and determine due reports (Code + Google Sheets):
+- Google Sheets "Get Many Rows" from "Client Config" where Status = "Active"
+- Code step to determine which clients are due today:
+const today = new Date();
+const today_dow = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][today.getDay()];
+const today_dom = today.getDate(); // day of month (1-31)
+const today_iso = today.toISOString().split("T")[0];
+const clients = JSON.parse(client_config_json);
+const due = [];
+
+clients.forEach(client => {
+  const cadence = client.fields["Report Cadence"] || "Monthly";
+  const report_day = client.fields["Report Day"] || "Mon";
+  const last_sent = client.fields["Last Report Sent"] || "";
+  const next_due = client.fields["Next Report Due"] || "";
+
+  let is_due = false;
+
+  if (cadence === "Weekly") {
+    // Due on the configured day of week
+    is_due = today_dow === report_day;
+  } else if (cadence === "Bi-weekly") {
+    // Due every 2 weeks on the configured day
+    is_due = today_dow === report_day && last_sent
+      ? Math.floor((today - new Date(last_sent)) / 86400000) >= 13
+      : today_dow === report_day;
+  } else if (cadence === "Monthly") {
+    // Due on configured day of month (e.g. "1st", "15th") or specific date
+    const dom = parseInt(report_day) || 1;
+    is_due = today_dom === dom;
+  }
+
+  // Override: if next_due is explicitly set and matches today
+  if (next_due && next_due === today_iso) is_due = true;
+
+  // Check: don't re-send if already sent in this period
+  const period_label = cadence === "Weekly"
+    ? "Week of " + today.toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"})
+    : cadence === "Monthly"
+    ? today.toLocaleDateString("en-US",{month:"long",year:"numeric"})
+    : "Bi-week of " + today.toLocaleDateString("en-US",{month:"short",day:"numeric"});
+
+  if (is_due) due.push({ ...client.fields, period_label, today_iso });
+});
+
+return { due_json: JSON.stringify(due), due_count: due.length };
+- Zapier Filter: if due_count = 0 → stop gracefully
+
+ZAP 1 · STEP 2 — Deduplication check per due client:
+For each client in due (Zapier Looping):
+  - Google Sheets "Lookup Row" in "Dedup Tracker" where Client ID = client_id AND Period Label = period_label AND Status NOT IN ("Failed")
+  - If match found → skip this client (report already sent for this period)
+  - If no match → proceed
+
+ZAP 1 · STEP 3 — Create Report Master Log entries and notify:
+For each due, non-duplicate client (Zapier Looping):
+  - Generate: report_id = "RPT-" + client_id + "-" + today_iso.replace(/-/g,"")
+  - Google Sheets "Create Row" in "Report Master Log":
+    Report ID = report_id, Client ID, Client Name, Report Period = today_iso, Period Label = period_label, Report Cadence = cadence, Template ID = report_template_id, Status = "Generating", Data Collected = "N", Email Sent = "N", Looker Studio URL = looker_studio_report_url, Account Manager Notified = "N"
+  - Google Sheets "Create Row" in "Dedup Tracker":
+    Client ID, Period Label, Report ID, Created At = today ISO, Status = "Generating"
+  - Post to Slack #reporting-ops (via account_manager_slack_id DM): "Report queued: *[client_name]* | Period: [period_label] | Cadence: [cadence] | Report ID: [report_id] | Data collection starting now."
+  - Google Sheets "Update Row" in "Client Config": Next Report Due = [calculated next due date based on cadence]
+
+===============================================================
+ZAP 2 — CLIENT DATA COLLECTION & METRIC CALCULATION
+Trigger: Google Sheets "New Row" in "Report Master Log" where Status = "Generating"
+===============================================================
+
+PURPOSE: For each report job, pull the client's current-period performance data from their dedicated Google Sheets data tab and Databox, calculate period-over-period metrics and variance, generate automated commentary, populate the client's Looker Studio data feed tab, push metrics to Databox for the client's real-time dashboard, and update the master log to trigger Zap 3.
+
+ZAP 2 · STEP 1 — Load report job and client config:
+From trigger row: report_id, client_id, client_name, period_label, cadence, template_id, looker_studio_data_feed_tab, databox_dashboard_id, databox_token, kpis_tracked, currency, service_type, timezone
+- Google Sheets "Get Many Rows" from "Report Templates" where Template ID = template_id
+- Parse: template fields including show_mom, show_wow, show_targets, recommendation_rules
+
+ZAP 2 · STEP 2 — Pull current period data from client's source data tab (Google Sheets):
+- Google Sheets "Get Many Rows" from [looker_studio_data_feed_tab] — the client's data feed tab
+  (Each client has their own tab — the tab name is stored in Client Config "Looker Studio Data Feed Tab")
+- Get last 2 complete period rows per metric (current period vs previous period) for change calculation
+- Build: current_period_data = { metric_name: { value, unit, target, source } } for each tracked KPI
+
+ZAP 2 · STEP 3 — Pull additional metric data from Databox (if databox_token exists):
+- HTTP GET to Databox Metrics API to fetch the latest values for this client's dashboard:
+  https://app.databox.com/api/v1/datawalls/[databox_dashboard_id]/snapshot
+  Authorization: Bearer [databox_token]
+  Note: Databox's snapshot API varies by plan. Alternatively, HTTP GET to:
+  https://push.databox.com/data/[databox_metric_key]?from=[period_start]&to=[today]
+  For each metric in kpis_tracked: pull the latest value from Databox
+- Merge Databox values with Google Sheets values (Google Sheets takes precedence if both have the same metric)
+
+ZAP 2 · STEP 4 — Calculate period-over-period metrics and generate commentary (Code — JavaScript):
+const kpis = (kpis_tracked || "").split(",").map(k => k.trim());
+const current_data = JSON.parse(current_period_data_json);
+const previous_data = JSON.parse(previous_period_data_json);
+const show_mom = template_show_mom === "Y";
+const show_wow = template_show_wow === "Y";
+const recommendation_rules = JSON.parse(recommendation_rules_json || "{}");
+const curr_sym = currency || "USD";
+
+const calculated_metrics = [];
+const highlights = [];
+const concerns = [];
+const recommendations = [];
+
+kpis.forEach(kpi_name => {
+  const curr = current_data[kpi_name];
+  const prev = previous_data[kpi_name];
+  if (!curr) return;
+
+  const curr_val = parseFloat(curr.value || 0);
+  const prev_val = prev ? parseFloat(prev.value || 0) : null;
+  const unit = curr.unit || "";
+  const target = parseFloat(curr.target || 0);
+
+  // Change calculation
+  let change_pct = null;
+  let change_direction = "→";
+  if (prev_val !== null && prev_val !== 0) {
+    change_pct = ((curr_val - prev_val) / prev_val) * 100;
+    change_direction = change_pct > 0 ? "▲" : change_pct < 0 ? "▼" : "→";
+  }
+
+  // Inverse metrics (lower is better)
+  const inverse_kpis = ["cpa","cost per acquisition","bounce rate","churn","error rate"];
+  const is_inverse = inverse_kpis.some(ik => kpi_name.toLowerCase().includes(ik));
+  const is_positive = change_pct !== null ? (is_inverse ? change_pct < 0 : change_pct > 0) : null;
+
+  // Format value
+  const fmt = (v, u) => {
+    if (u === "$" || u === "USD") return curr_sym + " " + v.toLocaleString();
+    if (u === "%") return v.toFixed(1) + "%";
+    if (u === "ms") return v.toFixed(0) + "ms";
+    if (u === "ratio" || u === "x") return v.toFixed(2) + "x";
+    return v.toLocaleString();
+  };
+
+  // vs target
+  let vs_target_pct = null;
+  let vs_target_str = "";
+  if (target > 0) {
+    vs_target_pct = ((curr_val / target) - 1) * 100;
+    vs_target_str = vs_target_pct >= 0 ? "+" + vs_target_pct.toFixed(1) + "% vs target" : vs_target_pct.toFixed(1) + "% vs target";
+  }
+
+  // Generate highlights and concerns
+  if (change_pct !== null && Math.abs(change_pct) >= 10) {
+    const msg = kpi_name + " " + (is_positive ? "improved" : "declined") + " " + Math.abs(change_pct).toFixed(1) + "% " + (cadence === "Weekly" ? "WoW" : "MoM") + " to " + fmt(curr_val, unit) + ".";
+    if (is_positive) highlights.push(msg);
+    else concerns.push(msg);
+  }
+
+  // Apply recommendation rules
+  Object.entries(recommendation_rules).forEach(([rule_key, rec_text]) => {
+    if (kpi_name.toLowerCase().includes(rule_key.replace("_", " ")) || rule_key.toLowerCase().includes(kpi_name.toLowerCase())) {
+      if ((rule_key.startsWith("high_") && curr_val > (target || 9999)) ||
+          (rule_key.startsWith("low_") && curr_val < (target || 0))) {
+        recommendations.push(rec_text);
+      }
+    }
+  });
+
+  calculated_metrics.push({
+    kpi_name,
+    current_value: curr_val,
+    formatted_value: fmt(curr_val, unit),
+    unit,
+    prev_value: prev_val,
+    change_pct: change_pct?.toFixed(1),
+    change_direction,
+    is_positive,
+    vs_target_pct: vs_target_pct?.toFixed(1),
+    vs_target_str,
+    target
+  });
+});
+
+// Executive summary line
+const positive_count = highlights.length;
+const concern_count = concerns.length;
+const exec_summary = positive_count > 0 && concern_count === 0
+  ? "Strong period — " + positive_count + " metric(s) improved significantly."
+  : concern_count > 0 && positive_count === 0
+  ? "Challenging period — " + concern_count + " metric(s) need attention."
+  : positive_count > 0 && concern_count > 0
+  ? positive_count + " metric(s) improved with " + concern_count + " area(s) to address."
+  : "Stable period — metrics within normal range.";
+
+return {
+  calculated_metrics_json: JSON.stringify(calculated_metrics),
+  highlights: highlights.join(" "),
+  concerns: concerns.join(" "),
+  recommendations: recommendations.join(" "),
+  exec_summary,
+  metrics_count: calculated_metrics.length
+};
+
+ZAP 2 · STEP 5 — Write calculated metrics to client's Looker Studio data feed tab:
+For each metric in calculated_metrics (Zapier Looping):
+  - Google Sheets "Create Row" in [looker_studio_data_feed_tab]:
+    Date = today ISO, Period Label = period_label, Metric Name = kpi_name, Metric Category = [derived from service_type], Value = current_value, Unit = unit, Previous Period Value = prev_value, Change % = change_pct, Target = target, vs Target % = vs_target_pct, Source = "Auto-collected", Notes = [highlights or concerns for this metric]
+  Note: These rows are immediately available to Looker Studio on its next data refresh cycle (within 15 minutes). The Looker Studio report URL in Client Config already points to this connected sheet.
+
+ZAP 2 · STEP 6 — Push metrics to Databox for real-time dashboard widgets:
+For each metric in calculated_metrics (where databox_token is populated):
+  - HTTP POST to Databox Push API:
+    https://push.databox.com/
+    Authorization: Basic [base64 encoded databox_token + ":"]
+    Content-Type: application/json
+    Body: { "data": [{ "$[metric_key_slug]": [current_value], "date": "[today_iso]" }] }
+    where metric_key_slug = "$" + kpi_name.toLowerCase().replace(/\s+/g,"_").replace(/[^a-z0-9_$]/g,"")
+
+ZAP 2 · STEP 7 — Update Report Master Log to trigger Zap 3:
+- Google Sheets "Update Row" in "Report Master Log" (find by Report ID):
+  Data Collected = "Y", Metrics Count = metrics_count, Status = "Ready"
+
+===============================================================
+ZAP 3 — REPORT ASSEMBLY & GOOGLE DRIVE ARCHIVE
+Trigger: Google Sheets "Row Updated" in "Report Master Log" where Status changes to "Ready"
+===============================================================
+
+PURPOSE: Assemble the personalised report email content using the client's template and calculated metrics, create a timestamped Google Drive folder for this report period, copy the report template document, populate it with client data, generate the final shareable document URL, and update the master log — triggering Zap 4 for delivery.
+
+ZAP 3 · STEP 1 — Load report data and client config:
+From trigger row: report_id, client_id, client_name, period_label, template_id, exec_summary, highlights, concerns, recommendations, metrics_count, looker_studio_report_url, drive_client_folder_id, account_manager_name, primary_contact_name, currency, cadence, service_type
+- Load: calculated_metrics_json from a staging tab or re-load from the client data feed tab
+- Load: template fields from "Report Templates" where Template ID = template_id
+
+ZAP 3 · STEP 2 — Build formatted email body (Code — JavaScript):
+const metrics = JSON.parse(calculated_metrics_json);
+const template = JSON.parse(template_fields_json);
+const period_type = cadence === "Weekly" ? "week" : cadence === "Monthly" ? "month" : "period";
+
+// Replace tokens in subject and intro templates
+const replace_tokens = (str) => (str || "")
+  .replace(/\[Client\]/g, client_name)
+  .replace(/\[Period\]/g, period_label)
+  .replace(/\[Contact\]/g, primary_contact_name.split(" ")[0])
+  .replace(/\[AccountManager\]/g, account_manager_name)
+  .replace(/\[Cadence\]/g, cadence)
+  .replace(/\[ServiceType\]/g, service_type);
+
+const email_subject = replace_tokens(template.email_subject_template);
+const email_intro = replace_tokens(template.email_intro_template);
+
+// Build metric summary table for email
+const metric_lines = metrics.map(m => {
+  const trend = m.is_positive === true ? "✅" : m.is_positive === false ? "⚠️" : "•";
+  const change_str = m.change_pct !== null ? ` (${m.change_direction} ${Math.abs(parseFloat(m.change_pct)).toFixed(1)}% ${cadence === "Weekly" ? "WoW" : "MoM"})` : "";
+  const target_str = m.vs_target_str ? ` | ${m.vs_target_str}` : "";
+  return `${trend} ${m.kpi_name}: ${m.formatted_value}${change_str}${target_str}`;
+}).join("\n");
+
+// Build highlights and concerns sections
+const highlights_section = highlights ? `\nHIGHLIGHTS:\n${highlights.split(". ").filter(Boolean).map(h => "• " + h).join("\n")}` : "";
+const concerns_section = concerns ? `\nAREAS TO WATCH:\n${concerns.split(". ").filter(Boolean).map(c => "• " + c).join("\n")}` : "";
+const recommendations_section = recommendations ? `\nRECOMMENDATIONS:\n${recommendations.split(". ").filter(Boolean).map(r => "• " + r).join("\n")}` : "";
+
+const email_body = `Hi ${primary_contact_name.split(" ")[0]},
+
+${email_intro}
+
+EXECUTIVE SUMMARY:
+${exec_summary}
+
+${period_label.toUpperCase()} PERFORMANCE METRICS:
+${metric_lines}
+${highlights_section}${concerns_section}${recommendations_section}
+
+VIEW YOUR FULL INTERACTIVE DASHBOARD:
+${looker_studio_report_url}
+
+[If you have any questions about your results or would like to discuss next steps, please reply to this email or schedule a call with your account manager ${account_manager_name}.]
+
+Best regards,
+${account_manager_name}
+[Your Agency Name]`;
+
+const cta_text = template.cta_text || "View Full Dashboard";
+return { email_subject, email_body, metric_lines, highlights_section, email_intro, cta_text };
+
+ZAP 3 · STEP 3 — Create period archive folder in Google Drive:
+- Google Drive "Create Folder" inside drive_client_folder_id:
+  Folder name: "[client_short_name] — [period_label] — Report"
+  (e.g. "Acme — April 2026 — Report")
+- Store: period_folder_id, period_folder_url
+
+ZAP 3 · STEP 4 — Create report snapshot document in Google Drive:
+- Google Drive "Copy File" — copy the master report template file to the period folder:
+  Source file ID: [master_report_template_gdoc_id — store as constant per service type]
+  Destination: period_folder_id
+  New filename: "[client_name] Performance Report — [period_label]"
+- Store: report_doc_id, report_doc_url
+
+ZAP 3 · STEP 5 — Populate the report document with client data (Google Drive + Apps Script approach):
+Note: Google Docs don't have a native Zapier "find and replace" action. Use one of these approaches:
+
+Approach A (Recommended for portfolio): Use the Google Drive "Update File" action with template placeholder replacement — copy a Google Docs template that uses {{placeholders}} and replace via a Zapier HTTP PATCH call to the Google Docs API:
+  HTTP POST to Google Docs API (batchUpdate):
+  https://docs.googleapis.com/v1/documents/[report_doc_id]:batchUpdate
+  Authorization: Bearer [Google OAuth token]
+  Body: { "requests": [
+    { "replaceAllText": { "containsText": { "text": "{{client_name}}", "matchCase": false }, "replaceText": "[client_name]" } },
+    { "replaceAllText": { "containsText": { "text": "{{period_label}}" }, "replaceText": "[period_label]" } },
+    { "replaceAllText": { "containsText": { "text": "{{exec_summary}}" }, "replaceText": "[exec_summary]" } },
+    { "replaceAllText": { "containsText": { "text": "{{metric_summary}}" }, "replaceText": "[metric_lines]" } },
+    { "replaceAllText": { "containsText": { "text": "{{highlights}}" }, "replaceText": "[highlights]" } },
+    { "replaceAllText": { "containsText": { "text": "{{recommendations}}" }, "replaceText": "[recommendations]" } },
+    { "replaceAllText": { "containsText": { "text": "{{account_manager}}" }, "replaceText": "[account_manager_name]" } },
+    { "replaceAllText": { "containsText": { "text": "{{looker_url}}" }, "replaceText": "[looker_studio_report_url]" } }
+  ] }
+
+Approach B (Simpler): Skip Google Docs population — include all report content in the Gmail email body (Zap 4 handles this) and use the Drive folder as a clean archive. The Looker Studio URL serves as the live interactive report.
+
+ZAP 3 · STEP 6 — Set sharing permissions on the report document:
+- Google Drive "Share File" (the report doc):
+  Share with: primary_contact_email as "reader" (view only)
+  Also share with: cc_emails if any, and account_manager_email as "editor"
+- Store: report_doc_shareable_url
+
+ZAP 3 · STEP 7 — Update Report Master Log to trigger Zap 4:
+- Google Sheets "Update Row" in "Report Master Log" (find by Report ID):
+  Drive Archive URL = period_folder_url, Status = "Assembled", Email Subject = email_subject
+  (Store email_body in an "Email Body Staging" tab or include in Notes truncated — Zap 4 will rebuild from saved fields)
+
+===============================================================
+ZAP 4 — REPORT DELIVERY VIA GMAIL
+Trigger: Google Sheets "Row Updated" in "Report Master Log" where Status changes to "Assembled"
+===============================================================
+
+PURPOSE: Send the personalised performance report email to the client's primary contact and CC addresses, include the Looker Studio dashboard link and Drive document link, apply the correct Gmail branding label, log the delivery, update the client's Last Report Sent date, and notify the account manager of successful delivery.
+
+ZAP 4 · STEP 1 — Load all delivery data from trigger row:
+From trigger row: report_id, client_id, client_name, client_short_name, period_label, primary_contact_name, primary_contact_email, cc_emails, account_manager_email, account_manager_slack_id, looker_studio_report_url, report_doc_url, drive_archive_url, email_subject, service_type, template_id
+- Rebuild email_body using the same token replacement logic as Zap 3 Step 2 (or retrieve from staging)
+- Zapier Filter: confirm email_subject is populated; if empty → flag Status = "Failed — Missing Email Content" → Slack alert → stop
+
+ZAP 4 · STEP 2 — Send Gmail to client:
+- Gmail "Send Email":
+  To: primary_contact_email
+  CC: cc_emails (if populated), account_manager_email
+  From: account_manager_email (if Gmail send-as is configured) OR agency default email
+  Reply-To: account_manager_email
+  Subject: email_subject
+  Body: email_body (full reconstructed email from Zap 3 Step 2 tokens)
+  Additional line at end of body:
+  "📊 Interactive Dashboard: [looker_studio_report_url]
+  [report_doc_url ? '📄 Report Document: ' + report_doc_url : '']
+  📁 Report Archive: [drive_archive_url]"
+  Apply Gmail label: "Client Reports / [period_label or service_type]"
+- Store: gmail_message_id, sent_timestamp
+
+ZAP 4 · STEP 3 — Log delivery and update all records:
+- Google Sheets "Create Row" in "Delivery Log":
+  Delivery ID = "DEL-" + report_id, Report ID, Client ID, Client Name, Sent To = primary_contact_email, Sent At = today ISO, Gmail Message ID = gmail_message_id, Delivery Status = "Sent"
+- Google Sheets "Update Row" in "Report Master Log" (find by Report ID):
+  Email Sent = "Y", Email Subject = email_subject, Sent To = primary_contact_email, CC'd = cc_emails, Sent At = today ISO, Status = "Delivered"
+- Google Sheets "Update Row" in "Client Config" (find by Client ID):
+  Last Report Sent = today ISO, Next Report Due = [next cadence date calculated]
+- Google Sheets "Update Row" in "Dedup Tracker" (find by Report ID):
+  Status = "Delivered"
+
+ZAP 4 · STEP 4 — Notify account manager of successful delivery:
+- Slack DM to account_manager_slack_id:
+  "✅ Report delivered: *[client_name]* | [period_label]
+  Sent to: [primary_contact_email] [cc_emails ? '+ ' + cc_emails.split(',').length + ' CC(s)' : '']
+  Dashboard: [looker_studio_report_url]
+  Drive archive: [drive_archive_url]
+  Report ID: [report_id]"
+- Gmail "Send Email" to account_manager_email:
+  Subject: "Report sent: [client_name] — [period_label]"
+  Body: "Your report for [client_name] covering [period_label] has been delivered to [primary_contact_email]. Dashboard: [looker_studio_report_url] | Archive: [drive_archive_url]"
+  Apply Gmail label: "Client Reports / AM Confirmations"
+
+===============================================================
+ZAP 5 — DELIVERY AUDIT & AGENCY WEEKLY SUMMARY
+Trigger: Schedule — every weekday at 8:30 AM (daily audit) + every Monday at 7:30 AM (weekly rollup)
+===============================================================
+
+PURPOSE: Audit recent report deliveries for failures or missed sends, surface any clients whose reports are overdue, send failure alerts for any reports that entered "Generating" or "Assembled" status more than 2 hours ago without reaching "Delivered", and post a Monday agency summary of all reports sent in the past week.
+
+ZAP 5 · STEP 1 — Determine audit type and load data:
+const today = new Date();
+const is_monday = today.getDay() === 1;
+const audit_type = is_monday ? "Weekly Summary" : "Daily Audit";
+const report_period_start = is_monday
+  ? new Date(today - 7 * 86400000).toISOString().split("T")[0]
+  : new Date(today - 86400000).toISOString().split("T")[0];
+- Google Sheets "Get Many Rows" from "Report Master Log" where Report Period >= report_period_start
+
+ZAP 5 · STEP 2 — Detect stalled and failed reports (daily audit):
+- Code step: identify reports stuck in non-terminal states
+const reports = JSON.parse(reports_json);
+const now = new Date();
+const stalled = reports.filter(r => {
+  const status = r.fields["Status"];
+  if (["Delivered","Skipped","Failed"].includes(status)) return false;
+  // Stalled if in Generating/Ready/Assembled for more than 2 hours
+  const created = new Date(r.fields["Report Period"] + "T07:00:00"); // approximate creation time
+  return (now - created) / 3600000 > 2;
+});
+const failed = reports.filter(r => r.fields["Status"] === "Failed");
+const delivered = reports.filter(r => r.fields["Status"] === "Delivered");
+return { stalled_count: stalled.length, failed_count: failed.length, delivered_count: delivered.length, stalled_json: JSON.stringify(stalled), failed_json: JSON.stringify(failed) };
+
+ZAP 5 · STEP 3 — Alert on stalled and failed reports:
+For each stalled report (Zapier Looping):
+  - Slack DM to account_manager_slack_id: "⚠️ Report stalled: *[client_name]* | Period: [period_label] | Status: [status] for 2+ hours | Report ID: [report_id]. Manual check required."
+  - Gmail "Send Email" to account_manager_email:
+    Subject: "Action needed: [client_name] report stalled — [period_label]"
+    Body: "Report [report_id] for [client_name] has been stuck in [status] for more than 2 hours. Please investigate and manually trigger if needed."
+  - Google Sheets "Update Row" in "Report Master Log": Status = "Failed — Stalled", Notes = "Auto-flagged by Zap 5 at " + today ISO
+
+ZAP 5 · STEP 4 — Check for overdue reports (clients whose due date has passed):
+- Google Sheets "Get Many Rows" from "Client Config" where Status = "Active"
+- For each client: if Next Report Due < today AND (Last Report Sent is empty OR Last Report Sent < Next Report Due) → flag as overdue
+- Post to Slack #reporting-ops: "⚠️ Overdue reports detected: [list of overdue client names]. Check Zap 1 trigger health."
+
+ZAP 5 · STEP 5 — Calculate weekly agency summary (if is_monday):
+const reports = JSON.parse(reports_json);
+const today = new Date();
+const week_label = "Week of " + new Date(today - 7 * 86400000).toLocaleDateString("en-US",{month:"long",day:"numeric"});
+
+const total_sent = reports.filter(r => r.fields["Status"] === "Delivered").length;
+const total_failed = reports.filter(r => r.fields["Status"] === "Failed").length;
+const on_time_rate = total_sent + total_failed > 0
+  ? Math.round(total_sent / (total_sent + total_failed) * 100) : 100;
+
+const by_cadence = {};
+const by_service = {};
+reports.forEach(r => {
+  const cad = r.fields["Report Cadence"] || "Unknown";
+  const svc = r.fields["Template ID"] || "Unknown";
+  by_cadence[cad] = (by_cadence[cad] || 0) + 1;
+  by_service[svc] = (by_service[svc] || 0) + 1;
+});
+
+const avg_metrics = reports.filter(r => r.fields["Metrics Count"]).length > 0
+  ? Math.round(reports.reduce((s,r) => s + parseInt(r.fields["Metrics Count"]||0), 0) / reports.length)
+  : 0;
+
+return { week_label, total_sent, total_failed, on_time_rate, avg_metrics,
+  cadence_breakdown: Object.entries(by_cadence).map(([k,v])=>k+": "+v).join(" | "),
+  service_breakdown: Object.entries(by_service).map(([k,v])=>k+": "+v).join(" | ") };
+
+ZAP 5 · STEP 6 — Post weekly summary and update digest sheet:
+- If is_monday:
+  - Slack post to #reporting-ops:
+    "*Agency Weekly Report Summary — [week_label]*
+    ─────────────────────────────
+    Reports sent: [total_sent] | Failed: [total_failed] | On-time rate: [on_time_rate]%
+    Avg metrics per report: [avg_metrics]
+    ─────────────────────────────
+    By cadence: [cadence_breakdown]
+    By service: [service_breakdown]
+    [total_failed > 0 ? '⚠️ ' + total_failed + ' report(s) failed — check Report Master Log.' : '✅ All reports delivered successfully.']"
+  - Gmail "Send Email" to agency_ops_email (constant):
+    Subject: "Weekly Client Reports Summary — [total_sent] sent — [week_label]"
+    Body: full summary + link to Report Master Log
+  - Google Sheets "Create Row" in "Agency Weekly Summary": all calculated metrics
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every Google Sheets write in Zap 2 (client data feed tab), confirm the row was created; if write fails → Slack DM to account_manager_slack_id: "Data write failed for [client_name] data feed. Looker Studio will show stale data. Manual update required." → continue to Databox push (partial data is better than no data push)
+- After every Databox HTTP POST in Zap 2, check for status = "ok"; if not ok → log "Databox push failed for [client_name] — [metric_key]" in Report Master Log Notes; continue without stopping (email report can still be sent without Databox refresh)
+- After every Google Drive file copy or folder creation in Zap 3, confirm a valid file/folder ID was returned; if empty → log "Drive archive failed for [client_name]" and continue — the report email should still be sent; flag drive_archive_url as empty in the email body
+- If Gmail "Send Email" fails (authentication error or bounce) → update Report Master Log Status = "Failed — Gmail Send Error"; Slack DM to account_manager: "Gmail delivery failed for [client_name] — [primary_contact_email]. Manual send required. Full email content: [email_subject] | [email_body first 500 chars]"; do not retry automatically (risk of duplicate send)
+- Dedup check in Zap 1 Step 2 is mandatory — without it, if the schedule trigger fires twice in the same morning (e.g. Zapier retry), a client could receive two copies of the same report. Always confirm the dedup check ran before creating any Report Master Log entry
+- Google Docs API template population (Zap 3 Step 5, Approach A) requires a Google OAuth token with Docs edit permission. If the token expires → log "Docs API auth failed for [report_doc_id]" and fall back to Approach B (email-only delivery with no populated doc). The Looker Studio URL always serves as the primary interactive report regardless
+- Looker Studio data refresh: Looker Studio refreshes its Google Sheets data source connection every 15 minutes by default, or on manual refresh. Include a note in the report email: "Your dashboard may take up to 15 minutes to reflect the latest data." For clients on higher-stakes reports, include the time the data was collected (today_iso and scan_timestamp) so they can verify freshness
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the agency ops email address
+- For Zap 5 (weekly summary): add a startup Filter confirming the Report Master Log has at least one "Delivered" row in the past 7 days before generating the summary; if empty → post "No reports delivered in the past 7 days — check pipeline health" to #reporting-ops and stop
+n8n Prompt
+< to be filled later >
+-------------------------------------

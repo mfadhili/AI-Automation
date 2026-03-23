@@ -1,0 +1,205 @@
+{
+  "name": "Recruitment Lead Sourcing Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "recruitment-leads",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-001",
+      "name": "Webhook — Ingest Prospect",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 300],
+      "notes": "Receives a prospect from any source: LinkedIn scraper, CSV import, manual form, or another automation. Expected fields: company_name, contact_name, job_title, linkedin_url, email (optional)"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and normalise the incoming prospect record\nconst item = $input.first().json;\n\nconst required = ['company_name', 'contact_name', 'job_title'];\nconst missing = required.filter(f => !item[f] || item[f].toString().trim() === '');\n\nif (missing.length > 0) {\n  throw new Error(`Missing required fields: ${missing.join(', ')}`);\n}\n\nreturn [{\n  json: {\n    company_name:  item.company_name.trim(),\n    contact_name:  item.contact_name.trim(),\n    job_title:     item.job_title.trim(),\n    linkedin_url:  item.linkedin_url || '',\n    email:         item.email || '',\n    source:        item.source || 'webhook',\n    ingested_at:   new Date().toISOString(),\n    record_id:     `REC-${Date.now()}`\n  }\n}];"
+      },
+      "id": "node-002",
+      "name": "Validate & Normalise",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.clay.com/v1/enrich",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "X-Clay-API-Key", "value": "={{ $credentials.clayApiKey }}" }]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"company_name\": {{ JSON.stringify($json.company_name) }},\n  \"linkedin_url\": {{ JSON.stringify($json.linkedin_url) }},\n  \"contact_name\": {{ JSON.stringify($json.contact_name) }}\n}",
+        "options": { "timeout": 15000 }
+      },
+      "id": "node-003",
+      "name": "Enrich via Clay",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [640, 300],
+      "notes": "Enriches the prospect with company size, industry, headcount, tech stack, revenue range. Replace with Apollo or Clearbit if preferred."
+    },
+    {
+      "parameters": {
+        "jsCode": "const prospect = $('Validate & Normalise').first().json;\nconst enriched = $input.first().json;\n\n// Merge enrichment into the record, keeping originals if enrichment is empty\nreturn [{\n  json: {\n    ...prospect,\n    company_size:    enriched.company_size || 'Unknown',\n    industry:        enriched.industry || 'Unknown',\n    company_website: enriched.website || '',\n    linkedin_company: enriched.linkedin_company_url || '',\n    tech_stack:      enriched.technologies || [],\n    enriched:        true,\n    enriched_at:     new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-004",
+      "name": "Merge Enrichment Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $credentials.anthropicApiKey }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"claude-haiku-4-5-20251001\",\n  \"max_tokens\": 400,\n  \"messages\": [{\n    \"role\": \"user\",\n    \"content\": \"You are a senior recruitment consultant writing a first outreach message for a legal/professional services recruitment agency.\\n\\nProspect details:\\n- Name: {{ $json.contact_name }}\\n- Title: {{ $json.job_title }}\\n- Company: {{ $json.company_name }}\\n- Industry: {{ $json.industry }}\\n- Company size: {{ $json.company_size }}\\n\\nWrite a 3-sentence cold outreach message that:\\n1. Opens with a specific, relevant observation about their company or role (not generic)\\n2. Makes one clear value statement relevant to recruitment/talent\\n3. Ends with a soft single question to invite a reply\\n\\nTone: professional, direct, not salesy. No subject line. No sign-off. Just the message body.\"\n  }]\n}",
+        "options": {}
+      },
+      "id": "node-005",
+      "name": "AI — Generate Outreach Draft",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const record = $('Merge Enrichment Data').first().json;\nconst aiResponse = $input.first().json;\n\nconst messageText = aiResponse.content[0].text.trim();\n\n// Score the prospect based on available signals\nlet score = 50;\nif (['Legal', 'Professional Services', 'Financial Services'].includes(record.industry)) score += 20;\nif (['Director', 'Head of', 'Manager', 'Partner', 'VP'].some(t => record.job_title.includes(t))) score += 15;\nif (record.company_size === '50-200' || record.company_size === '200-500') score += 10;\nif (record.email) score += 5;\n\nreturn [{\n  json: {\n    ...record,\n    outreach_draft: messageText,\n    prospect_score: Math.min(score, 100),\n    priority: score >= 75 ? 'HIGH' : score >= 50 ? 'MEDIUM' : 'LOW',\n    ready_to_send: false,\n    processed_at: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-006",
+      "name": "Score & Prepare Record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false },
+          "conditions": [
+            {
+              "id": "high-priority",
+              "leftValue": "={{ $json.priority }}",
+              "rightValue": "HIGH",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ]
+        }
+      },
+      "id": "node-007",
+      "name": "Route by Priority",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1500, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubspot.com/crm/v3/objects/contacts",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "Bearer YOUR_HUBSPOT_TOKEN" }]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"firstname\": \"{{ $json.contact_name.split(' ')[0] }}\",\n    \"lastname\": \"{{ $json.contact_name.split(' ').slice(1).join(' ') }}\",\n    \"jobtitle\": {{ JSON.stringify($json.job_title) }},\n    \"company\": {{ JSON.stringify($json.company_name) }},\n    \"email\": {{ JSON.stringify($json.email) }},\n    \"hs_lead_status\": \"NEW\",\n    \"lead_source\": \"n8n_automation\",\n    \"prospect_score\": {{ JSON.stringify($json.prospect_score.toString()) }},\n    \"outreach_draft\": {{ JSON.stringify($json.outreach_draft) }}\n  }\n}",
+        "options": {}
+      },
+      "id": "node-008",
+      "name": "Create CRM Contact (HIGH)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1720, 200],
+      "notes": "Creates contact in HubSpot. Swap this node for Bullhorn, Vincere, or JobAdder API call as needed."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubspot.com/crm/v3/objects/contacts",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "Bearer YOUR_HUBSPOT_TOKEN" }]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"firstname\": \"{{ $json.contact_name.split(' ')[0] }}\",\n    \"lastname\": \"{{ $json.contact_name.split(' ').slice(1).join(' ') }}\",\n    \"jobtitle\": {{ JSON.stringify($json.job_title) }},\n    \"company\": {{ JSON.stringify($json.company_name) }},\n    \"email\": {{ JSON.stringify($json.email) }},\n    \"hs_lead_status\": \"NEW\",\n    \"lead_source\": \"n8n_automation\",\n    \"prospect_score\": {{ JSON.stringify($json.prospect_score.toString()) }},\n    \"outreach_draft\": {{ JSON.stringify($json.outreach_draft) }}\n  }\n}",
+        "options": {}
+      },
+      "id": "node-009",
+      "name": "Create CRM Contact (MEDIUM/LOW)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1720, 420]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"text\": \"*HIGH priority prospect added*\",\n  \"blocks\": [\n    {\n      \"type\": \"section\",\n      \"text\": { \"type\": \"mrkdwn\", \"text\": \"*:fire: New HIGH priority prospect*\\n*{{ $json.contact_name }}* — {{ $json.job_title }} @ {{ $json.company_name }}\\nScore: {{ $json.prospect_score }}/100  |  Industry: {{ $json.industry }}\" }\n    },\n    {\n      \"type\": \"section\",\n      \"text\": { \"type\": \"mrkdwn\", \"text\": \"*Draft outreach:*\\n_{{ $json.outreach_draft }}_\" }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "node-010",
+      "name": "Slack Alert — HIGH Priority",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1940, 200],
+      "notes": "Alerts the consultant in Slack with the draft outreach ready to review and send."
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"success\": true, \"record_id\": \"{{ $('Score & Prepare Record').first().json.record_id }}\", \"priority\": \"{{ $('Score & Prepare Record').first().json.priority }}\", \"score\": {{ $('Score & Prepare Record').first().json.prospect_score }}, \"message\": \"Prospect processed and added to CRM\" }",
+        "options": {}
+      },
+      "id": "node-011",
+      "name": "Respond — Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2160, 300]
+    }
+  ],
+  "connections": {
+    "Webhook — Ingest Prospect": { "main": [[{ "node": "Validate & Normalise", "type": "main", "index": 0 }]] },
+    "Validate & Normalise": { "main": [[{ "node": "Enrich via Clay", "type": "main", "index": 0 }]] },
+    "Enrich via Clay": { "main": [[{ "node": "Merge Enrichment Data", "type": "main", "index": 0 }]] },
+    "Merge Enrichment Data": { "main": [[{ "node": "AI — Generate Outreach Draft", "type": "main", "index": 0 }]] },
+    "AI — Generate Outreach Draft": { "main": [[{ "node": "Score & Prepare Record", "type": "main", "index": 0 }]] },
+    "Score & Prepare Record": { "main": [[{ "node": "Route by Priority", "type": "main", "index": 0 }]] },
+    "Route by Priority": {
+      "main": [
+        [{ "node": "Create CRM Contact (HIGH)", "type": "main", "index": 0 }],
+        [{ "node": "Create CRM Contact (MEDIUM/LOW)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Create CRM Contact (HIGH)": { "main": [[{ "node": "Slack Alert — HIGH Priority", "type": "main", "index": 0 }]] },
+    "Create CRM Contact (MEDIUM/LOW)": { "main": [[{ "node": "Respond — Success", "type": "main", "index": 0 }]] },
+    "Slack Alert — HIGH Priority": { "main": [[{ "node": "Respond — Success", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "tags": ["recruitment", "lead-gen", "mvp"]
+}

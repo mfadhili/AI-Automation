@@ -1,0 +1,2266 @@
+---------------------------------------
+Automation Name
+Campaigns
+
+Zapier Prompt
+Build a campaign automation called "Campaigns" that orchestrates multi-channel campaign launches across email, CRM, and paid media simultaneously — triggering Mailchimp and ActiveCampaign email sequences, syncing audience segments from HubSpot into Facebook Ads custom audiences and Google Ads customer match lists, monitoring campaign performance daily against KPI thresholds, firing automated optimisation actions when performance drops below targets, syncing all conversion events back to HubSpot as contact activities, and delivering a daily and weekly cross-channel performance digest — enabling small teams to execute at enterprise scale.
+
+ZAPIER APPS TO USE:
+- Mailchimp (create campaign, send campaign, get campaign report, add subscriber, update subscriber tags, add to segment, get list members — via native Zapier integration and Mailchimp API v3 HTTP calls)
+- ActiveCampaign (create automation, add contact to automation, create campaign, send campaign, get campaign stats, add tag, remove tag, create deal — via native AC integration and AC API v3 HTTP calls)
+- HubSpot (get contact list, update contact, enrol in workflow, get deal, update deal, create engagement, get marketing email stats, search contacts — via HubSpot API v3 HTTP calls)
+- Facebook Ads (create custom audience, add users to custom audience, update ad set budget, get ad insights, create ad campaign, update campaign status — via Facebook Marketing API v19 HTTP calls)
+- Google Ads (create customer match list, add users to customer match, update campaign bid, get campaign performance report, update ad group — via Google Ads API v16 HTTP calls)
+- Google Sheets (campaign master log, audience segment config, KPI thresholds config, performance snapshot log, optimisation action log, alert suppression list, weekly digest summary)
+- Slack (post to #marketing-ops, post to #campaign-alerts, DM to campaign manager)
+- Gmail (send performance alert, send weekly digest)
+
+BUILD AS FIVE SEPARATE ZAPS. Google Sheets is the coordination layer, configuration store, performance warehouse, and audit log. HubSpot is the CRM system of record. All five platforms (Mailchimp, ActiveCampaign, Facebook Ads, Google Ads) are orchestrated simultaneously per campaign.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Campaign Automation Engine" with the following tabs:
+
+1. "Campaign Master Log" — one row per campaign, updated by all Zaps
+   Columns: Campaign ID | Campaign Name | Campaign Type (Product Launch/Nurture/Retargeting/Lead Gen/Event/Seasonal) | Status (Draft/Queued/Active/Paused/Completed/Cancelled) | Launch Date | End Date | Target Audience Segment | Budget Total | Budget Allocated Email | Budget Allocated Paid | Goal Type (Awareness/Leads/Sales/Engagement) | KPI Primary (e.g. CTR/CPA/ROAS/Open Rate) | KPI Target | Mailchimp Campaign ID | Mailchimp List ID | AC Campaign ID | AC Automation ID | HubSpot List ID | HubSpot Workflow ID | Facebook Ad Set ID | Facebook Audience ID | Google Campaign ID | Google Customer Match List ID | Email Launches (Y/N) | Paid Launches (Y/N) | Audience Synced (Y/N) | Performance Alerts Fired | Last Performance Pull | Optimisation Actions Taken | Campaign Manager Email | Campaign Manager Slack ID | Notes
+
+2. "Audience Segment Config" — defines how each CRM segment maps to paid media audiences
+   Columns: Segment ID | Segment Name | HubSpot List ID | HubSpot Filter Property | HubSpot Filter Value | Mailchimp List ID | Mailchimp Segment ID | AC Tag | AC List ID | Facebook Ad Account ID | Facebook Audience ID | Facebook Audience Name | Google Ads Customer ID | Google Customer Match List ID | Google Match List Name | Sync Frequency (Daily/Weekly/On Launch) | Last Synced | Member Count | Notes
+   Example rows:
+   "SEG-001 | High-Intent Leads | hs_list_12345 | lifecyclestage | lead | mc_list_abc | mc_seg_xyz | hot-lead | ac_list_123 | fb_acc_456 | fb_aud_789 | High Intent Leads — Retarget | gads_cust_101 | gads_match_102 | High Intent Email Match | Daily | | | Recent form fills + high engagement score"
+   "SEG-002 | Existing Customers | hs_list_23456 | lifecyclestage | customer | mc_list_abc | mc_seg_cust | customer | ac_list_456 | fb_acc_456 | fb_aud_890 | Current Customers — Upsell | gads_cust_101 | gads_match_103 | Customers Email Match | Weekly | | | All paying customers"
+   "SEG-003 | Lapsed Customers | hs_list_34567 | last_activity_date | >90 days | mc_list_abc | mc_seg_lapsed | lapsed | ac_list_789 | fb_acc_456 | fb_aud_901 | Lapsed Customers — Win Back | gads_cust_101 | gads_match_104 | Lapsed Email Match | Weekly | | | No activity in 90+ days"
+
+3. "KPI Thresholds Config" — defines performance benchmarks per campaign type and channel
+   Columns: Config ID | Campaign Type | Channel | KPI Name | Threshold Good | Threshold Warning | Threshold Critical | Alert Cooldown Hours | Auto-Optimise (Y/N) | Optimisation Action | Notes
+   Example rows:
+   "KPI-001 | Any | Email | Open Rate % | 25 | 18 | 12 | 24 | N | | Standard email open rate benchmarks"
+   "KPI-002 | Any | Email | Click Rate % | 3.5 | 2.0 | 1.0 | 24 | N | | Email CTR benchmarks"
+   "KPI-003 | Lead Gen | Facebook | CPA (Cost Per Lead) | 25 | 40 | 60 | 12 | Y | Reduce ad set daily budget by 20% | High CPA triggers budget reduction"
+   "KPI-004 | Any | Facebook | CTR % | 2.0 | 1.2 | 0.5 | 12 | Y | Pause lowest-performing ad creative | Low CTR triggers creative pause"
+   "KPI-005 | Sales | Google | ROAS | 4.0 | 2.5 | 1.5 | 12 | Y | Increase max CPC bid by 10% on top ad groups | Low ROAS triggers bid increase"
+   "KPI-006 | Any | Google | Conversion Rate % | 3.0 | 1.5 | 0.8 | 24 | N | | Google Ads conversion rate"
+   "KPI-007 | Any | Email | Unsubscribe Rate % | 0.1 | 0.3 | 0.5 | 48 | Y | Pause email campaign and notify campaign manager | High unsub rate is a critical signal"
+
+4. "Performance Snapshot Log" — append-only performance pulls per channel per day
+   Columns: Snapshot ID | Campaign ID | Campaign Name | Snapshot Date | Channel (Mailchimp/ActiveCampaign/Facebook/Google) | Impressions | Clicks | CTR % | Opens | Open Rate % | Conversions | Conversion Rate % | Spend | Revenue | ROAS | CPA | CPC | CPM | Unsubscribe Count | Unsubscribe Rate % | Status | Notes
+
+5. "Optimisation Action Log" — records every automated optimisation taken
+   Columns: Action ID | Campaign ID | Channel | Trigger KPI | Trigger Value | Threshold | Action Taken | Action Detail | Action Status | Taken At | Reversed At | Notes
+
+6. "Alert Suppression List" — prevents alert spam within cooldown windows
+   Columns: Campaign ID | Channel | KPI Name | Last Alerted At | Cooldown Hours | Cooldown Expires At | Alert Count | Notes
+
+7. "Weekly Digest Summary" — updated by Zap 5 each Monday
+   Columns: Week Of | Active Campaigns | Total Impressions | Total Clicks | Total Conversions | Total Spend | Blended ROAS | Avg Email Open Rate | Avg Email CTR | Best Performing Campaign | Worst Performing Campaign | Optimisations Taken | Alerts Fired | Notes
+
+===============================================================
+ZAP 1 — MULTI-CHANNEL CAMPAIGN LAUNCH ORCHESTRATOR
+Trigger: Google Sheets "New Row" in "Campaign Master Log" where Status = "Queued"
+OR: Schedule — runs daily at 8:00 AM to check for campaigns with Launch Date = today
+===============================================================
+
+PURPOSE: Detect campaigns scheduled to launch, trigger all configured channels simultaneously — activating Mailchimp and ActiveCampaign email sequences, setting Facebook Ads campaigns to active, enabling Google Ads campaigns — and update the master log confirming all channel launches with their platform IDs.
+
+ZAP 1 · STEP 1 — Load campaign configuration from trigger row:
+From trigger: campaign_id, campaign_name, campaign_type, target_audience_segment, budget_total, budget_email, budget_paid, goal_type, kpi_primary, kpi_target, mailchimp_campaign_id, mailchimp_list_id, ac_campaign_id, ac_automation_id, hubspot_list_id, hubspot_workflow_id, facebook_ad_set_id, google_campaign_id, email_launches, paid_launches, campaign_manager_email, campaign_manager_slack_id, launch_date
+
+ZAP 1 · STEP 2 — Validate launch readiness (Code — JavaScript):
+const today_iso = new Date().toISOString().split("T")[0];
+const is_launch_day = launch_date === today_iso;
+const email_ready = email_launches === "Y" && (mailchimp_campaign_id || ac_campaign_id);
+const paid_ready = paid_launches === "Y" && (facebook_ad_set_id || google_campaign_id);
+const is_ready = is_launch_day && (email_ready || paid_ready);
+const not_ready_reason = !is_launch_day ? "Launch date not today" : (!email_ready && !paid_ready) ? "No channel IDs configured" : "";
+return { is_ready, not_ready_reason, email_ready, paid_ready, today_iso };
+- Zapier Filter: if !is_ready → Google Sheets "Update Row": Notes = append "Launch check: " + not_ready_reason → stop Zap
+
+ZAP 1 · STEP 3 — Launch Mailchimp campaign (if email_ready AND mailchimp_campaign_id exists):
+- Mailchimp HTTP POST to send campaign:
+  https://[server].api.mailchimp.com/3.0/campaigns/[mailchimp_campaign_id]/actions/send
+  Authorization: Basic [base64 encoded "anystring:[api_key]"]
+- If mailchimp_campaign_id is empty but mailchimp_list_id exists → create and schedule a new Mailchimp campaign:
+  POST to https://[server].api.mailchimp.com/3.0/campaigns
+  Body: { "type":"regular", "recipients":{"list_id":"[mailchimp_list_id]","segment_opts":{"saved_segment_id":"[mailchimp_segment_id]"}}, "settings":{"subject_line":"[campaign_name]","from_name":"YOUR_BRAND","reply_to":"marketing@yourcompany.com","title":"[campaign_id] — [campaign_name]"} }
+  Then schedule: POST /campaigns/[new_id]/actions/schedule Body: { "schedule_time": "[launch_date]T10:00:00+00:00" }
+- Store: mailchimp_send_status, mailchimp_campaign_id (if newly created)
+
+ZAP 1 · STEP 4 — Launch ActiveCampaign automation (if email_ready AND ac_automation_id exists):
+- AC HTTP POST to start the automation for all contacts in the configured list:
+  https://[account].api-us1.com/api/3/contactAutomations
+  Authorization: Api-Token [ac_api_key]
+  Body: { "contactAutomation": { "contact": "[will loop per contact — see note]", "automation": "[ac_automation_id]" } }
+  Note: For launching AC automation to a list, the correct approach is to use AC's internal automation triggers. Via Zapier, the cleanest method is to use AC "Add Contact to Automation" action for each contact in the list. For large lists, use AC's native automation entry trigger (tag added = campaign launch tag) rather than per-contact API calls:
+  - AC "Add Tag" to a special "Launch: [campaign_id]" tag for all contacts in the segment → the AC automation is configured to enter on this tag
+  - AC HTTP POST to tag all contacts in a list: POST to /api/3/contactTags for each contact (use Zapier Looping for up to 25 contacts; for larger lists use AC's native "Send to all with tag" feature)
+  - Store: ac_launch_status
+
+ZAP 1 · STEP 5 — Activate Facebook Ads campaign (if paid_ready AND facebook_ad_set_id exists):
+- Facebook Marketing API HTTP POST to update ad set status to ACTIVE:
+  https://graph.facebook.com/v19.0/[facebook_ad_set_id]
+  Authorization: Bearer [Facebook access token]
+  Body (form-encoded): status=ACTIVE&access_token=[fb_access_token]
+- If campaign-level control needed: also activate the parent campaign:
+  https://graph.facebook.com/v19.0/[facebook_campaign_id]
+  Body: status=ACTIVE
+- Set ad set daily budget (from budget_paid allocated to Facebook):
+  PATCH to /[facebook_ad_set_id] Body: daily_budget=[budget_paid_facebook_cents]&access_token=[fb_access_token]
+  (Facebook API expects budget in cents: $150/day = 15000)
+- Store: fb_launch_status, fb_campaign_status
+
+ZAP 1 · STEP 6 — Enable Google Ads campaign (if paid_ready AND google_campaign_id exists):
+- Google Ads API HTTP POST to enable campaign status:
+  Note: Google Ads API v16 uses gRPC/REST. For REST:
+  PATCH to https://googleads.googleapis.com/v16/customers/[customer_id]/campaigns/[google_campaign_id]
+  Authorization: Bearer [Google Ads OAuth access token]
+  developer-token: [your_developer_token]
+  login-customer-id: [manager_account_id if using MCC]
+  Body: { "campaign": { "resourceName": "customers/[customer_id]/campaigns/[google_campaign_id]", "status": "ENABLED" }, "updateMask": "status" }
+- Store: gads_launch_status
+
+ZAP 1 · STEP 7 — Enrol HubSpot contacts in campaign workflow (if hubspot_workflow_id exists):
+- HTTP POST to HubSpot Workflows API to enrol contact list:
+  https://api.hubapi.com/automation/v2/workflows/[hubspot_workflow_id]/enrollments/contacts
+  Authorization: Bearer [HubSpot private app token]
+  Body: { "email": "[contact_email]" } (per contact — or use HubSpot's list-based enrollment)
+  For list-based enrollment: use HubSpot's native workflow trigger "Contact is member of list [hubspot_list_id]" — configure this in HubSpot rather than via API for reliability at scale
+- HTTP POST to HubSpot to create a Campaign engagement/activity on all contacts in the list:
+  POST to https://api.hubapi.com/crm/v3/objects/contacts/search to retrieve contacts in the list
+  Then for each contact: POST to https://api.hubapi.com/crm/v3/objects/notes with body:
+  { "properties": { "hs_note_body": "Enrolled in campaign: [campaign_name] ([campaign_id]) on [today]. Channel: Multi-channel. Goal: [goal_type].", "hs_timestamp": "[today_ms]" } }
+  Associate note to contact via the association API
+
+ZAP 1 · STEP 8 — Update Campaign Master Log and post launch confirmation:
+- Google Sheets "Update Row" (find by Campaign ID):
+  Status = "Active", Email Launches = mailchimp_send_status || ac_launch_status ? "Y" : "N", Paid Launches = fb_launch_status || gads_launch_status ? "Y" : "N", Last Performance Pull = "", Notes = "Launched [today ISO]"
+- Post to Slack #marketing-ops:
+  "🚀 Campaign launched: *[campaign_name]* ([campaign_id])
+  Type: [campaign_type] | Goal: [goal_type] | KPI target: [kpi_primary] = [kpi_target]
+  ─────
+  Channels launched:
+  [email_ready ? '✅ Mailchimp: ' + mailchimp_send_status : '— Email: not configured']
+  [ac_automation_id ? '✅ ActiveCampaign: ' + ac_launch_status : '']
+  [paid_ready ? '✅ Facebook Ads: ' + fb_launch_status : '— Facebook: not configured']
+  [google_campaign_id ? '✅ Google Ads: ' + gads_launch_status : '— Google: not configured']
+  [hubspot_workflow_id ? '✅ HubSpot: workflow enrolled' : '']
+  ─────
+  Budget: $[budget_total] total | Audience: [target_audience_segment]"
+- DM to campaign_manager_slack_id: "Your campaign *[campaign_name]* is now live across all configured channels. Performance monitoring starts now. You'll receive daily updates."
+
+===============================================================
+ZAP 2 — AUDIENCE SEGMENT SYNC (CRM → PAID MEDIA)
+Trigger: Google Sheets "Row Updated" in "Audience Segment Config" where Last Synced is empty or >= configured sync frequency
+OR: Schedule — runs daily at 9:00 AM for segments with Sync Frequency = "Daily"
+===============================================================
+
+PURPOSE: Pull the current member list for each configured audience segment from HubSpot, extract hashed emails and phone numbers, push the refreshed audience to Facebook Ads as a custom audience update and to Google Ads as a customer match list update — ensuring paid media targeting is always aligned with the live CRM segment.
+
+ZAP 2 · STEP 1 — Load segment configuration from trigger row:
+From trigger: segment_id, segment_name, hubspot_list_id, ac_tag, mailchimp_segment_id, facebook_ad_account_id, facebook_audience_id, google_ads_customer_id, google_match_list_id, sync_frequency, last_synced
+
+ZAP 2 · STEP 2 — Check if sync is due (Code — JavaScript):
+const today = new Date();
+const last_sync = last_synced ? new Date(last_synced) : new Date(0);
+const days_since_sync = Math.floor((today - last_sync) / 86400000);
+const freq_days = sync_frequency === "Daily" ? 1 : sync_frequency === "Weekly" ? 7 : 0; // 0 = On Launch only
+const sync_due = freq_days > 0 && days_since_sync >= freq_days;
+return { sync_due, days_since_sync };
+- Zapier Filter: if !sync_due → stop
+
+ZAP 2 · STEP 3 — Pull segment members from HubSpot (HTTP GET with pagination):
+- HTTP GET to HubSpot Lists API:
+  https://api.hubapi.com/contacts/v1/lists/[hubspot_list_id]/contacts/all?count=100&property=email&property=phone&property=firstname&property=lastname
+  Authorization: Bearer [HubSpot private app token]
+  Paginate using vid-offset parameter until hasMore = false
+- For each contact extract: email (lowercase trimmed), phone (E.164 format if available), first_name, last_name, vid (HubSpot contact ID)
+- Cap at 10,000 contacts per sync (Facebook/Google limits per update batch); for larger lists, implement pagination batches
+
+ZAP 2 · STEP 4 — Hash emails and phones for privacy compliance (Code — JavaScript):
+// Facebook and Google require SHA-256 hashed PII
+// Important: In Zapier Code steps, you do NOT have access to Node.js crypto module
+// Use a pure JavaScript SHA-256 implementation or encode pre-hashing in your data prep
+
+// Simplified representation — in production use a pre-hashing step or external function:
+const contacts = JSON.parse(contacts_json);
+const hashed_contacts = contacts.map(c => {
+  const email_clean = (c.email || "").toLowerCase().trim();
+  const phone_clean = (c.phone || "").replace(/\D/g,"");
+  // In actual Zapier Code: use a JavaScript SHA-256 library imported via CDN is not possible
+  // Instead: store pre-hashed values in HubSpot custom properties OR
+  // Use a Zapier integration with a hashing service OR
+  // Accept that some platforms (Facebook) can hash on upload if you use their native tools
+  // For this implementation: pass raw emails — Facebook's API will hash server-side when using EXTERNAL_ID schema
+  return { email: email_clean, phone: phone_clean.length >= 10 ? phone_clean : "", first_name: c.first_name, last_name: c.last_name };
+});
+const emails_csv = hashed_contacts.map(c => c.email).filter(Boolean).join("\n");
+const member_count = hashed_contacts.length;
+return { hashed_contacts_json: JSON.stringify(hashed_contacts), emails_csv, member_count };
+
+ZAP 2 · STEP 5 — Update Facebook Custom Audience:
+- Facebook Marketing API HTTP POST to add users to custom audience:
+  https://graph.facebook.com/v19.0/[facebook_audience_id]/users
+  Authorization: Bearer [Facebook access token]
+  Body (form-encoded):
+  payload={ "schema": ["EMAIL", "PHONE"], "data": [[sha256(email), sha256(phone)] for each contact] }&access_token=[fb_access_token]
+  Note: Facebook requires SHA-256 hashed values in the data array. Pre-hash before this API call.
+  For the hashing step in Zapier: Use a Webhooks by Zapier POST to a lightweight hashing endpoint OR use Facebook's Offline Conversions approach where raw emails are accepted for matching.
+  Use replace=true flag to refresh the audience: POST to /[facebook_audience_id]/users with replace_audience=true
+- Extract response: num_received, num_valid, invalid_entry_samples (for error logging)
+- Store: fb_audience_size = num_valid
+
+ZAP 2 · STEP 6 — Update Google Ads Customer Match List:
+- Google Ads API HTTP POST to add users to customer match list:
+  Note: Google Ads customer match updates use the OfflineUserDataJobService API. The flow is:
+  1. Create a job: POST to https://googleads.googleapis.com/v16/customers/[customer_id]/offlineUserDataJobs:create
+     Body: { "job": { "type": "CUSTOMER_MATCH_USER_LIST", "customerMatchUserListMetadata": { "userList": "customers/[customer_id]/userLists/[list_resource_id]" } } }
+  2. Add data operations: POST to [job_resource_name]/addOperations
+     Body: { "operations": [{ "create": { "userIdentifiers": [{ "hashedEmail": "[sha256_email]" }] } } for each contact] }
+  3. Run the job: POST to [job_resource_name]:run
+  - For simpler implementation in Zapier: use Google Ads native Customer Match via Google Sheets upload (Google Ads supports importing customer match from Google Sheets via the UI — automate the Sheets population instead)
+  - Practical Zapier approach: Use Google Sheets to maintain a "Customer Match" sheet that Google Ads reads via its native Sheets integration
+- Store: gads_upload_status
+
+ZAP 2 · STEP 7 — Sync to Mailchimp and ActiveCampaign:
+- Mailchimp: update segment members or tags for the corresponding segment
+  For each contact in hashed_contacts: Mailchimp HTTP PUT to update subscriber tags:
+  https://[server].api.mailchimp.com/3.0/lists/[mailchimp_list_id]/members/[email_hash]/tags
+  Body: { "tags": [{ "name": "[segment_name]", "status": "active" }] }
+- ActiveCampaign: add tag to all contacts in the segment:
+  For each contact: AC HTTP POST to /api/3/contactTags Body: { "contactTag": { "contact": "[ac_contact_id]", "tag": "[ac_tag]" } }
+
+ZAP 2 · STEP 8 — Update Audience Segment Config and notify:
+- Google Sheets "Update Row" in "Audience Segment Config":
+  Last Synced = today ISO, Member Count = member_count
+- Post to Slack #marketing-ops: "Audience synced: [segment_name] | [member_count] contacts | FB: [fb_audience_size] matched | Google Match: [gads_upload_status] | Mailchimp + AC tagged."
+
+===============================================================
+ZAP 3 — CROSS-CHANNEL PERFORMANCE MONITORING
+Trigger: Schedule — every weekday at 10:00 AM
+===============================================================
+
+PURPOSE: Pull yesterday's performance data from all active campaign channels simultaneously, normalise into a unified performance schema, compare against KPI thresholds, identify underperforming channels, and write performance snapshots to the log — triggering Zap 4 for any channels requiring optimisation.
+
+ZAP 3 · STEP 1 — Load all active campaigns from Campaign Master Log:
+- Google Sheets "Get Many Rows" from "Campaign Master Log" where Status = "Active"
+- Calculate report date = yesterday ISO
+
+ZAP 3 · STEP 2 — Pull Mailchimp campaign report for each active campaign (HTTP GET):
+For each campaign with mailchimp_campaign_id:
+- HTTP GET: https://[server].api.mailchimp.com/3.0/reports/[mailchimp_campaign_id]
+  Authorization: Basic [base64 encoded "anystring:[api_key]"]
+  Extract: emails_sent, unique_opens, open_rate (opens/sends), click_rate (unique_clicks/sends), unsubscribed.total, bounced.hard.total, bounced.soft.total
+
+ZAP 3 · STEP 3 — Pull ActiveCampaign campaign stats (HTTP GET):
+For each campaign with ac_campaign_id:
+- AC HTTP GET: https://[account].api-us1.com/api/3/campaigns/[ac_campaign_id]
+  Extract: stats (sopen — unique opens, sunique — unique sends, sunsubscribes, sbounces, sclicks)
+  Calculate: open_rate = sopen / sunique, click_rate = sclicks / sunique, unsubscribe_rate = sunsubscribes / sunique
+
+ZAP 3 · STEP 4 — Pull Facebook Ads Insights (HTTP GET):
+For each campaign with facebook_ad_set_id:
+- HTTP GET to Facebook Marketing API:
+  https://graph.facebook.com/v19.0/[facebook_ad_set_id]/insights?fields=impressions,clicks,ctr,spend,actions,cost_per_action_type,cpm,cpc&date_preset=yesterday&access_token=[fb_access_token]
+  Extract: impressions, clicks, ctr (as decimal — multiply by 100 for %), spend, actions (array — find type=lead or purchase for conversions), cost_per_action_type (CPA), cpm, cpc
+
+ZAP 3 · STEP 5 — Pull Google Ads Campaign Performance Report (HTTP POST):
+For each campaign with google_campaign_id:
+- Google Ads API HTTP POST to search stream:
+  https://googleads.googleapis.com/v16/customers/[customer_id]/googleAds:searchStream
+  Authorization: Bearer [Google Ads OAuth token]
+  developer-token: [developer_token]
+  Body: { "query": "SELECT campaign.id, metrics.impressions, metrics.clicks, metrics.ctr, metrics.conversions, metrics.conversion_rate, metrics.cost_micros, metrics.cost_per_conversion, metrics.average_cpc, metrics.roas FROM campaign WHERE campaign.id = '[google_campaign_id]' AND segments.date DURING YESTERDAY" }
+  Extract: impressions, clicks, ctr (as fraction — multiply by 100), conversions, conversion_rate, cost (cost_micros / 1000000), cpa (cost_per_conversion), avg_cpc (average_cpc_micros / 1000000), roas (from value_per_all_conversions if set)
+
+ZAP 3 · STEP 6 — Normalise all performance data and evaluate KPIs (Code — JavaScript):
+const campaigns = JSON.parse(campaigns_json); // from Campaign Master Log
+const kpi_thresholds = JSON.parse(kpi_thresholds_json); // from KPI Thresholds Config
+const yesterday = report_date;
+const snapshots = [];
+const alerts_needed = [];
+
+campaigns.forEach(campaign => {
+  const cid = campaign.fields["Campaign ID"];
+  const ctype = campaign.fields["Campaign Type"];
+
+  // Email performance — combine Mailchimp + AC (average if both)
+  const mc_open_rate = parseFloat(mc_open_rates[cid] || 0) * 100;
+  const mc_click_rate = parseFloat(mc_click_rates[cid] || 0) * 100;
+  const ac_open_rate = parseFloat(ac_open_rates[cid] || 0) * 100;
+  const ac_click_rate = parseFloat(ac_click_rates[cid] || 0) * 100;
+  const email_open_rate = mc_open_rate > 0 && ac_open_rate > 0
+    ? (mc_open_rate + ac_open_rate) / 2
+    : mc_open_rate || ac_open_rate;
+  const email_click_rate = mc_click_rate > 0 && ac_click_rate > 0
+    ? (mc_click_rate + ac_click_rate) / 2
+    : mc_click_rate || ac_click_rate;
+  const unsub_rate = parseFloat(mc_unsub_rates[cid] || ac_unsub_rates[cid] || 0) * 100;
+
+  // Paid performance
+  const fb_ctr = parseFloat(fb_ctrs[cid] || 0) * 100;
+  const fb_cpa = parseFloat(fb_cpas[cid] || 0);
+  const fb_spend = parseFloat(fb_spends[cid] || 0);
+  const gads_ctr = parseFloat(gads_ctrs[cid] || 0) * 100;
+  const gads_roas = parseFloat(gads_roas_values[cid] || 0);
+  const gads_conv_rate = parseFloat(gads_conv_rates[cid] || 0) * 100;
+
+  // Check KPIs against thresholds
+  const check_kpi = (channel, kpi_name, value, campaign_type) => {
+    const threshold = kpi_thresholds.find(t =>
+      (t.fields["Channel"] === channel || t.fields["Channel"] === "Any") &&
+      t.fields["KPI Name"] === kpi_name &&
+      (t.fields["Campaign Type"] === campaign_type || t.fields["Campaign Type"] === "Any")
+    );
+    if (!threshold || value === 0) return null;
+    const good = parseFloat(threshold.fields["Threshold Good"]);
+    const warning = parseFloat(threshold.fields["Threshold Warning"]);
+    const critical = parseFloat(threshold.fields["Threshold Critical"]);
+    const auto_optimise = threshold.fields["Auto-Optimise"] === "Y";
+    const opt_action = threshold.fields["Optimisation Action"] || "";
+    let status = "Good";
+    // For metrics where lower is better (CPA, Unsubscribe Rate): reverse comparison
+    const lower_is_better = ["CPA (Cost Per Lead)", "Unsubscribe Rate %"].includes(kpi_name);
+    if (lower_is_better) {
+      if (value >= critical) status = "Critical";
+      else if (value >= warning) status = "Warning";
+      else status = "Good";
+    } else {
+      if (value <= critical) status = "Critical";
+      else if (value <= warning) status = "Warning";
+      else status = "Good";
+    }
+    if (status !== "Good") {
+      return { channel, kpi_name, value: value.toFixed(2), status, auto_optimise, opt_action, campaign_id: cid, cooldown_hours: parseInt(threshold.fields["Alert Cooldown Hours"] || 24) };
+    }
+    return null;
+  };
+
+  // Run all KPI checks
+  const kpi_checks = [
+    check_kpi("Email", "Open Rate %", email_open_rate, ctype),
+    check_kpi("Email", "Click Rate %", email_click_rate, ctype),
+    check_kpi("Email", "Unsubscribe Rate %", unsub_rate, ctype),
+    check_kpi("Facebook", "CTR %", fb_ctr, ctype),
+    check_kpi("Facebook", "CPA (Cost Per Lead)", fb_cpa, ctype),
+    check_kpi("Google", "ROAS", gads_roas, ctype),
+    check_kpi("Google", "Conversion Rate %", gads_conv_rate, ctype)
+  ].filter(Boolean);
+
+  snapshots.push({ campaign_id: cid, campaign_name: campaign.fields["Campaign Name"], email_open_rate, email_click_rate, unsub_rate, fb_ctr, fb_cpa, fb_spend, gads_ctr, gads_roas, gads_conv_rate });
+  alerts_needed.push(...kpi_checks);
+});
+
+return { snapshots_json: JSON.stringify(snapshots), alerts_needed_json: JSON.stringify(alerts_needed), alert_count: alerts_needed.length };
+
+ZAP 3 · STEP 7 — Write performance snapshots to Snapshot Log (Zapier Looping):
+For each snapshot in snapshots:
+  - Google Sheets "Create Row" in "Performance Snapshot Log":
+    Snapshot ID = "SNAP-" + campaign_id + "-" + yesterday, Campaign ID, Snapshot Date = yesterday, all metric fields, Status = "Logged"
+  - Google Sheets "Update Row" in "Campaign Master Log": Last Performance Pull = today ISO
+
+ZAP 3 · STEP 8 — Route KPI alerts to Zap 4 and Slack:
+For each alert in alerts_needed:
+  - Check suppression list: Google Sheets "Lookup Row" in "Alert Suppression List" where Campaign ID = campaign_id AND Channel = channel AND KPI Name = kpi_name AND Cooldown Expires At >= today → if found: skip this alert
+  - If not suppressed: write to a "Pending Optimisations" staging tab in Google Sheets → Zap 4 trigger
+  - Slack post to #campaign-alerts:
+    "[status === 'Critical' ? '🚨' : '⚠️'] *[status]: [kpi_name] — [campaign_name]*
+    Channel: [channel] | Current: [value] | Threshold: [kpi threshold]
+    [auto_optimise ? 'Auto-optimisation queued: ' + opt_action : 'Manual review recommended.']"
+
+===============================================================
+ZAP 4 — AUTOMATED OPTIMISATION ENGINE
+Trigger: Google Sheets "New Row" in "Pending Optimisations" staging tab
+===============================================================
+
+PURPOSE: Execute automated optimisation actions for underperforming campaigns — reducing Facebook Ads budgets when CPA is too high, pausing low-CTR creatives, adjusting Google Ads bids, pausing high-unsubscribe email campaigns — and log every action taken with full audit detail.
+
+ZAP 4 · STEP 1 — Load optimisation task from trigger row:
+From trigger: campaign_id, channel, kpi_name, current_value, threshold, status, opt_action, auto_optimise
+- Load campaign context from Campaign Master Log: facebook_ad_set_id, google_campaign_id, mailchimp_campaign_id, ac_campaign_id, campaign_manager_email, campaign_manager_slack_id
+- Zapier Filter: if auto_optimise = "N" → skip automation; send manual review notification to campaign_manager_slack_id and stop
+
+ZAP 4 · STEP 2 — Route by channel and optimisation action (Zapier Paths):
+
+Path A — channel = "Facebook" AND opt_action contains "budget":
+  - Calculate new budget: reduce current daily budget by 20%
+  - HTTP GET to get current ad set budget:
+    https://graph.facebook.com/v19.0/[facebook_ad_set_id]?fields=daily_budget&access_token=[fb_access_token]
+    Extract: daily_budget (in cents)
+  - HTTP POST to update ad set budget:
+    https://graph.facebook.com/v19.0/[facebook_ad_set_id]
+    Body: daily_budget=[new_budget_cents]&access_token=[fb_access_token]
+    where new_budget_cents = Math.floor(parseInt(current_daily_budget) * 0.8)
+    Minimum: never reduce below 500 cents ($5/day) — add a Code step guard
+  - Store: action_detail = "Reduced daily budget from $" + (current_daily_budget/100) + " to $" + (new_budget_cents/100)
+
+Path B — channel = "Facebook" AND opt_action contains "pause creative":
+  - HTTP GET to list ads in the ad set: https://graph.facebook.com/v19.0/[facebook_ad_set_id]/ads?fields=id,name,insights.fields(ctr)&access_token=[fb_access_token]
+  - Identify the ad with the lowest CTR
+  - HTTP POST to pause the lowest-performing ad:
+    https://graph.facebook.com/v19.0/[lowest_ctr_ad_id]
+    Body: status=PAUSED&access_token=[fb_access_token]
+  - Store: action_detail = "Paused ad [lowest_ctr_ad_id] ([lowest_ctr_ad_name]) — CTR was [lowest_ctr]%"
+
+Path C — channel = "Google" AND opt_action contains "bid":
+  - HTTP POST to Google Ads API to increase max CPC by 10% for top ad groups:
+    POST to https://googleads.googleapis.com/v16/customers/[customer_id]/adGroups:mutate
+    Body: { "operations": [{ "update": { "resourceName": "customers/[customer_id]/adGroups/[ad_group_id]", "cpcBidMicros": "[new_bid_micros]" }, "updateMask": "cpcBidMicros" }] }
+    where new_bid_micros = Math.floor(current_cpc_micros * 1.1)
+  - Store: action_detail = "Increased max CPC by 10% on [ad_group_count] ad groups"
+
+Path D — channel = "Email" AND opt_action contains "pause":
+  - Mailchimp HTTP POST to pause/cancel campaign (if still in send):
+    https://[server].api.mailchimp.com/3.0/campaigns/[mailchimp_campaign_id]/actions/cancel-send
+  - AC HTTP POST to pause automation:
+    https://[account].api-us1.com/api/3/automations/[ac_automation_id]/actions/pause
+  - Store: action_detail = "Email campaign paused due to high unsubscribe rate ([current_value]%)"
+  - Gmail "Send Email" to campaign_manager_email:
+    Subject: "[URGENT] Email campaign paused — high unsubscribe rate"
+    Body: "The email campaign [campaign_name] has been automatically paused due to an unsubscribe rate of [current_value]% (threshold: [threshold]%). Immediate review recommended before resuming. Campaign ID: [campaign_id]."
+
+ZAP 4 · STEP 3 — Log optimisation action and update suppression:
+- Google Sheets "Create Row" in "Optimisation Action Log":
+  Action ID = "OPT-" + Date.now().slice(-8), Campaign ID, Channel, Trigger KPI = kpi_name, Trigger Value = current_value, Threshold = threshold, Action Taken = opt_action, Action Detail = action_detail, Action Status = "Completed", Taken At = today ISO
+- Google Sheets "Create Row" in "Alert Suppression List":
+  Campaign ID, Channel, KPI Name, Last Alerted At = today ISO, Cooldown Hours = cooldown_hours, Cooldown Expires At = today + cooldown_hours (ISO)
+- Google Sheets "Update Row" in "Campaign Master Log": Optimisation Actions Taken += 1
+
+ZAP 4 · STEP 4 — Notify campaign manager and sync to HubSpot:
+- Slack DM to campaign_manager_slack_id:
+  "🔧 Auto-optimisation applied to *[campaign_name]*
+  Channel: [channel] | Issue: [kpi_name] at [current_value] (threshold: [threshold])
+  Action taken: [action_detail]
+  Review the campaign dashboard to confirm impact."
+- HubSpot HTTP POST to log automation action as a Campaign Note (if hubspot_campaign_integration active):
+  Create a HubSpot Note associated with the campaign object: "Automated optimisation: [action_detail] on [today]. Triggered by [kpi_name] = [current_value]."
+
+===============================================================
+ZAP 5 — DAILY & WEEKLY PERFORMANCE DIGEST
+Trigger: Schedule — daily at 7:00 AM (daily digest) + every Monday at 7:30 AM (weekly rollup)
+===============================================================
+
+PURPOSE: Compile all active campaign performance data from the Performance Snapshot Log, calculate blended cross-channel metrics, rank campaigns by performance, surface the biggest wins and concerns, and deliver a structured digest to the marketing team via Slack and Gmail.
+
+ZAP 5 · STEP 1 — Determine digest type (Code — JavaScript):
+const today = new Date();
+const is_monday = today.getDay() === 1;
+const digest_type = is_monday ? "Weekly" : "Daily";
+const report_period_start = is_monday
+  ? new Date(today - 7 * 86400000).toISOString().split("T")[0]
+  : new Date(today - 86400000).toISOString().split("T")[0];
+const report_period_label = is_monday ? "Last 7 days" : "Yesterday";
+return { digest_type, report_period_start, report_period_label, is_monday };
+
+ZAP 5 · STEP 2 — Load performance snapshots for the period (Google Sheets):
+- Google Sheets "Get Many Rows" from "Performance Snapshot Log" where Snapshot Date >= report_period_start
+- Google Sheets "Get Many Rows" from "Campaign Master Log" where Status = "Active"
+
+ZAP 5 · STEP 3 — Calculate cross-channel performance metrics (Code — JavaScript):
+const snapshots = JSON.parse(snapshots_json);
+const campaigns = JSON.parse(campaigns_json);
+
+// Aggregate by campaign
+const by_campaign = {};
+snapshots.forEach(s => {
+  const cid = s.fields["Campaign ID"];
+  if (!by_campaign[cid]) by_campaign[cid] = {
+    campaign_name: s.fields["Campaign Name"], impressions: 0, clicks: 0,
+    conversions: 0, spend: 0, revenue: 0, email_opens: 0, email_sends: 0, days: 0
+  };
+  const d = by_campaign[cid];
+  d.impressions += parseInt(s.fields["Impressions"] || 0);
+  d.clicks += parseInt(s.fields["Clicks"] || 0);
+  d.conversions += parseInt(s.fields["Conversions"] || 0);
+  d.spend += parseFloat(s.fields["Spend"] || 0);
+  d.email_opens += parseFloat(s.fields["Open Rate %"] || 0);
+  d.days++;
+});
+
+// Compute averages and blended metrics
+const campaign_summaries = Object.entries(by_campaign).map(([cid, d]) => ({
+  campaign_id: cid,
+  campaign_name: d.campaign_name,
+  impressions: d.impressions,
+  clicks: d.clicks,
+  blended_ctr: d.impressions > 0 ? ((d.clicks / d.impressions) * 100).toFixed(2) : 0,
+  conversions: d.conversions,
+  total_spend: d.spend.toFixed(2),
+  cpa: d.conversions > 0 ? (d.spend / d.conversions).toFixed(2) : "N/A",
+  avg_open_rate: d.days > 0 ? (d.email_opens / d.days).toFixed(1) : 0
+}));
+
+// Totals
+const total_impressions = campaign_summaries.reduce((s,c) => s + c.impressions, 0);
+const total_clicks = campaign_summaries.reduce((s,c) => s + c.clicks, 0);
+const total_conversions = campaign_summaries.reduce((s,c) => s + c.conversions, 0);
+const total_spend = campaign_summaries.reduce((s,c) => s + parseFloat(c.total_spend), 0);
+const blended_roas = total_spend > 0 ? (campaign_summaries.reduce((s,c) => s + parseFloat(c.total_revenue || 0), 0) / total_spend).toFixed(2) : "N/A";
+const avg_email_open_rate = (campaign_summaries.reduce((s,c) => s + parseFloat(c.avg_open_rate), 0) / Math.max(campaign_summaries.length, 1)).toFixed(1);
+
+// Best and worst performers by blended CTR
+const sorted = [...campaign_summaries].sort((a,b) => parseFloat(b.blended_ctr) - parseFloat(a.blended_ctr));
+const best = sorted[0];
+const worst = sorted[sorted.length - 1];
+
+const active_count = campaigns.length;
+return { campaign_summaries_json: JSON.stringify(campaign_summaries), total_impressions, total_clicks, total_conversions, total_spend: total_spend.toFixed(2), blended_roas, avg_email_open_rate, best_campaign: best?.campaign_name, worst_campaign: worst?.campaign_name, active_count };
+
+ZAP 5 · STEP 4 — Update Weekly Digest Summary (if is_monday):
+- If is_monday: Google Sheets "Create Row" in "Weekly Digest Summary": all weekly metrics
+
+ZAP 5 · STEP 5 — Post digest to Slack #marketing-ops:
+- Slack post:
+  "*[digest_type] Campaign Performance Digest — [report_period_label]*
+  ─────────────────────────────
+  Active campaigns: [active_count]
+  Total impressions: [total_impressions.toLocaleString()]
+  Total clicks: [total_clicks.toLocaleString()] | Total conversions: [total_conversions]
+  Total spend: $[total_spend] | Blended ROAS: [blended_roas]x
+  Avg email open rate: [avg_email_open_rate]%
+  ─────────────────────────────
+  🏆 Best performer: [best_campaign]
+  📉 Needs attention: [worst_campaign]
+  ─────────────────────────────
+  [For each campaign: '• [campaign_name]: [blended_ctr]% CTR | [conversions] conversions | $[total_spend] spend | [avg_open_rate]% email opens']"
+
+ZAP 5 · STEP 6 — Send Gmail digest to marketing team and stakeholders:
+- Gmail "Send Email" to marketing_team_email (store as constant):
+  Subject: "[digest_type] Campaign Report — [report_period_label] | [active_count] Active Campaigns"
+  Body: full digest with all metrics, campaign-by-campaign breakdown, and links to the Campaign Master Log
+  Apply Gmail label: "Campaign Reports / [digest_type]"
+
+ZAP 5 · STEP 7 — Sync conversion data back to HubSpot for contact scoring:
+For each campaign with conversions > 0 during the period:
+  - HTTP POST to HubSpot to update campaign conversion metrics:
+    POST to https://api.hubapi.com/marketing/v3/campaigns/[hubspot_campaign_id]/performance
+    (if HubSpot Marketing Hub allows external campaign performance writes — use custom properties otherwise)
+  - Update HubSpot contacts who converted: search for contacts with the campaign's UTM source/medium and update their lead score by +10 for each conversion event
+    HTTP POST to HubSpot Contacts Search API → for each matched contact: PATCH to update lead_score property
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every Facebook API call, check for error.code in the response; if 190 (access token expired) → Slack alert to #marketing-ops "Facebook API token expired — refresh token needed. Zap paused."; if 17 (rate limit) → Zapier Delay 60 seconds and retry once; if 100 (parameter invalid) → log full error body to Campaign Master Log Notes and stop Zap for this campaign
+- After every Google Ads API call, check for errors[0].code; if UNAUTHENTICATED → Slack alert "Google Ads OAuth token expired — refresh required"; if RESOURCE_EXHAUSTED → wait 30 seconds and retry; if INVALID_ARGUMENT → log error and skip this campaign
+- After every Mailchimp API call, check status code; if 401 → "Mailchimp API key invalid — check credentials"; if 403 → "Campaign has already been sent — cannot re-send"; if 404 → "Campaign ID not found in Mailchimp — verify Campaign Master Log"
+- After every ActiveCampaign API call, check for error field in response; if present → log to Campaign Master Log Notes; post to Slack #marketing-ops; continue to next channel without stopping the Zap
+- After every HubSpot API call, check for status = "error" in response; if 401 → "HubSpot private app token invalid"; if 429 (rate limit) → wait 10 seconds and retry once
+- Alert suppression check in Zap 3 Step 8 is mandatory — without it, every 10:00 AM run will fire the same Slack alert for the same underperforming campaign indefinitely, causing alert fatigue and desensitising the team to genuine issues
+- For Zap 5 (daily digest): add a startup Filter confirming at least one "Active" campaign exists in the Campaign Master Log; if none → post "No active campaigns today — digest skipped." to #marketing-ops and stop
+- Facebook and Google Ads OAuth tokens expire — both require token refresh workflows. For Zapier, use the native OAuth app connections which handle refresh automatically. For manual HTTP calls, implement a Zapier "Delay Until" token expiry check before any paid media API calls in Zaps 3 and 4
+- Never reduce a Facebook Ads daily budget below $5 (500 cents) automatically — the Path A optimisation in Zap 4 must include a minimum budget guard: if new_budget < 500 → set to 500 and flag for manual review rather than reducing further
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the marketing ops owner's email address
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Email Sequences
+
+Zapier Prompt
+Build an email sequences automation called "Email Sequences" that captures every meaningful lead behaviour signal — form submissions, page visits, link clicks, trial sign-ups, purchase events, and inactivity thresholds — enriches the lead profile with firmographic and engagement data, scores the lead using a configurable weighted scoring model, routes each lead into the precisely correct nurture sequence across ActiveCampaign, Klaviyo, Mailchimp, HubSpot, and ConvertKit based on their persona, lifecycle stage, and behaviour intent, monitors engagement at each sequence step and branches the path based on whether emails are opened and links are clicked, suppresses contacts who disengage or convert, and delivers a weekly sequence health digest — delivering the right message without any manual intervention.
+
+ZAPIER APPS TO USE:
+- ActiveCampaign (create/update contact, add to automation, remove from automation, add tag, remove tag, get contact, create deal, update deal stage — via native AC integration and AC API v3 HTTP calls)
+- Klaviyo (create/update profile, add to list, track event, remove from list, get profile — via Klaviyo API v2 HTTP calls)
+- Mailchimp (add/update subscriber, add tag, add to customer journey, update merge fields, get member activity — via native Mailchimp integration and Mailchimp API v3 HTTP calls)
+- HubSpot (get contact, update contact, update lifecycle stage, enrol in workflow, create deal, create engagement note, search contacts — via HubSpot API v3 HTTP calls)
+- ConvertKit (add subscriber, add tag, remove tag, create sequence, get subscriber, add to sequence — via ConvertKit API v4 HTTP calls)
+- Google Sheets (sequence master log, sequence routing rules, lead scoring rubric, persona definitions, suppression list, engagement tracker, weekly digest summary)
+- Slack (post to #marketing-ops, post to #sequence-alerts, DM to assigned rep)
+- Gmail (send manual 1:1 email for high-score leads assigned to sales reps)
+
+BUILD AS FIVE SEPARATE ZAPS. Google Sheets is the coordination layer, scoring engine config, routing rules store, and audit log. HubSpot is the CRM system of record. All five email platforms receive coordinated updates so no contact is in conflicting sequences simultaneously.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Email Sequence Engine" with the following tabs:
+
+1. "Sequence Master Log" — one row per contact per sequence enrolment, updated by all Zaps
+   Columns: Enrolment ID | Contact ID | Email | First Name | Last Name | Company | Job Title | Industry | Company Size | Persona | Lifecycle Stage | Lead Score | Behaviour Trigger | Trigger Event Detail | Sequence ID | Sequence Name | Platform (AC/Klaviyo/Mailchimp/HubSpot/ConvertKit) | Enrolment Date | Current Step | Status (Active/Completed/Disengaged/Converted/Suppressed/Paused) | Emails Sent | Emails Opened | Links Clicked | Last Engagement | Conversion Event | Conversion Date | Assigned Rep Email | Assigned Rep Slack ID | AC Contact ID | Klaviyo Profile ID | Mailchimp Subscriber ID | HubSpot Contact ID | ConvertKit Subscriber ID | Notes
+
+2. "Sequence Routing Rules" — maps trigger event + persona + lifecycle stage to specific sequences on each platform
+   Columns: Rule ID | Priority | Trigger Event | Persona | Lifecycle Stage | Score Min | Score Max | Sequence ID | Sequence Name | Platform | AC Automation ID | Klaviyo Flow ID | Klaviyo List ID | Mailchimp Journey ID | Mailchimp Audience ID | HubSpot Workflow ID | ConvertKit Sequence ID | ConvertKit Tag | Sequence Length (days) | Goal Event | Remove From Platform Sequences On Conversion | Rep Assignment Required | Rep Score Threshold | Notes
+   Example rows:
+   "SR-001 | 10 | form_submission | Technical User | lead | 0 | 40 | SEQ-TRIAL-TECH | Technical Trial Nurture | Klaviyo | | kl_flow_trial_tech | kl_list_trial | | | | | | 14 | trial_converted | Y | N | | Product-led technical nurture for engineers"
+   "SR-002 | 10 | form_submission | Marketing Lead | lead | 0 | 40 | SEQ-TRIAL-MKT | Marketing Trial Nurture | Mailchimp | | | | mc_jrn_trial_mkt | mc_aud_trial | | | | 21 | trial_converted | Y | N | | Marketing-focused onboarding nurture"
+   "SR-003 | 10 | form_submission | Mid-Market Buyer | marketing_qualified_lead | 41 | 70 | SEQ-MQL-MIDMKT | MQL Mid-Market Nurture | ActiveCampaign | ac_auto_mql_midmkt | | | | | | | | 30 | demo_booked | Y | N | | Decision-maker mid-funnel nurture"
+   "SR-004 | 20 | high_intent_page_visit | Any | any | 50 | 100 | SEQ-HOT-LEAD | Hot Lead Acceleration | HubSpot | | | | | | hs_wf_hot_lead | | | 7 | demo_booked | Y | Y | 65 | Accelerated nurture for high-intent visitors"
+   "SR-005 | 30 | purchase_event | Any | customer | 0 | 100 | SEQ-ONBOARD | Customer Onboarding | ConvertKit | | | | | | | ck_seq_onboard | ck_tag_customer | 30 | activation_milestone | Y | N | | Post-purchase onboarding sequence"
+   "SR-006 | 40 | inactivity_30d | Any | lead | 0 | 49 | SEQ-REENG-COLD | Cold Re-engagement | Mailchimp | | | | mc_jrn_reengagement | mc_aud_inactive | | | | 14 | any_engagement | Y | N | | Re-engagement for cold leads"
+
+3. "Lead Scoring Rubric" — weighted scoring criteria for lead qualification
+   Columns: Factor ID | Category | Factor Name | Trigger Condition | Points | Max Points Per Category | Notes
+   Example rows (pre-populate all scoring factors):
+   "LS-001 | Firmographic | Company Size — Enterprise (500+) | company_size >= 500 | 25 | 25 | Large enterprise high value"
+   "LS-002 | Firmographic | Company Size — Mid-Market (50-499) | company_size >= 50 | 15 | 25 | Mid-market"
+   "LS-003 | Firmographic | Company Size — SMB (<50) | company_size < 50 | 5 | 25 | SMB"
+   "LS-004 | Firmographic | Target Industry | industry IN target_industries | 20 | 20 | ICP industry match"
+   "LS-005 | Role | C-Level / VP | title contains ceo,cto,cfo,cmo,vp | 25 | 25 | Executive decision maker"
+   "LS-006 | Role | Director / Manager | title contains director,manager,head,lead | 15 | 25 | Manager-level influencer"
+   "LS-007 | Behaviour | Pricing Page Visit | page_url contains /pricing | 20 | 40 | High purchase intent"
+   "LS-008 | Behaviour | Demo/Contact Page Visit | page_url contains /demo OR /contact | 20 | 40 | Direct sales intent"
+   "LS-009 | Behaviour | Case Study or ROI Page Visit | page_url contains /case-study OR /roi | 10 | 40 | Research stage intent"
+   "LS-010 | Behaviour | Email Opened (last 7 days) | email_opened AND days_since <= 7 | 5 | 20 | Recent engagement signal"
+   "LS-011 | Behaviour | Link Clicked (last 7 days) | link_clicked AND days_since <= 7 | 10 | 20 | Strong engagement signal"
+   "LS-012 | Behaviour | Trial Started | trigger_event = trial_started | 30 | 30 | Highest intent signal"
+   "LS-013 | Behaviour | Free Tool Used | trigger_event = tool_used | 15 | 30 | Product engagement"
+   "LS-014 | Recency | Active in last 7 days | last_activity_days <= 7 | 10 | 15 | Hot lead"
+   "LS-015 | Recency | Active in last 30 days | last_activity_days <= 30 | 5 | 15 | Warm lead"
+
+4. "Persona Definitions" — maps job title keywords and firmographics to persona segments
+   Columns: Persona ID | Persona Name | Title Keywords | Company Size Range | Industry Keywords | Content Angle | CTA Style | Notes
+   Example rows:
+   "P-001 | Technical User | engineer,developer,sre,devops,architect,cto,technical | Any | Any | Technical depth, API and integration focus | Explore docs / Try API | Engineers and technical evaluators"
+   "P-002 | Marketing Lead | marketing,growth,demand,content,brand,cmo,seo,digital | Any | Any | ROI metrics, case studies, campaign results | See results / Book demo | Marketing practitioners"
+   "P-003 | Mid-Market Buyer | director,vp,head,manager | 50-500 | Any | Business outcomes, team efficiency, cost savings | Schedule call / See pricing | Mid-level decision makers"
+   "P-004 | Enterprise Buyer | ceo,cfo,president,chief,svp,evp | 500+ | Any | Executive ROI, security, compliance, scalability | Request enterprise demo | C-suite and executive buyers"
+   "P-005 | Solo Founder | founder,owner,solopreneur,freelancer | 1-10 | Any | Speed, automation, cost-effectiveness | Start free / Try now | Small business owners"
+   "P-006 | General Lead | * | Any | Any | Value and ease of use | Get started | Default catch-all persona"
+
+5. "Suppression List" — prevents conflicting or redundant sequence enrolments
+   Columns: Email | Suppression Type (Unsubscribed/Converted/Active Sequence/Competitor/Do Not Contact/Sales Owned) | Sequence ID | Added At | Expires At | Added By | Notes
+
+6. "Engagement Tracker" — logs every engagement event per contact per sequence
+   Columns: Timestamp | Enrolment ID | Contact ID | Email | Sequence ID | Sequence Step | Event Type (Sent/Opened/Clicked/Replied/Unsubscribed/Converted/Bounced) | Event Detail | Platform | Notes
+
+7. "Weekly Digest Summary" — updated by Zap 5 each Monday
+   Columns: Week Of | Active Enrolments | New Enrolments | Completions | Conversions | Disengaged | Suppressed | Avg Open Rate | Avg Click Rate | Avg Lead Score at Entry | Top Performing Sequence | Notes
+
+===============================================================
+ZAP 1 — BEHAVIOUR SIGNAL CAPTURE & CONTACT INTAKE
+Trigger: new behaviour signal detected from any source
+===============================================================
+
+PURPOSE: Capture every meaningful lead behaviour signal — form submissions, page visits, purchase events, trial starts, and inactivity triggers — normalise all data into a unified contact event schema, resolve the contact identity across all five email platforms, run suppression checks, and write the initial Sequence Master Log record to trigger Zap 2.
+
+TRIGGER OPTIONS (build separate versions — all feed into identical downstream steps):
+  Version A — Webhook (POST): your product or website fires a POST to a Zapier "Catch Hook" URL on any tracked event. Payload: email, event_type (form_submission/page_visit/trial_started/purchase/link_clicked/inactivity), event_detail (page_url/form_name/product_name), first_name, last_name, company, job_title, industry, company_size, source_url, utm_source, utm_medium, utm_campaign
+  Version B — HubSpot "Contact Property Updated": fires when a HubSpot custom property "Behaviour Trigger" changes (set by a HubSpot workflow when a tracked event occurs). Extract: hs_contact_id, email, all standard contact properties, behaviour_trigger value
+  Version C — Mailchimp "New Subscriber": fires when a contact subscribes to a Mailchimp list via a form or popup. Extract: email, first_name, last_name, all merge fields, tags, source
+  Version D — ActiveCampaign "Contact Tag Added": fires when AC applies a behaviour tag (e.g. "visited-pricing", "opened-email-3x"). Extract: email, tag, contact fields
+  Version E — Klaviyo "Profile Added to List": fires when a profile joins a tracked Klaviyo list. Extract: email, profile properties
+  Version F — ConvertKit "Subscriber Tagged": fires when a CK subscriber receives a behaviour tag. Extract: email, tag, subscriber fields
+  Version G — Schedule (daily 7:00 AM): scan HubSpot for contacts with last_activity_date > 30 days ago and no active sequence enrolment — trigger inactivity re-engagement sequences
+
+ZAP 1 · STEP 1 — Normalise trigger payload (Code — JavaScript):
+const source = hs_contact_id ? "HubSpot" : mailchimp_email ? "Mailchimp" : ac_email ? "ActiveCampaign" : kl_email ? "Klaviyo" : ck_email ? "ConvertKit" : "Webhook";
+const email = (webhook_email || hs_email || mailchimp_email || ac_email || kl_email || ck_email || "").toLowerCase().trim();
+const trigger_event = webhook_event_type || hs_behaviour_trigger || (mailchimp_tags?.includes("visited-pricing") ? "high_intent_page_visit" : "form_submission") || ac_tag_name || "form_submission";
+const event_detail = webhook_event_detail || hs_event_detail || mailchimp_source || ac_tag_name || kl_list_name || ck_tag_name || "";
+const first_name = (webhook_first_name || hs_firstname || mailchimp_fname || ac_first_name || kl_first_name || ck_first_name || "").trim();
+const last_name = (webhook_last_name || hs_lastname || mailchimp_lname || ac_last_name || kl_last_name || ck_last_name || "").trim();
+const company = webhook_company || hs_company || mailchimp_company || ac_company || kl_company || "";
+const job_title = (webhook_job_title || hs_jobtitle || mailchimp_title || ac_title || kl_title || "").toLowerCase();
+const industry = webhook_industry || hs_industry || "";
+const company_size = parseInt(webhook_company_size || hs_numberofemployees || 0);
+const utm_source = webhook_utm_source || hs_hs_analytics_source || "";
+const signal_id = "SIG-" + Date.now().toString().slice(-8);
+const full_name = (first_name + " " + last_name).trim();
+return { source, email, trigger_event, event_detail, first_name, last_name, full_name, company, job_title, industry, company_size, utm_source, signal_id };
+
+ZAP 1 · STEP 2 — Validate email address (Code — JavaScript + Filter):
+const email_regex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const is_valid_email = email_regex.test(email);
+const disposable_domains = ["mailinator.com","guerrillamail.com","tempmail.com","yopmail.com","throwam.com","sharklasers.com"];
+const email_domain = email.split("@")[1] || "";
+const is_disposable = disposable_domains.includes(email_domain);
+const is_competitor = false; // extend: load competitor domains from a Google Sheets "Competitor Domains" tab
+return { is_valid_email, is_disposable, email_domain };
+- Zapier Filter: if !is_valid_email OR is_disposable → stop Zap; no logging needed
+
+ZAP 1 · STEP 3 — Suppression check (Google Sheets "Suppression List"):
+Run four sequential lookups:
+  Check 1: Email + Suppression Type = "Unsubscribed" → if found: stop (never re-enrol unsubscribed contacts)
+  Check 2: Email + Suppression Type = "Do Not Contact" → if found: stop
+  Check 3: Email + Suppression Type = "Converted" AND Expires At >= today → if found: stop (recently converted — respect conversion state)
+  Check 4: Email + Suppression Type = "Sales Owned" → if found: stop for automated sequences; Slack DM to assigned rep instead
+- Zapier Filter: if any check matches → stop Zap (log is optional for DNC/unsub; log for Sales Owned)
+
+ZAP 1 · STEP 4 — Resolve contact identity across all five platforms (Code + HTTP lookups):
+- HubSpot "Search Contacts" by email: https://api.hubapi.com/crm/v3/objects/contacts/search
+  Body: { "filterGroups": [{ "filters": [{ "propertyName": "email", "operator": "EQ", "value": "[email]" }] }], "properties": ["firstname","lastname","company","jobtitle","industry","hs_lead_status","lifecyclestage","lead_score","hs_analytics_source"] }
+  Extract: hs_contact_id, lifecyclestage, lead_score (existing), hs_lead_status
+  If not found → create new HubSpot contact: POST to /crm/v3/objects/contacts
+
+- ActiveCampaign: HTTP GET https://[account].api-us1.com/api/3/contacts?email=[email]
+  Extract: ac_contact_id, ac_score, ac_tags (array), ac_lists (array)
+  If not found → create: POST to /api/3/contacts
+
+- Klaviyo: HTTP GET https://a.klaviyo.com/api/profiles/?filter=equals(email,"[email]")
+  Authorization: Klaviyo-API-Key [your_private_key]
+  Extract: klaviyo_profile_id, lists_joined, properties
+
+- Mailchimp: HTTP GET https://[server].api.mailchimp.com/3.0/lists/[list_id]/members/[md5_of_lowercase_email]
+  Extract: mailchimp_subscriber_id, mailchimp_status, mailchimp_tags, mailchimp_merge_fields
+
+- ConvertKit: HTTP GET https://api.convertkit.com/v4/subscribers?email_address=[email]&api_secret=[key]
+  Extract: ck_subscriber_id, ck_tags, ck_sequences_active
+
+Store all platform IDs: hs_contact_id, ac_contact_id, klaviyo_profile_id, mailchimp_subscriber_id, ck_subscriber_id
+
+ZAP 1 · STEP 5 — Check for duplicate active enrolment (Google Sheets "Sequence Master Log"):
+- Google Sheets "Lookup Row" where Email = email AND Status = "Active" AND trigger_event matches the incoming trigger
+- If active enrolment found for same contact in a higher-priority sequence → stop (don't enrol same contact twice)
+- If active enrolment found for different sequence → flag concurrent_enrolment = true for Zap 3 to handle
+
+ZAP 1 · STEP 6 — Write initial record to Sequence Master Log:
+- Google Sheets "Create Row" in "Sequence Master Log":
+  Enrolment ID = "ENR-" + signal_id, Contact ID = hs_contact_id, Email = email, First Name = first_name, Last Name = last_name, Company = company, Job Title = job_title, Industry = industry, Company Size = company_size, Behaviour Trigger = trigger_event, Trigger Event Detail = event_detail, Status = "Scoring", AC Contact ID = ac_contact_id, Klaviyo Profile ID = klaviyo_profile_id, Mailchimp Subscriber ID = mailchimp_subscriber_id, HubSpot Contact ID = hs_contact_id, ConvertKit Subscriber ID = ck_subscriber_id
+- Post to Slack #marketing-ops: "Behaviour signal: [trigger_event] | [email] | [company] | [job_title] | Source: [source] | Scoring now..."
+
+===============================================================
+ZAP 2 — PROFILE ENRICHMENT & LEAD SCORING
+Trigger: Google Sheets "New Row" in "Sequence Master Log" where Status = "Scoring"
+===============================================================
+
+PURPOSE: Enrich the contact profile with firmographic data from HubSpot, classify the lead into a persona using the Persona Definitions rules, calculate a composite lead score using the weighted scoring rubric, update all five platforms with enriched data and the score, and update the master log to trigger Zap 3.
+
+ZAP 2 · STEP 1 — Load contact data from trigger row and HubSpot:
+From trigger row: enrolment_id, email, first_name, last_name, company, job_title, industry, company_size, trigger_event, event_detail, hs_contact_id, ac_contact_id, klaviyo_profile_id, mailchimp_subscriber_id, ck_subscriber_id
+
+- HubSpot "Get Contact" by hs_contact_id: retrieve all properties including any enrichment data from HubSpot's Insights (company revenue, number_of_employees, hs_lead_status, hubspot_owner_id, all custom properties)
+- Override company_size with HubSpot data if more accurate
+- Load engagement history: retrieve email open/click events from HubSpot or AC to inform recency scores
+
+ZAP 2 · STEP 2 — Classify persona (Code — JavaScript + Google Sheets):
+- Google Sheets "Get Many Rows" from "Persona Definitions"
+const title_lower = (job_title || "").toLowerCase();
+const size = parseInt(company_size) || 0;
+const ind_lower = (industry || "").toLowerCase();
+const persona_rules = JSON.parse(persona_rules_json);
+
+let matched_persona = null;
+for (const rule of persona_rules) {
+  if (rule.fields["Persona ID"] === "P-006") continue; // skip default until end
+  const title_keywords = (rule.fields["Title Keywords"] || "").toLowerCase().split(",").map(k => k.trim());
+  const title_match = title_keywords.some(k => title_lower.includes(k));
+  const size_range = rule.fields["Company Size Range"] || "Any";
+  let size_match = size_range === "Any";
+  if (!size_match) {
+    const [min, max] = size_range.split("-").map(Number);
+    size_match = size >= (min || 0) && size <= (max || 999999);
+  }
+  if (title_match && size_match) { matched_persona = rule; break; }
+}
+if (!matched_persona) matched_persona = persona_rules.find(r => r.fields["Persona ID"] === "P-006");
+
+const persona = matched_persona.fields["Persona Name"] || "General Lead";
+const content_angle = matched_persona.fields["Content Angle"] || "Value and ease of use";
+const cta_style = matched_persona.fields["CTA Style"] || "Get started";
+return { persona, content_angle, cta_style };
+
+ZAP 2 · STEP 3 — Calculate lead score (Code — JavaScript + Google Sheets):
+- Google Sheets "Get Many Rows" from "Lead Scoring Rubric"
+const factors = JSON.parse(scoring_rubric_json);
+const title_lower = (job_title || "").toLowerCase();
+const size = parseInt(company_size) || 0;
+const ind_lower = (industry || "").toLowerCase();
+const target_industries = ["saas","technology","software","fintech","ecommerce","marketing","professional services"];
+const days_since_last_activity = parseInt(days_since_activity || 999);
+let total_score = 0;
+const score_breakdown = [];
+
+factors.forEach(f => {
+  const condition = f.fields["Trigger Condition"] || "";
+  const points = parseInt(f.fields["Points"] || 0);
+  let passes = false;
+
+  if (condition.includes("company_size >= 500")) passes = size >= 500;
+  else if (condition.includes("company_size >= 50")) passes = size >= 50 && size < 500;
+  else if (condition.includes("company_size < 50")) passes = size > 0 && size < 50;
+  else if (condition.includes("target_industries")) passes = target_industries.some(t => ind_lower.includes(t));
+  else if (condition.includes("ceo,cto,cfo")) passes = ["ceo","cto","cfo","cmo","vp","chief"].some(t => title_lower.includes(t));
+  else if (condition.includes("director,manager")) passes = ["director","manager","head","lead"].some(t => title_lower.includes(t));
+  else if (condition.includes("/pricing")) passes = (event_detail || "").includes("pricing");
+  else if (condition.includes("/demo")) passes = (event_detail || "").includes("demo") || (event_detail || "").includes("contact");
+  else if (condition.includes("/case-study")) passes = (event_detail || "").includes("case-study") || (event_detail || "").includes("roi");
+  else if (condition.includes("email_opened")) passes = recent_email_opens > 0 && days_since_last_activity <= 7;
+  else if (condition.includes("link_clicked")) passes = recent_link_clicks > 0 && days_since_last_activity <= 7;
+  else if (condition.includes("trial_started")) passes = trigger_event === "trial_started" || trigger_event === "form_submission";
+  else if (condition.includes("tool_used")) passes = trigger_event === "tool_used";
+  else if (condition.includes("last_activity_days <= 7")) passes = days_since_last_activity <= 7;
+  else if (condition.includes("last_activity_days <= 30")) passes = days_since_last_activity <= 30 && days_since_last_activity > 7;
+
+  if (passes) {
+    total_score += points;
+    score_breakdown.push(f.fields["Factor Name"] + " +" + points);
+  }
+});
+
+total_score = Math.min(100, Math.max(0, total_score));
+let lead_grade = "Cold";
+if (total_score >= 75) lead_grade = "Hot";
+else if (total_score >= 50) lead_grade = "Warm";
+else if (total_score >= 25) lead_grade = "Lukewarm";
+
+// Determine lifecycle stage from score
+let lifecycle_stage = "lead";
+if (total_score >= 70) lifecycle_stage = "marketing_qualified_lead";
+if (total_score >= 85) lifecycle_stage = "sales_qualified_lead";
+
+return { total_score, lead_grade, score_breakdown: score_breakdown.join(" | "), lifecycle_stage };
+
+ZAP 2 · STEP 4 — Update all five platforms with enriched profile and score:
+- HubSpot "Update Contact": lead_score = total_score, persona (custom property) = persona, content_angle (custom property) = content_angle, lifecyclestage = lifecycle_stage
+- ActiveCampaign "Update Contact": custom fields: Lead Score = total_score, Persona = persona, Lifecycle Stage = lifecycle_stage
+- AC "Add Tag": "persona-[persona slug]", "score-[lead_grade.toLowerCase()]", "trigger-[trigger_event]"
+- Klaviyo HTTP PATCH to update profile: { "data": { "type": "profile", "id": "[klaviyo_profile_id]", "attributes": { "properties": { "lead_score": total_score, "persona": persona, "lifecycle_stage": lifecycle_stage, "content_angle": content_angle, "cta_style": cta_style, "trigger_event": trigger_event } } } }
+- Mailchimp HTTP PATCH to update merge fields: { "merge_fields": { "LSCORE": total_score, "PERSONA": persona, "LCSTAGE": lifecycle_stage }, "tags": [{ "name": "persona-[persona]", "status": "active" }] }
+- ConvertKit HTTP PUT to update subscriber custom fields (if ck_subscriber_id exists): https://api.convertkit.com/v4/subscribers/[ck_subscriber_id] Body: { "fields": { "lead_score": total_score, "persona": persona, "lifecycle_stage": lifecycle_stage } }
+
+ZAP 2 · STEP 5 — Update Sequence Master Log and trigger Zap 3:
+- Google Sheets "Update Row" (find by Enrolment ID):
+  Persona = persona, Lifecycle Stage = lifecycle_stage, Lead Score = total_score, Status = "Routing", Notes = score_breakdown
+- Post to Slack #marketing-ops: "Lead scored: [email] | [company] | Score: [total_score]/100 | Grade: [lead_grade] | Persona: [persona] | Stage: [lifecycle_stage] | Routing now..."
+- If lead_grade = "Hot" AND lifecycle_stage = "sales_qualified_lead": Slack DM to sales team Slack ID: "🔥 Hot SQL: [email] at [company] | Score: [total_score]/100 | Trigger: [trigger_event] | Routing to sales sequence."
+
+===============================================================
+ZAP 3 — SEQUENCE ROUTING ENGINE
+Trigger: Google Sheets "Row Updated" in "Sequence Master Log" where Status changes to "Routing"
+===============================================================
+
+PURPOSE: Match every scored contact against the Sequence Routing Rules using their trigger event, persona, lifecycle stage, and score, select the highest-priority matching rule, enrol the contact in the correct sequence on the correct platform, update all other platforms with the active sequence tag, update the suppression list to prevent parallel conflicting enrolments, and set the status to "Active".
+
+ZAP 3 · STEP 1 — Load full contact profile from trigger row:
+From trigger row: enrolment_id, email, first_name, last_name, persona, lifecycle_stage, lead_score, trigger_event, event_detail, content_angle, cta_style, ac_contact_id, klaviyo_profile_id, mailchimp_subscriber_id, hs_contact_id, ck_subscriber_id, company, job_title
+- Google Sheets "Get Many Rows" from "Sequence Routing Rules" — all active rows, ordered by Priority ASC
+
+ZAP 3 · STEP 2 — Match routing rule (Code — JavaScript):
+const rules = JSON.parse(routing_rules_json).sort((a,b) => parseInt(a.fields["Priority"]||99) - parseInt(b.fields["Priority"]||99));
+const score = parseInt(lead_score) || 0;
+
+let matched_rule = null;
+for (const rule of rules) {
+  const trigger_match = rule.fields["Trigger Event"] === trigger_event || rule.fields["Trigger Event"] === "Any";
+  const persona_match = rule.fields["Persona"] === persona || rule.fields["Persona"] === "Any";
+  const stage_match = rule.fields["Lifecycle Stage"] === lifecycle_stage || rule.fields["Lifecycle Stage"] === "any";
+  const score_min = parseInt(rule.fields["Score Min"] || 0);
+  const score_max = parseInt(rule.fields["Score Max"] || 100);
+  const score_match = score >= score_min && score <= score_max;
+  if (trigger_match && persona_match && stage_match && score_match) {
+    matched_rule = rule; break;
+  }
+}
+if (!matched_rule) {
+  // Fallback: match by trigger only
+  matched_rule = rules.find(r => r.fields["Trigger Event"] === trigger_event) || rules[rules.length - 1];
+}
+
+const sequence_id = matched_rule.fields["Sequence ID"];
+const sequence_name = matched_rule.fields["Sequence Name"];
+const platform = matched_rule.fields["Platform"];
+const ac_automation_id = matched_rule.fields["AC Automation ID"] || "";
+const klaviyo_flow_id = matched_rule.fields["Klaviyo Flow ID"] || "";
+const klaviyo_list_id = matched_rule.fields["Klaviyo List ID"] || "";
+const mailchimp_journey_id = matched_rule.fields["Mailchimp Journey ID"] || "";
+const mailchimp_audience_id = matched_rule.fields["Mailchimp Audience ID"] || "";
+const hs_workflow_id = matched_rule.fields["HubSpot Workflow ID"] || "";
+const ck_sequence_id = matched_rule.fields["ConvertKit Sequence ID"] || "";
+const ck_tag = matched_rule.fields["ConvertKit Tag"] || "";
+const rep_required = matched_rule.fields["Rep Assignment Required"] === "Y";
+const rep_threshold = parseInt(matched_rule.fields["Rep Score Threshold"] || 999);
+const goal_event = matched_rule.fields["Goal Event"] || "";
+
+return { sequence_id, sequence_name, platform, ac_automation_id, klaviyo_flow_id, klaviyo_list_id, mailchimp_journey_id, mailchimp_audience_id, hs_workflow_id, ck_sequence_id, ck_tag, rep_required, rep_threshold, goal_event };
+
+ZAP 3 · STEP 3 — Enrol contact in the matched sequence on the primary platform (Zapier Paths):
+
+Path A — platform = "ActiveCampaign":
+  - AC "Add to Automation" using ac_automation_id and ac_contact_id
+  - AC "Add Tag": "seq-[sequence_id]", "sequence-active"
+  - If goal_event = "demo_booked": AC "Create Deal" for this contact in the pipeline stage "Sequence Nurture"
+
+Path B — platform = "Klaviyo":
+  - Klaviyo HTTP POST to add profile to list (list triggers the flow):
+    https://a.klaviyo.com/api/lists/[klaviyo_list_id]/relationships/profiles/
+    Authorization: Klaviyo-API-Key [private_key]
+    Body: { "data": [{ "type": "profile", "id": "[klaviyo_profile_id]" }] }
+  - Update Klaviyo profile properties: sequence_id = sequence_id, sequence_name = sequence_name, sequence_enrolled_at = today ISO, persona = persona, content_angle = content_angle
+
+Path C — platform = "Mailchimp":
+  - Mailchimp HTTP PUT to update subscriber merge fields and add to journey:
+    PUT to https://[server].api.mailchimp.com/3.0/lists/[mailchimp_audience_id]/members/[md5_of_email]
+    Body: { "status": "subscribed", "merge_fields": { "SEQID": sequence_id, "PERSONA": persona, "CONTENTANG": content_angle }, "tags": [{ "name": "seq-[sequence_id]", "status": "active" }] }
+  - Mailchimp "Add to Customer Journey" (mailchimp_journey_id): enrol subscriber
+  - Note: Mailchimp Customer Journey enrolment requires the subscriber to be in the Audience; the tag addition above should trigger the Journey if configured with a tag-based entry point
+
+Path D — platform = "HubSpot":
+  - HubSpot HTTP POST to enrol contact in workflow:
+    https://api.hubapi.com/automation/v2/workflows/[hs_workflow_id]/enrollments/contacts
+    Body: { "email": "[email]" }
+  - HubSpot "Update Contact": sequence_id (custom property) = sequence_id, sequence_enrolled (custom) = today ISO
+  - HubSpot "Create Engagement Note": "Enrolled in sequence [sequence_name] ([sequence_id]) on [today]. Trigger: [trigger_event]. Score: [lead_score]. Persona: [persona]."
+
+Path E — platform = "ConvertKit":
+  - ConvertKit HTTP POST to add tag (triggers sequence if CK sequence is tag-triggered):
+    https://api.convertkit.com/v4/tags/[ck_tag_id]/subscribers
+    Body: { "api_secret": "[ck_api_secret]", "email": "[email]", "first_name": "[first_name]" }
+  - If ck_sequence_id: ConvertKit HTTP POST to add to sequence:
+    https://api.convertkit.com/v4/sequences/[ck_sequence_id]/subscribers
+    Body: { "api_secret": "[ck_api_secret]", "email": "[email]", "first_name": "[first_name]" }
+
+ZAP 3 · STEP 4 — Add active sequence tag on ALL other platforms (cross-platform sync):
+Regardless of which platform hosts the sequence, tag all platforms so no other sequence accidentally triggers:
+- AC: "Add Tag" "in-sequence-[sequence_id]" if platform != "ActiveCampaign"
+- Klaviyo: update profile property sequence_lock = sequence_id if platform != "Klaviyo"
+- Mailchimp: add tag "in-sequence" if platform != "Mailchimp"
+- ConvertKit: add tag "in-sequence" if platform != "ConvertKit"
+
+ZAP 3 · STEP 5 — Assign rep for high-score leads (if rep_required = true AND lead_score >= rep_threshold):
+- Google Sheets "Lookup Row" in a "Rep Directory" tab by department/persona → find assigned_rep_email, assigned_rep_slack_id
+- If rep found: Slack DM to assigned_rep_slack_id: "High-score lead entered sequence: *[first_name] [last_name]* at [company] ([email]) | Score: [lead_score]/100 | Persona: [persona] | Sequence: [sequence_name] | Trigger: [trigger_event]. Consider a personal 1:1 outreach alongside the automated sequence."
+- Gmail "Send Email" from rep's connected Gmail (if configured):
+  Subject: "Saw you exploring [your product], [first_name]"
+  Body: personal intro email tailored to persona and trigger event — brief, non-sales, genuine
+
+ZAP 3 · STEP 6 — Update Sequence Master Log and Suppression List:
+- Google Sheets "Update Row" (find by Enrolment ID):
+  Sequence ID = sequence_id, Sequence Name = sequence_name, Platform = platform, Enrolment Date = today ISO, Current Step = "1", Status = "Active"
+- Google Sheets "Create Row" in "Suppression List":
+  Email = email, Suppression Type = "Active Sequence", Sequence ID = sequence_id, Added At = today ISO, Expires At = today + sequence_length_days (ISO)
+- Post to Slack #marketing-ops: "Enrolled: [email] | [sequence_name] on [platform] | Score: [lead_score] | Persona: [persona] | Goal: [goal_event]"
+
+===============================================================
+ZAP 4 — ENGAGEMENT GATE & BRANCH LOGIC
+Trigger: Schedule — every weekday at 9:00 AM; scans all active enrolments for engagement signals
+AND: Real-time trigger from Klaviyo "Profile Added to List" (conversion list) or AC "Contact Tag Added" (goal tag)
+===============================================================
+
+PURPOSE: Monitor every active sequence enrolment for engagement signals — email opens, link clicks, replies, and goal events — advance contacts who engage, flag contacts who disengage for branch escalation, detect goal conversions and immediately close the sequence with a suppression entry, and handle unsubscribe events by removing contacts from all platforms.
+
+ZAP 4 · STEP 1 — Scan all active enrolments and check engagement (Schedule trigger):
+- Google Sheets "Get Many Rows" from "Sequence Master Log" where Status = "Active"
+- For each active enrolment, calculate days_since_enrolment and days_since_last_engagement
+- Load engagement history from "Engagement Tracker" for each enrolment
+
+ZAP 4 · STEP 2 — Classify engagement state per contact (Code — JavaScript):
+const enrolments = JSON.parse(active_enrolments_json);
+const engagement_log = JSON.parse(engagement_log_json);
+const today = new Date();
+const to_advance = [];
+const to_flag_disengaged = [];
+const to_close_converted = [];
+
+enrolments.forEach(enr => {
+  const eid = enr.fields["Enrolment ID"];
+  const enrolment_date = new Date(enr.fields["Enrolment Date"]);
+  const days_enrolled = Math.floor((today - enrolment_date) / 86400000);
+  const last_engagement_str = enr.fields["Last Engagement"];
+  const last_engagement = last_engagement_str ? new Date(last_engagement_str) : enrolment_date;
+  const days_since_engagement = Math.floor((today - last_engagement) / 86400000);
+  const sequence_length = parseInt(enr.fields["Sequence Length"] || 30);
+  const emails_sent = parseInt(enr.fields["Emails Sent"] || 0);
+  const emails_opened = parseInt(enr.fields["Emails Opened"] || 0);
+  const links_clicked = parseInt(enr.fields["Links Clicked"] || 0);
+  const conversion_event = enr.fields["Conversion Event"];
+
+  // Converted: goal event already set
+  if (conversion_event) { to_close_converted.push(enr); return; }
+
+  // Disengaged: no opens after 3+ emails and 14+ days
+  if (emails_sent >= 3 && emails_opened === 0 && days_since_engagement >= 14) {
+    to_flag_disengaged.push({ ...enr, days_since_engagement });
+    return;
+  }
+
+  // Sequence complete: all emails delivered
+  if (days_enrolled >= sequence_length) {
+    to_close_converted.push({ ...enr, completion_type: "Sequence Complete" });
+    return;
+  }
+
+  // Engaged: opened or clicked — advance/continue
+  if (emails_opened > 0 || links_clicked > 0) {
+    to_advance.push(enr);
+  }
+});
+
+return {
+  to_advance_json: JSON.stringify(to_advance),
+  to_flag_disengaged_json: JSON.stringify(to_flag_disengaged),
+  to_close_converted_json: JSON.stringify(to_close_converted),
+  advance_count: to_advance.length,
+  disengaged_count: to_flag_disengaged.length,
+  closing_count: to_close_converted.length
+};
+
+ZAP 4 · STEP 3 — Handle disengaged contacts (Zapier Looping / n8n SplitInBatches):
+For each contact in to_flag_disengaged:
+  - Determine if contact should be re-routed to a re-engagement sequence:
+    If lead_score >= 40: move to a "Warm Re-engagement" path — add AC tag "re-engagement-warm", enrol in re-engagement automation
+    If lead_score < 40: mark as "Disengaged" — pause sequence, reduce email frequency
+  - Remove from current sequence on the platform:
+    AC: "Remove from Automation" using ac_automation_id
+    Klaviyo: remove from list (stops Klaviyo flow)
+    Mailchimp: remove "seq-[sequence_id]" tag
+    ConvertKit: remove from sequence via: DELETE https://api.convertkit.com/v4/sequences/[ck_sequence_id]/subscribers/[ck_subscriber_id]
+  - Google Sheets "Update Row" in Sequence Master Log: Status = "Disengaged", Notes = "Disengaged after [emails_sent] emails — no opens in [days_since_engagement] days"
+  - Google Sheets "Update Row" in Suppression List: Suppression Type = "Disengaged", Expires At = today + 60 days (re-evaluate in 60 days)
+  - Post to Slack #marketing-ops: "Disengaged: [email] | [sequence_name] | [emails_sent] emails sent, 0 opens | Score: [lead_score] | [lead_score >= 40 ? 'Routing to re-engagement' : 'Pausing sequence']"
+
+ZAP 4 · STEP 4 — Handle goal conversions and sequence completions (Zapier Looping):
+For each contact in to_close_converted:
+  - Remove from ALL active sequences on all five platforms:
+    AC: "Remove from Automation", remove all "seq-" tags, add "converted" tag
+    Klaviyo: remove from all sequence lists, update profile: sequence_active = false, converted = true
+    Mailchimp: update subscriber, remove sequence tags, add "converted" tag
+    HubSpot: "Update Contact" lifecyclestage = "customer" (if purchase) or "opportunity" (if demo booked)
+    ConvertKit: remove from sequence, add "converted" tag
+  - Update Suppression List: Email = email, Type = "Converted", Expires At = today + 90 days
+  - Google Sheets "Update Row" in Sequence Master Log: Status = "Converted", Conversion Date = today ISO
+  - HubSpot: "Update Contact" lifecyclestage based on conversion_event; "Create Deal" or "Update Deal" stage to Closed Won if purchase
+  - Post to Slack #marketing-ops: "🎉 [completion_type === 'Sequence Complete' ? 'Sequence completed' : 'CONVERTED']: [email] | [sequence_name] | Trigger was: [conversion_event || 'Sequence complete'] | Score: [lead_score]"
+  - If conversion_event includes "purchase" or "customer": Slack DM to assigned_rep_slack_id: "[first_name] at [company] converted! [conversion_event]. HubSpot updated to Customer."
+
+ZAP 4 · STEP 5 — Real-time unsubscribe handler (separate trigger: Mailchimp "Unsubscribe" or AC "Contact Unsubscribed"):
+When an unsubscribe is detected:
+  - IMMEDIATELY remove contact from all five platforms:
+    AC: "Update Contact" status = "Unsubscribed"
+    Klaviyo: HTTP POST to suppress profile
+    Mailchimp: already unsubscribed — the trigger source
+    HubSpot: "Update Contact" email_optout = true
+    ConvertKit: HTTP DELETE to unsubscribe
+  - Google Sheets "Create Row" in Suppression List: Type = "Unsubscribed", Expires At = "" (permanent — never expires)
+  - Google Sheets "Update Row" in Sequence Master Log: Status = "Suppressed", Suppression Reason = "Unsubscribed"
+  - Post to Slack #marketing-ops: "Unsubscribed: [email] | Removed from all 5 platforms | Added to permanent suppression list."
+
+===============================================================
+ZAP 5 — WEEKLY SEQUENCE HEALTH DIGEST
+Trigger: Schedule — every Monday at 7:00 AM
+===============================================================
+
+PURPOSE: Read the full Sequence Master Log state, calculate sequence-level performance metrics (open rates, click rates, conversion rates, disengagement rates), identify the best and worst performing sequences, surface contacts who need manual follow-up, update the Weekly Digest Summary, and deliver a structured briefing to the marketing team.
+
+ZAP 5 · STEP 1 — Load all sequence data from Google Sheets:
+- Google Sheets "Get Many Rows" from "Sequence Master Log" — all rows
+- Google Sheets "Get Many Rows" from "Engagement Tracker" where Timestamp >= 7 days ago
+
+ZAP 5 · STEP 2 — Calculate sequence health metrics (Code — JavaScript):
+const log = JSON.parse(sequence_log_json);
+const engagement = JSON.parse(engagement_log_json);
+const today = new Date();
+const sevenDaysAgo = new Date(today - 7 * 86400000);
+
+// Active enrolments
+const active = log.filter(r => r.fields["Status"] === "Active");
+const new_this_week = log.filter(r => new Date(r.fields["Enrolment Date"]) >= sevenDaysAgo);
+const converted_this_week = log.filter(r => r.fields["Status"] === "Converted" && r.fields["Conversion Date"] && new Date(r.fields["Conversion Date"]) >= sevenDaysAgo);
+const disengaged_this_week = log.filter(r => r.fields["Status"] === "Disengaged" && new Date(r.fields["Last Updated"] || r.fields["Enrolment Date"]) >= sevenDaysAgo);
+const completed_this_week = log.filter(r => r.fields["Status"] === "Completed" && new Date(r.fields["Conversion Date"] || "") >= sevenDaysAgo);
+
+// Avg open rate from engagement tracker
+const open_events = engagement.filter(e => e.fields["Event Type"] === "Opened");
+const send_events = engagement.filter(e => e.fields["Event Type"] === "Sent");
+const click_events = engagement.filter(e => e.fields["Event Type"] === "Clicked");
+const avg_open_rate = send_events.length > 0 ? Math.round(open_events.length / send_events.length * 100) : 0;
+const avg_click_rate = send_events.length > 0 ? Math.round(click_events.length / send_events.length * 100 * 10) / 10 : 0;
+
+// By sequence
+const by_sequence = {};
+log.forEach(r => {
+  const sname = r.fields["Sequence Name"] || "Unknown";
+  if (!by_sequence[sname]) by_sequence[sname] = { active: 0, converted: 0, disengaged: 0, total: 0 };
+  by_sequence[sname].total++;
+  if (r.fields["Status"] === "Active") by_sequence[sname].active++;
+  if (r.fields["Status"] === "Converted") by_sequence[sname].converted++;
+  if (r.fields["Status"] === "Disengaged") by_sequence[sname].disengaged++;
+});
+
+const sequence_performance = Object.entries(by_sequence)
+  .map(([name, d]) => ({ name, ...d, conv_rate: d.total > 0 ? Math.round(d.converted/d.total*100) : 0 }))
+  .sort((a,b) => b.conv_rate - a.conv_rate);
+const best = sequence_performance[0];
+const worst = sequence_performance[sequence_performance.length - 1];
+
+// Avg lead score at entry
+const avg_score = new_this_week.length > 0
+  ? Math.round(new_this_week.reduce((s,r) => s + parseInt(r.fields["Lead Score"]||0), 0) / new_this_week.length)
+  : 0;
+
+// Persona breakdown of active
+const by_persona = {};
+active.forEach(r => { const p=r.fields["Persona"]||"Unknown"; by_persona[p]=(by_persona[p]||0)+1; });
+
+return {
+  active_count: active.length,
+  new_this_week: new_this_week.length,
+  converted_this_week: converted_this_week.length,
+  disengaged_this_week: disengaged_this_week.length,
+  completed_this_week: completed_this_week.length,
+  avg_open_rate, avg_click_rate, avg_score,
+  best_sequence: best?.name + " (" + best?.conv_rate + "% conv.)",
+  worst_sequence: worst?.name + " (" + worst?.conv_rate + "% conv.)",
+  persona_breakdown: Object.entries(by_persona).map(([k,v])=>k+": "+v).join(" | "),
+  sequence_breakdown: sequence_performance.slice(0,5).map(s=>s.name+": "+s.active+" active, "+s.conv_rate+"% conv").join("\n  ")
+};
+
+ZAP 5 · STEP 3 — Update Weekly Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Weekly Digest Summary": Week Of = today, all metrics
+
+ZAP 5 · STEP 4 — Post digest to Slack #marketing-ops:
+- Post:
+  "*Email Sequence Weekly Digest — Week of [today formatted]*
+  ─────────────────────────────
+  Active enrolments: [active_count] | New this week: [new_this_week]
+  Conversions: [converted_this_week] | Disengaged: [disengaged_this_week] | Completed: [completed_this_week]
+  ─────────────────────────────
+  Avg open rate: [avg_open_rate]% | Avg click rate: [avg_click_rate]%
+  Avg lead score at entry: [avg_score]/100
+  ─────────────────────────────
+  *Sequence performance:*
+  [sequence_breakdown]
+  ─────────────────────────────
+  🏆 Best: [best_sequence]
+  📉 Needs review: [worst_sequence]
+  Persona mix: [persona_breakdown]"
+
+ZAP 5 · STEP 5 — Send Gmail digest to marketing team:
+- Gmail "Send Email" to marketing_team_email (constant):
+  Subject: "Weekly Email Sequence Report — [converted_this_week] conversions — [avg_open_rate]% open rate"
+  Body: full digest with all metrics + link to Sequence Master Log
+  Apply Gmail label: "Sequence Reports / Weekly"
+
+ZAP 5 · STEP 6 — Surface high-score contacts who haven't been contacted in 7+ days:
+- Google Sheets "Get Many Rows" from Sequence Master Log where Status = "Active" AND Last Engagement <= 7 days ago AND Lead Score >= 65
+- For each: Slack DM to their assigned rep (if any): "[first_name] at [company] (score [lead_score]) is in [sequence_name] and hasn't engaged in [days_since_engagement] days. Consider a personal reach-out."
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every ActiveCampaign API call, check for error field in JSON response; if present → log to Sequence Master Log Notes and Slack #sequence-alerts: "AC API error for [email]: [error message]"; continue to next platform without stopping
+- After every Klaviyo API call, check HTTP status; if 429 (rate limit) → Zapier Delay 2 seconds and retry once; if 400 → log full error body to master log Notes; if 404 (profile not found) → create profile first then retry
+- After every Mailchimp API call, check status code; if 400 with title "Member Exists" → skip creation (member already exists — proceed with update); if 403 with title "Compliance State" → contact is in a compliance state → add to Suppression List as "Unsubscribed" and stop processing for this contact
+- After every HubSpot API call, check for status = "error"; if 429 (10 requests/second limit) → wait 100ms and retry; if 404 → create the contact before retrying the update
+- After every ConvertKit API call, check for error key in response; if subscriber not found → create subscriber first; if api_secret invalid → Slack alert to #sequence-alerts
+- Suppression checks in Zap 1 Step 3 are the most critical safeguard — sending sequence emails to unsubscribed contacts violates CAN-SPAM and GDPR. Always confirm the suppression check ran and returned no match before any sequence enrolment proceeds
+- Cross-platform sync in Zap 3 Step 4 (locking all non-primary platforms with an "in-sequence" tag) must run for every enrolment — if it fails, contacts may accidentally enter conflicting sequences on multiple platforms simultaneously
+- Unsubscribe handling in Zap 4 Step 5 must run within seconds of the unsubscribe event — build this as a separate, high-priority Zap with its own trigger rather than relying on the scheduled scan. Delay in honouring unsubscribes is a compliance risk
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the marketing ops owner's email address
+- For Zap 5 (weekly digest): add a startup Filter confirming the Sequence Master Log has at least one row with Status = "Active"; if empty → post brief "No active sequences this week" to #marketing-ops and stop gracefully
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Social Posting
+
+Zapier Prompt
+Build a social posting automation called "Social Posting" that captures new content pieces the moment they are added to a Google Sheets content calendar, automatically formats each piece for every platform's character limits, tone guidelines, and media requirements, determines the optimal posting schedule using configurable time-slot windows per platform and audience timezone, publishes simultaneously to Buffer, Hootsuite, Later, Twitter/X, and LinkedIn — routing each post to the correct platform based on content type and audience — monitors post performance daily, scores every post on an engagement index, surfaces top-performing posts for recycling, automatically reposts evergreen content at configured intervals with freshened copy, and delivers a weekly content performance digest to the marketing team — maintaining a consistent social presence at a fraction of the manual cost.
+
+ZAPIER APPS TO USE:
+- Buffer (create update/post, get profile, get pending updates — via Buffer API v1 HTTP calls; note Buffer's native Zapier integration for "Create Update")
+- Hootsuite (schedule message, get analytics — via Hootsuite API v1 HTTP calls with OAuth)
+- Later (create media, schedule post — via Later API v2 HTTP calls; Later is optimised for Instagram/visual platforms)
+- Twitter / X (create tweet, get tweet metrics — via Twitter API v2 HTTP calls with OAuth 2.0)
+- LinkedIn (create post/share, get post analytics — via LinkedIn API v2 HTTP calls with OAuth 2.0)
+- Google Sheets (content master log, content calendar, platform config, posting schedule slots, performance snapshot log, recycle queue, weekly digest summary, dedup tracker)
+- Slack (post to #social-ops, post to #content-alerts, DM to content manager)
+- Gmail (send weekly digest, send performance alert)
+- Google Drive (source for media files linked in the content calendar)
+
+BUILD AS FIVE SEPARATE ZAPS. Google Sheets is the coordination layer, content source, scheduling config, and performance warehouse. All five publishing platforms are orchestrated from the same content record.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Social Posting Engine" with the following tabs:
+
+1. "Content Calendar" — one row per content piece, the primary content input source
+   Columns: Content ID | Content Title | Content Type (Article/Tip/Quote/Product/Event/Behind-the-Scenes/Thread/Carousel/Video/Poll) | Body Copy (master copy — full text, pre-formatting) | Short Copy (under 180 chars — for platforms with limits) | Hashtags | CTA Text | CTA URL | Media URL (Google Drive link or external URL) | Media Type (Image/Video/GIF/None) | Target Platforms (comma-separated: Buffer/Hootsuite/Later/Twitter/LinkedIn/All) | Target Audience | Tone (Professional/Casual/Educational/Promotional/Inspirational) | Scheduled Date | Scheduled Time (local timezone) | Timezone | Campaign Tag | Status (Draft/Queued/Scheduled/Published/Failed/Paused) | Notes
+
+2. "Content Master Log" — append-only record of every posting action
+   Columns: Post ID | Content ID | Content Title | Content Type | Platform | Platform Post ID | Formatted Copy | Hashtags Used | Media Attached (Y/N) | Scheduled At | Published At | Status (Scheduled/Published/Failed/Cancelled) | Buffer Update ID | Hootsuite Message ID | Later Post ID | Twitter Post ID | LinkedIn Post URN | Engagement Score | Likes | Comments | Shares | Impressions | Clicks | Performance Tier (Top/Good/Average/Low) | Recycled From (Content ID if recycled) | Recycle Count | Last Performance Pull | Notes
+
+3. "Platform Config" — defines platform-specific formatting and scheduling rules
+   Columns: Platform | Max Characters | Max Hashtags | Image Aspect Ratio | Video Max Duration (secs) | Optimal Post Times (comma-separated HH:MM) | Posting Frequency Per Day | Audience Timezone | Tone Override | Hashtag Placement (Inline/End/First Comment) | Link In Bio (Y/N) | Native Video (Y/N) | Active (Y/N) | Notes
+   Pre-populate:
+   "Twitter | 280 | 5 | 16:9 | 140 | 09:00,12:00,17:00,20:00 | 4 | America/New_York | Casual | End | N | Y | Y | Short punchy tweets, threads for long content"
+   "LinkedIn | 3000 | 10 | 1:1 | 600 | 08:00,12:00,17:30 | 2 | America/New_York | Professional | End | N | Y | Y | Professional insights, longer-form content"
+   "Buffer | 2000 | 10 | 4:5 | 300 | 09:00,13:00,18:00 | 3 | America/New_York | Casual | End | N | Y | Y | Multi-platform via Buffer"
+   "Hootsuite | 2200 | 10 | 16:9 | 600 | 09:30,13:30,18:30 | 3 | America/New_York | Professional | End | N | Y | Y | Multi-platform via Hootsuite"
+   "Later | 2200 | 30 | 1:1 | 60 | 11:00,15:00,19:00 | 3 | America/New_York | Casual | First Comment | Y | N | Y | Visual platforms — Instagram, TikTok focus"
+
+4. "Posting Schedule Slots" — available time slots per platform per day of week
+   Columns: Platform | Day of Week | Slot 1 | Slot 2 | Slot 3 | Slot 4 | Max Posts Today | Notes
+
+5. "Performance Snapshot Log" — append-only daily performance pulls
+   Columns: Snapshot ID | Post ID | Content ID | Platform | Snapshot Date | Likes | Comments | Shares | Impressions | Reach | Clicks | Engagement Rate % | Engagement Score | Notes
+
+6. "Recycle Queue" — top-performing posts eligible for recycling
+   Columns: Recycle ID | Original Content ID | Original Post ID | Platform | Original Publish Date | Performance Tier | Engagement Score | Recycle Interval Days | Next Recycle Date | Recycle Count | Freshened Copy | Status (Queued/Scheduled/Published/Paused) | Notes
+
+7. "Dedup Tracker" — prevents double-publishing same content to same platform
+   Columns: Content ID | Platform | Scheduled At | Post ID | Status | Notes
+
+8. "Weekly Digest Summary" — updated by Zap 5 each Monday
+   Columns: Week Of | Total Posts Published | By Platform | Total Impressions | Total Engagements | Avg Engagement Rate | Top Post | Top Platform | Recycled Posts | New vs Recycled Ratio | Notes
+
+===============================================================
+ZAP 1 — CONTENT INTAKE & VALIDATION
+Trigger: Google Sheets "New or Updated Row" in "Content Calendar" where Status changes to "Queued"
+===============================================================
+
+PURPOSE: Detect every new content piece queued in the content calendar, validate required fields and media availability, resolve the target platform list, check for duplicates, and write the initial Content Master Log records (one per platform) — triggering Zap 2 for formatting.
+
+ZAP 1 · STEP 1 — Load content row from trigger:
+From trigger: content_id, content_title, content_type, body_copy, short_copy, hashtags, cta_text, cta_url, media_url, media_type, target_platforms, target_audience, tone, scheduled_date, scheduled_time, timezone, campaign_tag
+- Zapier Filter: if Status != "Queued" → stop (prevent re-processing already published content)
+
+ZAP 1 · STEP 2 — Validate required fields (Code — JavaScript):
+const errors = [];
+if (!body_copy && !short_copy) errors.push("Missing copy — both body and short copy are empty");
+if (!scheduled_date) errors.push("Missing scheduled date");
+if (!target_platforms) errors.push("No target platforms specified");
+const has_cta = !!(cta_url);
+const has_media = !!(media_url && media_url.trim());
+const platforms = (target_platforms === "All"
+  ? ["Buffer","Hootsuite","Later","Twitter","LinkedIn"]
+  : (target_platforms || "").split(",").map(p => p.trim()).filter(Boolean));
+const is_valid = errors.length === 0;
+return { errors: errors.join(" | "), is_valid, has_cta, has_media, platforms_array: JSON.stringify(platforms), platform_count: platforms.length };
+- Zapier Filter: if !is_valid → Google Sheets "Update Row" Content Calendar: Status = "Failed — Validation Error", Notes = errors → Slack post to #content-alerts: "Content validation failed: [content_title] | Errors: [errors]" → stop Zap
+
+ZAP 1 · STEP 3 — Deduplication check (Google Sheets "Dedup Tracker"):
+For each platform in platforms_array:
+  - Google Sheets "Lookup Row" in "Dedup Tracker" where Content ID = content_id AND Platform = platform AND Status NOT IN ("Cancelled","Failed")
+  - If match found → skip this platform (already queued or published)
+  - Build: platforms_to_process = platforms_array minus any already-queued platforms
+
+ZAP 1 · STEP 4 — Load platform configs for all target platforms:
+- Google Sheets "Get Many Rows" from "Platform Config" where Active = "Y"
+- Filter to only platforms in platforms_to_process
+- Build platform_configs_json: object keyed by platform name
+
+ZAP 1 · STEP 5 — Write Content Master Log entries and Dedup Tracker (one entry per platform):
+For each platform in platforms_to_process (Zapier Looping):
+  - Generate: post_id = "POST-" + content_id + "-" + platform.slice(0,3).toUpperCase() + "-" + Date.now().toString().slice(-6)
+  - Google Sheets "Create Row" in "Content Master Log":
+    Post ID = post_id, Content ID = content_id, Content Title = content_title, Content Type = content_type, Platform = platform, Status = "Pending Format", Scheduled At = scheduled_date + "T" + scheduled_time, Campaign Tag = campaign_tag
+  - Google Sheets "Create Row" in "Dedup Tracker":
+    Content ID = content_id, Platform = platform, Scheduled At = scheduled_date, Status = "Processing"
+
+ZAP 1 · STEP 6 — Update Content Calendar and notify:
+- Google Sheets "Update Row" Content Calendar: Status = "Scheduled" (will be updated to Published on confirmation)
+- Post to Slack #social-ops: "Content queued: *[content_title]* | Type: [content_type] | Platforms: [target_platforms] | Scheduled: [scheduled_date] [scheduled_time] | Campaign: [campaign_tag]"
+
+===============================================================
+ZAP 2 — PLATFORM-SPECIFIC CONTENT FORMATTING
+Trigger: Google Sheets "New Row" in "Content Master Log" where Status = "Pending Format"
+===============================================================
+
+PURPOSE: For each platform-specific content record, apply precise formatting rules — trimming copy to character limits, selecting optimal hashtags, building platform-native copy variations, adapting tone, and assembling the final post payload — then update the master log to trigger Zap 3.
+
+ZAP 2 · STEP 1 — Load content record and platform config:
+From trigger row: post_id, content_id, platform, content_type, content_title
+- Google Sheets "Lookup Row" in "Content Calendar" where Content ID = content_id → retrieve all content fields
+- Google Sheets "Lookup Row" in "Platform Config" where Platform = platform → retrieve max_chars, max_hashtags, tone_override, hashtag_placement, link_in_bio
+
+ZAP 2 · STEP 2 — Format copy for the specific platform (Code — JavaScript):
+const max_chars = parseInt(max_characters) || 280;
+const max_tags = parseInt(max_hashtags) || 5;
+const hashtag_placement = platform_hashtag_placement || "End";
+const platform_tone = platform_tone_override || content_tone || "Casual";
+const cta_url_clean = cta_url?.trim() || "";
+const link_in_bio = platform_link_in_bio === "Y";
+
+// Start with body copy; fall back to short copy
+let base_copy = (body_copy || short_copy || "").trim();
+let hashtag_string = "";
+
+// Select and limit hashtags
+const all_hashtags = (hashtags || "").split(/[\s,]+/).filter(h => h.startsWith("#") || h.length > 0)
+  .map(h => h.startsWith("#") ? h : "#" + h)
+  .slice(0, max_tags);
+hashtag_string = all_hashtags.join(" ");
+
+// Build CTA fragment
+let cta_fragment = "";
+if (cta_url_clean && !link_in_bio) {
+  cta_fragment = cta_text ? "\n\n" + cta_text + ": " + cta_url_clean : "\n\n" + cta_url_clean;
+}
+if (link_in_bio) {
+  cta_fragment = cta_text ? "\n\n" + cta_text + " (link in bio)" : "\n\n(link in bio)";
+}
+
+// Assemble post with correct hashtag placement
+let formatted_copy = "";
+if (hashtag_placement === "End") {
+  formatted_copy = base_copy + cta_fragment + (hashtag_string ? "\n\n" + hashtag_string : "");
+} else if (hashtag_placement === "Inline") {
+  formatted_copy = base_copy + cta_fragment; // hashtags assumed inline in body copy
+} else if (hashtag_placement === "First Comment") {
+  formatted_copy = base_copy + cta_fragment; // hashtags go in first comment — store separately
+}
+
+// Trim to character limit (reserve space for CTA URL if included in copy)
+const url_length = cta_url_clean && !link_in_bio ? cta_url_clean.length + 4 : 0; // +4 for "\n\n: "
+const available_chars = max_chars - hashtag_string.length - 2 - url_length; // -2 for "\n\n"
+
+// Platform-specific adaptations
+if (platform === "Twitter") {
+  // Twitter threads: if body > 280, split into thread parts
+  if (base_copy.length > 250) {
+    const sentences = base_copy.split(/(?<=[.!?])\s+/);
+    const thread_parts = [];
+    let current_part = "";
+    sentences.forEach(s => {
+      if ((current_part + " " + s).trim().length <= 250) {
+        current_part = (current_part + " " + s).trim();
+      } else {
+        if (current_part) thread_parts.push(current_part);
+        current_part = s;
+      }
+    });
+    if (current_part) thread_parts.push(current_part);
+    formatted_copy = thread_parts[0] + (thread_parts.length > 1 ? "\n\n🧵 Thread (1/" + thread_parts.length + ")" : "") + cta_fragment + (hashtag_string ? "\n\n" + hashtag_string : "");
+    return { formatted_copy, is_thread: true, thread_parts: JSON.stringify(thread_parts), thread_count: thread_parts.length, hashtag_first_comment: "" };
+  }
+} else if (platform === "LinkedIn") {
+  // LinkedIn: professional hook on first line, line breaks matter
+  if (base_copy.length > 150) {
+    const hook = base_copy.substring(0, base_copy.indexOf(".") + 1 || 120);
+    formatted_copy = hook + "\n\n" + base_copy.substring(hook.length).trim() + cta_fragment + "\n\n" + hashtag_string;
+  }
+}
+
+// Final length check and truncation with ellipsis
+if (formatted_copy.length > max_chars) {
+  const truncate_at = max_chars - 3 - (hashtag_placement === "End" ? hashtag_string.length + 2 : 0) - url_length;
+  formatted_copy = base_copy.substring(0, truncate_at) + "..." + cta_fragment + (hashtag_placement === "End" ? "\n\n" + hashtag_string : "");
+}
+
+const char_count = formatted_copy.length;
+return {
+  formatted_copy,
+  hashtag_first_comment: hashtag_placement === "First Comment" ? hashtag_string : "",
+  is_thread: false,
+  thread_parts: "[]",
+  char_count,
+  chars_used_of_max: char_count + "/" + max_chars
+};
+
+ZAP 2 · STEP 3 — Calculate optimal schedule time (Code — JavaScript):
+const requested_date = scheduled_date; // from Content Calendar
+const requested_time = scheduled_time || "10:00";
+// Load optimal times from Platform Config
+const optimal_times = (platform_optimal_post_times || "09:00,12:00,17:00").split(",").map(t => t.trim());
+// Find the closest optimal time to the requested time
+const requested_minutes = parseInt(requested_time.split(":")[0]) * 60 + parseInt(requested_time.split(":")[1] || 0);
+let closest_time = optimal_times[0];
+let min_diff = Infinity;
+optimal_times.forEach(t => {
+  const t_minutes = parseInt(t.split(":")[0]) * 60 + parseInt(t.split(":")[1] || 0);
+  const diff = Math.abs(t_minutes - requested_minutes);
+  if (diff < min_diff) { min_diff = diff; closest_time = t; }
+});
+// Build ISO datetime in the platform's timezone
+const schedule_datetime_iso = requested_date + "T" + closest_time + ":00"; // extend with timezone conversion if needed
+return { schedule_datetime_iso, optimal_time_used: closest_time, was_adjusted: closest_time !== requested_time };
+
+ZAP 2 · STEP 4 — Update Content Master Log with formatted copy:
+- Google Sheets "Update Row" (find by Post ID):
+  Formatted Copy = formatted_copy, Hashtags Used = hashtags_for_log, Media Attached = has_media ? "Y" : "N", Scheduled At = schedule_datetime_iso, Status = "Ready to Schedule"
+- Post to Slack #social-ops: "Formatted: [content_title] for [platform] | [chars_used_of_max] chars | Schedule: [schedule_datetime_iso] | [was_adjusted ? 'Time adjusted to optimal slot: ' + optimal_time_used : 'Time unchanged']"
+
+===============================================================
+ZAP 3 — MULTI-PLATFORM SCHEDULING & PUBLISHING
+Trigger: Google Sheets "Row Updated" in "Content Master Log" where Status = "Ready to Schedule"
+===============================================================
+
+PURPOSE: Publish or schedule each formatted post to its designated platform — sending directly to Buffer for multi-platform scheduling, posting to Hootsuite's message queue, creating a Later media post, publishing directly via Twitter API, and posting to LinkedIn — capturing platform post IDs and confirming publication.
+
+ZAP 3 · STEP 1 — Load formatted post data from trigger row:
+From trigger row: post_id, content_id, content_title, platform, formatted_copy, hashtag_first_comment, media_url, media_type, schedule_datetime_iso, is_thread, thread_parts, campaign_tag, cta_url
+
+ZAP 3 · STEP 2 — Route by platform and publish (Zapier Paths):
+
+Path A — platform = "Buffer":
+  - Buffer "Create Update": profile_ids = [buffer_profile_id_for_twitter, buffer_profile_id_for_linkedin] (load from Platform Config), text = formatted_copy, scheduled_at = schedule_datetime_iso (Unix timestamp), media.link = cta_url (if applicable)
+  - If has_media: include media.photo = media_url in the Buffer request
+  - Buffer API v1: POST to https://api.bufferapp.com/1/updates/create.json
+    Authorization: Bearer [Buffer access token]
+    Form-encoded: text=[formatted_copy]&scheduled_at=[unix_timestamp]&profile_ids[]=[buffer_profile_id]&media[link]=[cta_url]
+  - Extract from response: id (buffer_update_id), status_text, scheduled_at
+  - Store: buffer_update_id, buffer_status
+
+Path B — platform = "Hootsuite":
+  - Hootsuite API: POST to https://platform.hootsuite.com/v1/messages
+    Authorization: Bearer [Hootsuite OAuth token]
+    Content-Type: application/json
+    Body:
+    {
+      "text": "[formatted_copy]",
+      "scheduledSendTime": "[schedule_datetime_iso — in RFC 3339 format]",
+      "socialProfileIds": ["[hootsuite_social_profile_id — load from Platform Config]"],
+      "media": [has_media ? [{ "id": "[hootsuite_media_id — upload media first if needed]" }] : []]
+    }
+    Note: If media needs uploading first: POST to https://platform.hootsuite.com/v1/media to upload the file and get hootsuite_media_id
+  - Extract: id (hootsuite_message_id), state, scheduledSendTime
+  - Store: hootsuite_message_id
+
+Path C — platform = "Later":
+  - Later API: POST to https://api.later.com/v2/posts
+    Authorization: Bearer [Later API token]
+    Content-Type: application/json
+    Body:
+    {
+      "profile_id": "[later_instagram_profile_id — from Platform Config]",
+      "caption": "[formatted_copy]",
+      "media_url": "[media_url — required for Later as it is a visual-first platform]",
+      "publish_at": "[schedule_datetime_iso — ISO 8601]",
+      "tags": ["[campaign_tag]"]
+    }
+    Note: Later requires a media_url for most post types. If media_url is empty → skip Later publishing and log "No media — Later requires image/video" in Content Master Log Notes
+  - Zapier Filter for Path C: if !has_media → update Status = "Skipped — No Media for Later" → continue to next paths
+  - Extract: id (later_post_id), status, publish_at
+  - Store: later_post_id
+
+Path D — platform = "Twitter":
+  - Twitter API v2: POST to https://api.twitter.com/2/tweets
+    Authorization: Bearer [Twitter OAuth 2.0 user context token]
+    Content-Type: application/json
+    Body: { "text": "[formatted_copy (first tweet if is_thread)]" }
+  - If is_thread = true: post each thread part sequentially, each reply to the previous tweet ID:
+    For tweet 2+: body includes "reply": { "in_reply_to_tweet_id": "[previous_tweet_id]" }
+  - If has_media: first upload media via Twitter API v1.1:
+    POST to https://upload.twitter.com/1.1/media/upload.json
+    Then include media.media_ids in the tweet body
+  - Extract from response: data.id (twitter_post_id), data.text
+  - Store: twitter_post_id
+  - If hashtag_first_comment exists AND is not empty: post a reply to the tweet with just the hashtags:
+    POST to /2/tweets Body: { "text": "[hashtag_first_comment]", "reply": { "in_reply_to_tweet_id": "[twitter_post_id]" } }
+
+Path E — platform = "LinkedIn":
+  - LinkedIn API v2: POST to https://api.linkedin.com/v2/ugcPosts
+    Authorization: Bearer [LinkedIn OAuth 2.0 token]
+    Content-Type: application/json
+    X-Restli-Protocol-Version: 2.0.0
+    Body:
+    {
+      "author": "urn:li:organization:[linkedin_org_id — from Platform Config]",
+      "lifecycleState": "PUBLISHED",
+      "specificContent": {
+        "com.linkedin.ugc.ShareContent": {
+          "shareCommentary": { "text": "[formatted_copy]" },
+          "shareMediaCategory": [has_media ? "IMAGE" : has_cta_url ? "ARTICLE" : "NONE"],
+          "media": [has_media ? [{ "status": "READY", "media": "[linkedin_media_urn — upload first]", "title": { "text": "[content_title]" } }] : has_cta_url ? [{ "status": "READY", "originalUrl": "[cta_url]", "title": { "text": "[content_title]" } }] : []]
+        }
+      },
+      "visibility": { "com.linkedin.ugc.MemberNetworkVisibility": "PUBLIC" }
+    }
+    Note: LinkedIn media must be uploaded first via the LinkedIn Assets API if media_url is a file. For external image URLs, use the originalUrl approach instead.
+  - Extract from response: id (linkedin_post_urn)
+  - Store: linkedin_post_urn
+
+ZAP 3 · STEP 3 — Confirm publication and update Content Master Log:
+- Google Sheets "Update Row" (find by Post ID):
+  Status = "Published", Published At = today ISO,
+  Buffer Update ID = buffer_update_id (if Path A),
+  Hootsuite Message ID = hootsuite_message_id (if Path B),
+  Later Post ID = later_post_id (if Path C),
+  Twitter Post ID = twitter_post_id (if Path D),
+  LinkedIn Post URN = linkedin_post_urn (if Path E)
+- Google Sheets "Update Row" in "Dedup Tracker": Status = "Published"
+- Google Sheets "Update Row" in "Content Calendar": Status = "Published"
+
+ZAP 3 · STEP 4 — Post publication confirmation to Slack #social-ops:
+- Slack post:
+  "✅ Published: *[content_title]* on [platform]
+  Scheduled: [schedule_datetime_iso] | [is_thread ? 'Thread (' + thread_count + ' tweets)' : '']
+  Post ID: [platform_post_id]
+  [hashtag_first_comment ? 'Hashtags added as first comment' : '']
+  Campaign: [campaign_tag]"
+- If any platform returned an error: post to #content-alerts: "❌ Publishing failed: [content_title] on [platform] | Error: [error_message]"
+
+===============================================================
+ZAP 4 — PERFORMANCE TRACKING & ENGAGEMENT SCORING
+Trigger: Schedule — every weekday at 8:00 AM; pulls performance for posts published yesterday
+===============================================================
+
+PURPOSE: Pull yesterday's performance metrics for every published post across all five platforms, calculate a composite engagement score, classify each post into a performance tier, update the Content Master Log with scores, identify top-performing posts eligible for recycling, and add them to the Recycle Queue.
+
+ZAP 4 · STEP 1 — Load all posts published yesterday from Content Master Log:
+- Google Sheets "Get Many Rows" from "Content Master Log" where Published At >= yesterday AND Status = "Published"
+- Load Platform Config for each platform's engagement weight settings
+
+ZAP 4 · STEP 2 — Pull performance metrics per platform (HTTP GETs per post, Zapier Looping):
+For each post in yesterday's published set:
+
+  If platform = "Twitter" AND twitter_post_id:
+    - HTTP GET: https://api.twitter.com/2/tweets/[twitter_post_id]?tweet.fields=public_metrics
+      Authorization: Bearer [Twitter Bearer token]
+      Extract: public_metrics.like_count, public_metrics.retweet_count, public_metrics.reply_count, public_metrics.impression_count, public_metrics.quote_count
+
+  If platform = "LinkedIn" AND linkedin_post_urn:
+    - HTTP GET to LinkedIn Analytics: https://api.linkedin.com/v2/organizationalEntityShareStatistics?q=organizationalEntity&organizationalEntity=urn:li:organization:[org_id]&shares=List([linkedin_post_urn])
+      Authorization: Bearer [LinkedIn token]
+      Extract: uniqueImpressionsCount, clickCount, likeCount, commentCount, shareCount
+
+  If platform = "Buffer" AND buffer_update_id:
+    - HTTP GET: https://api.bufferapp.com/1/updates/[buffer_update_id]/interactions.json?event=clicks
+      Authorization: Bearer [Buffer token]
+      Also get: https://api.bufferapp.com/1/updates/[buffer_update_id].json for statistics (likes, retweets, comments)
+      Extract: statistics object with likes, retweets, comments
+
+  If platform = "Hootsuite" AND hootsuite_message_id:
+    - Hootsuite Analytics API requires a separate reporting call
+    - HTTP POST to Hootsuite Analytics: https://platform.hootsuite.com/v1/analytics
+      Body: request for metrics for the specific message ID
+    - Note: Hootsuite analytics may have a delay of 24–48 hours before data is available
+
+  If platform = "Later":
+    - Later Analytics: GET https://api.later.com/v2/posts/[later_post_id]/analytics
+      Extract: impressions, reach, likes, comments, saves, engagement_rate
+
+ZAP 4 · STEP 3 — Calculate engagement score per post (Code — JavaScript):
+// Engagement score = weighted sum of normalised engagement metrics
+const likes = parseInt(post_likes || 0);
+const comments = parseInt(post_comments || 0);
+const shares = parseInt(post_shares || 0);
+const impressions = parseInt(post_impressions || 0);
+const clicks = parseInt(post_clicks || 0);
+const replies = parseInt(post_replies || 0);
+
+// Weights: comments most valuable > shares > likes > clicks > impressions
+const raw_score = (comments * 4) + (shares * 3) + (likes * 2) + (clicks * 1.5) + (replies * 3) + (impressions * 0.01);
+
+// Engagement rate: (interactions / impressions) * 100
+const total_interactions = likes + comments + shares + clicks + replies;
+const engagement_rate = impressions > 0 ? (total_interactions / impressions * 100) : 0;
+
+// Normalised score 0–100 using a sigmoid-like cap
+// Platform benchmarks: adjust these thresholds per your account's typical performance
+const benchmark_score = platform === "LinkedIn" ? 500 : platform === "Twitter" ? 300 : 400;
+const normalised_score = Math.min(100, Math.round((raw_score / benchmark_score) * 100));
+
+// Performance tier classification
+let performance_tier = "Low";
+if (normalised_score >= 75) performance_tier = "Top";
+else if (normalised_score >= 50) performance_tier = "Good";
+else if (normalised_score >= 25) performance_tier = "Average";
+
+return {
+  likes, comments, shares, impressions, clicks, engagement_rate: engagement_rate.toFixed(2),
+  engagement_score: normalised_score, performance_tier
+};
+
+ZAP 4 · STEP 4 — Update Content Master Log with performance data:
+For each post (Zapier Looping):
+  - Google Sheets "Update Row" (find by Post ID):
+    Likes = likes, Comments = comments, Shares = shares, Impressions = impressions, Clicks = clicks, Engagement Rate % = engagement_rate, Engagement Score = engagement_score, Performance Tier = performance_tier, Last Performance Pull = today ISO
+
+ZAP 4 · STEP 5 — Add Top-tier posts to Recycle Queue:
+For each post where performance_tier = "Top" OR (performance_tier = "Good" AND engagement_score >= 60):
+  - Check if Content ID already in Recycle Queue with Status != "Published" → skip if yes (already queued)
+  - Load recycle_interval_days from Platform Config (default: 30 days)
+  - Google Sheets "Create Row" in "Recycle Queue":
+    Recycle ID = "RCY-" + post_id, Original Content ID = content_id, Original Post ID = post_id, Platform = platform, Original Publish Date = published_at, Performance Tier = performance_tier, Engagement Score = engagement_score, Recycle Interval Days = recycle_interval_days, Next Recycle Date = today + recycle_interval_days (ISO), Recycle Count = 0, Status = "Queued"
+  - Post to Slack #social-ops: "⭐ Top content flagged for recycling: *[content_title]* on [platform] | Score: [engagement_score]/100 | [performance_tier] tier | Next recycle: [next_recycle_date]"
+
+ZAP 4 · STEP 6 — Post daily performance summary to Slack:
+- Aggregate yesterday's numbers across all platforms
+- Slack post to #social-ops:
+  "*Social Performance — [yesterday formatted]*
+  Posts analysed: [total_posts] across [platform_count] platforms
+  Total impressions: [total_impressions.toLocaleString()] | Total engagements: [total_engagements]
+  Avg engagement rate: [avg_engagement_rate]%
+  Top posts flagged for recycling: [top_posts_count]
+  [top_post_title ? '🏆 Best post: ' + top_post_title + ' (' + top_score + '/100 on ' + top_post_platform + ')' : '']"
+
+===============================================================
+ZAP 5 — CONTENT RECYCLING ENGINE & WEEKLY DIGEST
+Two sub-functions in one Zap:
+  Version A — Daily recycling check (Schedule: every day 7:30 AM)
+  Version B — Weekly digest (Schedule: every Monday 7:00 AM)
+===============================================================
+
+ZAP 5A — CONTENT RECYCLING ENGINE:
+
+ZAP 5A · STEP 1 — Scan Recycle Queue for posts due today:
+- Google Sheets "Get Many Rows" from "Recycle Queue" where Status = "Queued" AND Next Recycle Date <= today ISO
+- Zapier Filter: if no rows → stop
+
+ZAP 5A · STEP 2 — Freshen the copy for each recycled post (Code — JavaScript):
+For each post due for recycling, load original content from Content Calendar by Original Content ID, then apply light copy variation to avoid exact duplicate detection:
+const original_copy = body_copy || short_copy;
+const variation_openers = [
+  "Still relevant: ", "Worth repeating: ", "Revisiting this: ",
+  "A reminder: ", "This one keeps performing: ", "Back by popular demand: ",
+  "", "", "" // some posts need no opener — rotate naturally
+];
+// Rotate opener based on recycle count to keep it fresh
+const opener_index = parseInt(recycle_count || 0) % variation_openers.length;
+const opener = variation_openers[opener_index];
+const freshened_copy = opener + original_copy;
+// Trim to platform character limit if needed
+const max_chars = parseInt(platform_max_chars) || 280;
+const truncated = freshened_copy.length > max_chars ? freshened_copy.substring(0, max_chars - 3) + "..." : freshened_copy;
+return { freshened_copy: truncated, opener_used: opener };
+
+ZAP 5A · STEP 3 — Write refreshed content back to Content Calendar and queue for Zap 1–3:
+For each recycled post:
+  - Google Sheets "Create Row" in "Content Calendar" (as a new row):
+    Content ID = "RCY-" + original_content_id + "-" + Date.now().toString().slice(-6), Content Title = content_title + " [Recycled]", Content Type = content_type, Body Copy = freshened_copy, Hashtags = original_hashtags, CTA URL = original_cta_url, Media URL = original_media_url, Target Platforms = platform, Scheduled Date = today ISO, Scheduled Time = optimal_slot_time, Status = "Queued", Campaign Tag = "evergreen-recycle"
+  - Google Sheets "Update Row" in "Recycle Queue":
+    Recycle Count = recycle_count + 1, Status = "Scheduled", Next Recycle Date = today + recycle_interval_days (ISO), Freshened Copy = freshened_copy
+  - This "Queued" status in Content Calendar will trigger Zap 1 automatically
+  - Post to Slack #social-ops: "♻️ Recycling: *[content_title]* on [platform] | Score was [engagement_score]/100 | Recycle [recycle_count + 1] | New post queued."
+
+--- VERSION B: WEEKLY DIGEST ---
+
+ZAP 5B · STEP 1 — Load weekly performance data:
+- Google Sheets "Get Many Rows" from "Content Master Log" where Published At >= last Monday
+- Google Sheets "Get Many Rows" from "Performance Snapshot Log" where Snapshot Date >= last Monday
+
+ZAP 5B · STEP 2 — Calculate weekly metrics (Code — JavaScript):
+const posts = JSON.parse(posts_json);
+const today = new Date();
+const week_start = new Date(today - 7 * 86400000);
+
+const total_posts = posts.length;
+const total_impressions = posts.reduce((s,p) => s + parseInt(p.fields["Impressions"]||0), 0);
+const total_engagements = posts.reduce((s,p) => s + parseInt(p.fields["Likes"]||0) + parseInt(p.fields["Comments"]||0) + parseInt(p.fields["Shares"]||0), 0);
+const avg_engagement_rate = posts.length > 0
+  ? (posts.reduce((s,p) => s + parseFloat(p.fields["Engagement Rate %"]||0), 0) / posts.length).toFixed(2)
+  : 0;
+
+// By platform
+const by_platform = {};
+posts.forEach(p => {
+  const pl = p.fields["Platform"]||"Unknown";
+  if (!by_platform[pl]) by_platform[pl] = { posts: 0, impressions: 0, engagements: 0 };
+  by_platform[pl].posts++;
+  by_platform[pl].impressions += parseInt(p.fields["Impressions"]||0);
+  by_platform[pl].engagements += parseInt(p.fields["Likes"]||0) + parseInt(p.fields["Comments"]||0) + parseInt(p.fields["Shares"]||0);
+});
+const platform_breakdown = Object.entries(by_platform).map(([k,v]) => k + ": " + v.posts + " posts, " + v.impressions.toLocaleString() + " impr.").join(" | ");
+
+// Top post
+const top_post = posts.sort((a,b) => parseInt(b.fields["Engagement Score"]||0) - parseInt(a.fields["Engagement Score"]||0))[0];
+const top_platform = Object.entries(by_platform).sort((a,b) => (b[1].engagements/Math.max(b[1].posts,1)) - (a[1].engagements/Math.max(a[1].posts,1)))[0]?.[0];
+
+// Recycled vs new
+const recycled_count = posts.filter(p => (p.fields["Recycled From"]||"").length > 0).length;
+const new_count = total_posts - recycled_count;
+
+return { total_posts, total_impressions, total_engagements, avg_engagement_rate, platform_breakdown, top_post_title: top_post?.fields["Content Title"] || "N/A", top_platform, recycled_count, new_count };
+
+ZAP 5B · STEP 3 — Update Weekly Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Weekly Digest Summary": Week Of = today, all calculated metrics
+
+ZAP 5B · STEP 4 — Post weekly digest to Slack #social-ops:
+- Slack post:
+  "*Weekly Social Media Report — [week formatted]*
+  ─────────────────────────────
+  Total posts: [total_posts] ([new_count] new, [recycled_count] recycled)
+  Total impressions: [total_impressions.toLocaleString()]
+  Total engagements: [total_engagements.toLocaleString()]
+  Avg engagement rate: [avg_engagement_rate]%
+  ─────────────────────────────
+  *By platform:* [platform_breakdown]
+  🏆 Top post: [top_post_title]
+  📊 Best performing platform: [top_platform]
+  ─────────────────────────────
+  New posts: [new_count] | Recycled: [recycled_count]
+  Recycle ratio: [recycled_count > 0 ? Math.round(recycled_count/total_posts*100) : 0]% of weekly output"
+
+ZAP 5B · STEP 5 — Send Gmail weekly digest to marketing team:
+- Gmail "Send Email" to marketing_team_email (constant):
+  Subject: "Weekly Social Media Report — [total_impressions.toLocaleString()] impressions — [avg_engagement_rate]% avg engagement"
+  Body: full digest + link to Content Master Log Google Sheet
+  Apply Gmail label: "Social Reports / Weekly"
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every Buffer API call, check status field in response; if not 1 (Buffer success) → log to Content Master Log: Status = "Failed — Buffer API Error", Notes = error_message; Slack post to #content-alerts; do not stop — continue to other platforms
+- After every Twitter API call, check for errors array; if 403 (duplicate content — Twitter blocks exact duplicate tweets within a period) → modify the copy by appending today's date as [day month] and retry once; if 401 (auth expired) → Slack alert "Twitter OAuth token expired — refresh required"; stop this post
+- After every LinkedIn API call, check for errorCode in response; if 403 (permission denied) → "LinkedIn page admin token expired — refresh required"; if 422 (content policy violation) → log and notify content manager; do not retry automatically
+- After every Hootsuite API call, check for success: false in response; if OAuth token expired → Slack alert and stop
+- After every Later API call, check for error field; if media_url is invalid or returns 422 → log "Invalid media URL for Later — image must be publicly accessible"; skip Later and continue to other platforms
+- Twitter duplicate content protection: add a guard in Zap 2 that appends a minimal unique marker (e.g. the day/month) to recycled tweets before formatting to prevent Twitter's duplicate tweet rejection
+- Character limit overrun protection: the Code step in Zap 2 Step 2 handles truncation, but always add a Zapier Filter after the Code step confirming char_count <= max_chars; if over → flag for manual review rather than posting truncated content that might look broken
+- For Later: always check has_media = "Y" before attempting to publish. Later's API returns a hard error (422) for posts without media. The Zapier Filter in Path C of Zap 3 handles this — never skip it
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the social media manager's email address
+- For Zap 4 (performance tracking): Hootsuite and LinkedIn analytics typically have 24–48 hour data latency. Add a Zapier Filter at the start of the performance pull that checks published_at <= 48 hours ago before trying to fetch analytics — otherwise you'll receive empty data for very recent posts
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Ad Performance Alerts
+
+Zapier PromptBuild an ad performance alerts automation called "Ad Performance Alerts" that runs every two hours on weekdays, pulls live performance data for every active campaign and ad set from both Google Ads and Facebook Ads simultaneously, evaluates each entity against configurable KPI thresholds — CPA, CTR, ROAS, CPC, daily spend pace, and conversion rate — classifies each breach by severity (Warning, Critical, Breach), applies a cooldown window per threshold to prevent alert spam, automatically pauses ad sets that breach critical spend or performance thresholds without any human intervention, fires tiered Slack alerts and Gmail escalation emails to the assigned account manager and media buyer, logs every action and alert to a Google Sheets audit trail, and delivers a consolidated daily spend and performance digest — protecting budget from waste the moment underperformance begins.
+
+ZAPIER APPS TO USE:
+- Google Ads (get campaign performance, get ad group performance, update campaign status, update ad group status — via Google Ads API v16 HTTP calls with OAuth 2.0 and developer token)
+- Facebook Ads (get ad insights, get ad set details, update ad set status — via Facebook Marketing API v19 HTTP calls with access token)
+- Slack (post to #paid-media-ops, post to #ad-alerts-critical, DM to account manager, DM to media buyer)
+- Gmail (send escalation email — for Critical and Breach tier alerts; send daily digest)
+- Google Sheets (ad master log, campaign config + KPI thresholds, performance snapshot log, alert log, action log, cooldown tracker, daily digest summary)
+
+BUILD AS FIVE SEPARATE ZAPS. Google Sheets is the coordination layer, KPI config store, cooldown tracker, and audit log. Both ad platforms are scanned simultaneously in Zap 1.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Ad Performance Engine" with the following tabs:
+
+1. "Ad Master Log" — one row per ad entity (campaign or ad set), updated by all Zaps
+   Columns: Entity ID | Entity Name | Entity Type (Campaign/Ad Set/Ad) | Platform (Google/Facebook) | Account ID | Campaign ID | Ad Set ID | Status (Active/Paused/Auto-Paused/Enabled) | Daily Budget | Monthly Budget | KPI Profile | Account Manager Email | Account Manager Slack ID | Media Buyer Email | Media Buyer Slack ID | Auto-Pause Enabled (Y/N) | Auto-Pause Threshold | Last Scanned | Last Alert Tier | Last Alerted At | Total Alerts This Week | Notes
+
+2. "KPI Thresholds Config" — configurable benchmarks per KPI per platform
+   Columns: Config ID | Platform (Google/Facebook/Both) | Entity Type | KPI Name | Condition (above/below/pace) | Warning Threshold | Critical Threshold | Breach Threshold | Auto-Pause On (None/Critical/Breach) | Cooldown Hours | Escalate To Manager (Y/N) | Escalate On Tier | Notes
+   Pre-populate:
+   "KPI-001 | Facebook | Ad Set | CPA (Cost Per Result) | above | 30 | 55 | 80 | Critical | 6 | Y | Critical | CPA in USD — pause if cost per result exceeds $55"
+   "KPI-002 | Google | Campaign | CPA | above | 40 | 70 | 100 | Critical | 8 | Y | Critical | Google CPA threshold"
+   "KPI-003 | Facebook | Ad Set | CTR % | below | 1.5 | 0.8 | 0.4 | Breach | 12 | N | Breach | Low CTR signals audience or creative fatigue"
+   "KPI-004 | Google | Campaign | CTR % | below | 3.0 | 1.5 | 0.7 | None | 12 | N | Breach | Google search CTR — higher benchmark"
+   "KPI-005 | Facebook | Ad Set | ROAS | below | 2.0 | 1.2 | 0.8 | Critical | 6 | Y | Critical | Revenue return on ad spend"
+   "KPI-006 | Both | Campaign | Daily Spend Pace % | above | 110 | 130 | 150 | Breach | 4 | Y | Critical | % of daily budget consumed by time of scan"
+   "KPI-007 | Both | Campaign | Daily Spend Pace % | below | 70 | 50 | 30 | None | 8 | N | Breach | Under-delivery — budget not being spent"
+   "KPI-008 | Google | Campaign | Conversion Rate % | below | 2.0 | 1.0 | 0.5 | None | 24 | N | Breach | Google Ads conversion rate"
+   "KPI-009 | Facebook | Ad Set | Frequency | above | 3.0 | 5.0 | 7.0 | None | 24 | N | Breach | Ad frequency — audience fatigue signal"
+   "KPI-010 | Both | Ad Set | CPC | above | 3.00 | 6.00 | 10.00 | None | 12 | N | Breach | Cost per click threshold in USD"
+
+3. "Performance Snapshot Log" — append-only performance data per scan
+   Columns: Snapshot ID | Scan Timestamp | Entity ID | Entity Name | Entity Type | Platform | Impressions | Clicks | CTR % | Conversions | Conversion Rate % | Spend | Daily Budget | Spend Pace % | CPA | CPC | ROAS | Frequency | Reach | Alert Triggered (Y/N) | Alert Tier | Notes
+
+4. "Alert Log" — append-only record of every alert fired
+   Columns: Alert ID | Scan Timestamp | Entity ID | Entity Name | Platform | KPI Name | Alert Tier (Warning/Critical/Breach) | Threshold Breached | Current Value | Slack Sent (Y/N) | Email Sent (Y/N) | Auto-Pause Triggered (Y/N) | Cooldown Expires At | Account Manager Notified | Notes
+
+5. "Action Log" — records every automated action taken (pauses, resumes, budget changes)
+   Columns: Action ID | Timestamp | Entity ID | Entity Name | Platform | Action Type (Auto-Pause/Manual-Pause/Resume/Budget-Reduce) | Previous Status | New Status | Trigger KPI | Trigger Value | Reversed At | Reversed By | Notes
+
+6. "Cooldown Tracker" — prevents duplicate alerts within cooldown windows
+   Columns: Entity ID | KPI Name | Alert Tier | Last Alerted At | Cooldown Hours | Cooldown Expires At | Alert Count This Week | Notes
+
+7. "Daily Digest Summary" — updated by Zap 5 each morning
+   Columns: Date | Total Active Campaigns | Total Active Ad Sets | Total Spend Today | Google Spend | Facebook Spend | Total Alerts Fired | Auto-Pauses | Warnings | Critical | Breach | Avg CPA Google | Avg CPA Facebook | Avg ROAS | Top Wasted Spend Entity | Notes
+
+===============================================================
+ZAP 1 — LIVE PERFORMANCE SCAN (GOOGLE ADS + FACEBOOK ADS)
+Trigger: Schedule — every 2 hours on weekdays (06:00, 08:00, 10:00, 12:00, 14:00, 16:00, 18:00, 20:00)
+===============================================================
+
+PURPOSE: Pull current-day performance data from every active Google Ads campaign and Facebook Ads ad set simultaneously, calculate spend pace against daily budgets, normalise all metrics into a unified schema, and write performance snapshot records to Google Sheets — triggering Zap 2 for KPI evaluation.
+
+ZAP 1 · STEP 1 — Calculate time-of-day spend pace (Code — JavaScript):
+const now = new Date();
+const hours_elapsed = now.getHours() + (now.getMinutes() / 60);
+const hours_in_day = 24;
+const pct_of_day_elapsed = (hours_elapsed / hours_in_day) * 100;
+const scan_timestamp = now.toISOString();
+const scan_id = "SCAN-" + now.toISOString().replace(/[-:T.Z]/g,"").slice(0,14);
+const today_iso = now.toISOString().split("T")[0];
+// Expected spend at this point in day = daily_budget * pct_of_day_elapsed / 100
+// Spend pace % = (actual_spend / expected_spend) * 100
+return { pct_of_day_elapsed: pct_of_day_elapsed.toFixed(1), scan_timestamp, scan_id, today_iso, hours_elapsed: hours_elapsed.toFixed(1) };
+
+ZAP 1 · STEP 2 — Pull Google Ads campaign performance (HTTP POST — Google Ads API searchStream):
+- HTTP POST to Google Ads API:
+  https://googleads.googleapis.com/v16/customers/[customer_id]/googleAds:searchStream
+  Authorization: Bearer [Google Ads OAuth access token]
+  developer-token: [your_developer_token]
+  login-customer-id: [manager_account_id — if using MCC]
+  Content-Type: application/json
+  Body:
+  {
+    "query": "SELECT campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type, metrics.impressions, metrics.clicks, metrics.ctr, metrics.conversions, metrics.conversion_rate, metrics.cost_micros, metrics.average_cpc, metrics.cost_per_conversion, campaign.campaign_budget, campaign_budget.amount_micros FROM campaign WHERE campaign.status = 'ENABLED' AND segments.date DURING TODAY"
+  }
+- Parse response: for each campaign extract:
+  campaign_id = campaign.resourceName (extract numeric ID), campaign_name, impressions, clicks, ctr (as fraction → multiply by 100), conversions, conversion_rate (fraction → multiply by 100), cost (cost_micros / 1,000,000), avg_cpc (average_cpc_micros / 1,000,000), cpa (cost_per_conversion_micros / 1,000,000), daily_budget (campaign_budget.amount_micros / 1,000,000)
+- Use a Zapier Code step to parse the nested stream response:
+const results = JSON.parse(gads_response_json);
+const campaigns = (results || []).map(r => {
+  const m = r.metrics || {};
+  const c = r.campaign || {};
+  const b = r.campaignBudget || {};
+  return {
+    entity_id: "GADS-" + (c.id || ""),
+    entity_name: c.name || "",
+    entity_type: "Campaign",
+    platform: "Google",
+    campaign_id: c.id || "",
+    impressions: parseInt(m.impressions || 0),
+    clicks: parseInt(m.clicks || 0),
+    ctr_pct: parseFloat(m.ctr || 0) * 100,
+    conversions: parseFloat(m.conversions || 0),
+    conversion_rate_pct: parseFloat(m.conversionRate || 0) * 100,
+    spend: parseFloat(m.costMicros || 0) / 1000000,
+    cpc: parseFloat(m.averageCpc || 0) / 1000000,
+    cpa: parseFloat(m.costPerConversion || 0) / 1000000,
+    daily_budget: parseFloat(b.amountMicros || 0) / 1000000,
+    status: c.status || ""
+  };
+}).filter(c => c.impressions > 0 || c.spend > 0);
+return { gads_campaigns_json: JSON.stringify(campaigns), gads_count: campaigns.length };
+
+ZAP 1 · STEP 3 — Pull Facebook Ads ad set performance (HTTP GET — Facebook Marketing API):
+- HTTP GET to Facebook Marketing API:
+  https://graph.facebook.com/v19.0/act_[ad_account_id]/adsets?fields=id,name,status,daily_budget,insights.fields(impressions,clicks,ctr,spend,actions,cost_per_action_type,cpm,cpc,frequency,reach,roas)&filtering=[{"field":"effective_status","operator":"IN","value":["ACTIVE"]}]&date_preset=today&access_token=[fb_access_token]
+  Note: Facebook's insights on ad sets may need a separate async insights call for detailed metrics. Alternatively:
+  1. GET /adsets to list active ad sets
+  2. For each ad set: GET /[adset_id]/insights with fields=impressions,clicks,ctr,spend,actions,cost_per_action_type,cpm,cpc,frequency,reach&date_preset=today
+- Use Zapier Code step to parse Facebook response:
+const fb_data = JSON.parse(fb_adsets_json);
+const adsets = (fb_data.data || []).map(adset => {
+  const insights = adset.insights?.data?.[0] || {};
+  const actions = insights.actions || [];
+  const cost_per_action = insights.cost_per_action_type || [];
+  // Find primary conversion action (purchase, lead, etc.)
+  const primary_action = actions.find(a => ["purchase","lead","complete_registration","subscribe"].includes(a.action_type));
+  const primary_cost = cost_per_action.find(c => ["purchase","lead","complete_registration","subscribe"].includes(c.action_type));
+  const conversions = primary_action ? parseFloat(primary_action.value || 0) : 0;
+  const cpa = primary_cost ? parseFloat(primary_cost.value || 0) : 0;
+  // ROAS: from purchase action value vs spend
+  const purchase_value_action = actions.find(a => a.action_type === "purchase" && a.value);
+  const roas = purchase_value_action && parseFloat(insights.spend || 0) > 0
+    ? parseFloat(purchase_value_action.value || 0) / parseFloat(insights.spend || 0)
+    : 0;
+  return {
+    entity_id: "FB-" + adset.id,
+    entity_name: adset.name || "",
+    entity_type: "Ad Set",
+    platform: "Facebook",
+    adset_id: adset.id,
+    impressions: parseInt(insights.impressions || 0),
+    clicks: parseInt(insights.clicks || 0),
+    ctr_pct: parseFloat(insights.ctr || 0),
+    conversions,
+    spend: parseFloat(insights.spend || 0),
+    cpc: parseFloat(insights.cpc || 0),
+    cpa,
+    cpm: parseFloat(insights.cpm || 0),
+    frequency: parseFloat(insights.frequency || 0),
+    reach: parseInt(insights.reach || 0),
+    roas,
+    daily_budget: parseFloat(adset.daily_budget || 0) / 100, // FB budget in cents
+    status: adset.status || ""
+  };
+}).filter(a => a.impressions > 0 || a.spend > 0);
+return { fb_adsets_json: JSON.stringify(adsets), fb_count: adsets.length };
+
+ZAP 1 · STEP 4 — Calculate spend pace for all entities (Code — JavaScript):
+const gads = JSON.parse(gads_campaigns_json);
+const fb = JSON.parse(fb_adsets_json);
+const pct_day = parseFloat(pct_of_day_elapsed);
+const all_entities = [...gads, ...fb].map(e => {
+  const expected_spend = e.daily_budget * (pct_day / 100);
+  const spend_pace_pct = expected_spend > 0 ? (e.spend / expected_spend) * 100 : e.spend > 0 ? 999 : 0;
+  return { ...e, spend_pace_pct: Math.round(spend_pace_pct * 10) / 10, expected_spend: Math.round(expected_spend * 100) / 100 };
+});
+return { all_entities_json: JSON.stringify(all_entities), total_count: all_entities.length };
+
+ZAP 1 · STEP 5 — Write performance snapshots to Google Sheets (Zapier Looping):
+For each entity in all_entities (cap at 50 per run — Zapier Looping limit):
+  - Google Sheets "Create Row" in "Performance Snapshot Log":
+    Snapshot ID = scan_id + "-" + entity_id, Scan Timestamp = scan_timestamp, Entity ID = entity_id, Entity Name = entity_name, Entity Type = entity_type, Platform = platform, Impressions = impressions, Clicks = clicks, CTR % = ctr_pct, Conversions = conversions, Spend = spend, Daily Budget = daily_budget, Spend Pace % = spend_pace_pct, CPA = cpa, CPC = cpc, ROAS = roas, Frequency = frequency, Alert Triggered = "Pending"
+
+ZAP 1 · STEP 6 — Post scan completion to Slack #paid-media-ops:
+- Aggregate totals: total_spend = sum of all entity spend values, total_entities = total_count
+- Slack post to #paid-media-ops: "Ad scan [scan_id]: [total_entities] active entities scanned | Google: [gads_count] campaigns | Facebook: [fb_count] ad sets | Total spend today: $[total_spend.toFixed(2)] | KPI evaluation running now."
+
+===============================================================
+ZAP 2 — KPI EVALUATION & BREACH CLASSIFICATION
+Trigger: Google Sheets "New Row" in "Performance Snapshot Log" where Alert Triggered = "Pending"
+===============================================================
+
+PURPOSE: For every new performance snapshot, load the KPI thresholds for the entity's platform and type, evaluate all applicable KPIs, classify any breaches by severity, check the cooldown tracker to suppress repeat alerts, and write breach records to the Alert Log — triggering Zap 3 and Zap 4.
+
+ZAP 2 · STEP 1 — Load snapshot data and KPI thresholds:
+From trigger row: snapshot_id, entity_id, entity_name, entity_type, platform, impressions, clicks, ctr_pct, conversions, conversion_rate_pct, spend, daily_budget, spend_pace_pct, cpa, cpc, roas, frequency
+
+- Google Sheets "Get Many Rows" from "KPI Thresholds Config" where Platform = platform OR Platform = "Both"
+- Filter by Entity Type = entity_type OR Entity Type = "Campaign" (for Google campaigns) OR Entity Type = "Ad Set" (for Facebook ad sets)
+
+ZAP 2 · STEP 2 — Load Ad Master Log entry for this entity (Google Sheets):
+- Google Sheets "Lookup Row" in "Ad Master Log" where Entity ID = entity_id
+- Extract: auto_pause_enabled, auto_pause_threshold, account_manager_email, account_manager_slack_id, media_buyer_email, media_buyer_slack_id, kpi_profile, last_alert_tier
+
+ZAP 2 · STEP 3 — Evaluate all KPIs and classify breaches (Code — JavaScript):
+const thresholds = JSON.parse(thresholds_json);
+const today = new Date();
+
+const metrics = {
+  "CPA (Cost Per Result)": parseFloat(cpa || 0),
+  "CPA": parseFloat(cpa || 0),
+  "CTR %": parseFloat(ctr_pct || 0),
+  "ROAS": parseFloat(roas || 0),
+  "Daily Spend Pace %": parseFloat(spend_pace_pct || 0),
+  "Conversion Rate %": parseFloat(conversion_rate_pct || 0),
+  "Frequency": parseFloat(frequency || 0),
+  "CPC": parseFloat(cpc || 0)
+};
+
+const breaches = [];
+
+thresholds.forEach(t => {
+  const kpi_name = t.fields["KPI Name"];
+  const condition = (t.fields["Condition"] || "above").toLowerCase();
+  const warning = parseFloat(t.fields["Warning Threshold"] || 999);
+  const critical = parseFloat(t.fields["Critical Threshold"] || 999);
+  const breach_threshold = parseFloat(t.fields["Breach Threshold"] || 999);
+  const auto_pause_on = t.fields["Auto-Pause On"] || "None";
+  const cooldown_hours = parseInt(t.fields["Cooldown Hours"] || 12);
+  const escalate_to_manager = t.fields["Escalate To Manager"] === "Y";
+  const escalate_on_tier = t.fields["Escalate On Tier"] || "Breach";
+
+  const value = metrics[kpi_name];
+  if (value === undefined || value === 0) return;
+
+  let tier = null;
+  if (condition === "above") {
+    if (value >= breach_threshold) tier = "Breach";
+    else if (value >= critical) tier = "Critical";
+    else if (value >= warning) tier = "Warning";
+  } else if (condition === "below") {
+    if (value <= breach_threshold) tier = "Breach";
+    else if (value <= critical) tier = "Critical";
+    else if (value <= warning) tier = "Warning";
+  }
+
+  if (!tier) return;
+
+  const threshold_value = tier === "Breach" ? breach_threshold : tier === "Critical" ? critical : warning;
+  const should_auto_pause = auto_pause_enabled === "Y" && (
+    (auto_pause_on === "Critical" && ["Critical","Breach"].includes(tier)) ||
+    (auto_pause_on === "Breach" && tier === "Breach")
+  );
+
+  breaches.push({
+    kpi_name, tier, value: value.toFixed(2), threshold_value, condition,
+    auto_pause_on, should_auto_pause, cooldown_hours, escalate_to_manager,
+    escalate_on_tier
+  });
+});
+
+const highest_tier = breaches.some(b => b.tier === "Breach") ? "Breach"
+  : breaches.some(b => b.tier === "Critical") ? "Critical"
+  : breaches.some(b => b.tier === "Warning") ? "Warning" : null;
+
+const should_auto_pause = breaches.some(b => b.should_auto_pause);
+
+return {
+  breaches_json: JSON.stringify(breaches),
+  breach_count: breaches.length,
+  highest_tier,
+  should_auto_pause,
+  has_breaches: breaches.length > 0
+};
+
+ZAP 2 · STEP 4 — Cooldown check per breach (Code + Google Sheets):
+- Google Sheets "Get Many Rows" from "Cooldown Tracker" where Entity ID = entity_id
+- Load all active cooldowns for this entity
+- Code step to filter out suppressed breaches:
+const cooldowns = JSON.parse(cooldowns_json);
+const today = new Date();
+const active_cooldowns = new Set(
+  cooldowns
+    .filter(c => new Date(c.fields["Cooldown Expires At"]) > today)
+    .map(c => c.fields["Entity ID"] + "|" + c.fields["KPI Name"] + "|" + c.fields["Alert Tier"])
+);
+const breaches = JSON.parse(breaches_json);
+const unsuppressed = breaches.filter(b => !active_cooldowns.has(entity_id + "|" + b.kpi_name + "|" + b.tier));
+const suppressed_count = breaches.length - unsuppressed.length;
+return { unsuppressed_json: JSON.stringify(unsuppressed), unsuppressed_count: unsuppressed.length, suppressed_count };
+
+ZAP 2 · STEP 5 — Write to Alert Log and update snapshot (Zapier Filter + Looping):
+- Zapier Filter: if unsuppressed_count = 0 → update Performance Snapshot Log row: Alert Triggered = "N (Suppressed)" → stop Zap
+- For each breach in unsuppressed (Zapier Looping):
+  - Google Sheets "Create Row" in "Alert Log":
+    Alert ID = "ALT-" + Date.now().toString().slice(-8), Scan Timestamp, Entity ID, Entity Name, Platform, KPI Name = kpi_name, Alert Tier = tier, Threshold Breached = threshold_value, Current Value = value, Auto-Pause Triggered = should_auto_pause ? "Y" : "N", Cooldown Expires At = today + cooldown_hours (ISO), Account Manager Notified = escalate_to_manager ? "Pending" : "N/A"
+  - Google Sheets "Create Row" in "Cooldown Tracker":
+    Entity ID, KPI Name, Alert Tier = tier, Last Alerted At = today ISO, Cooldown Hours = cooldown_hours, Cooldown Expires At = today + cooldown_hours (ISO)
+- Update "Performance Snapshot Log" row: Alert Triggered = "Y", Alert Tier = highest_tier
+- Update "Ad Master Log" row: Last Alert Tier = highest_tier, Last Alerted At = today ISO, Total Alerts This Week += 1
+
+===============================================================
+ZAP 3 — AUTO-PAUSE ENGINE
+Trigger: Google Sheets "New Row" in "Alert Log" where Auto-Pause Triggered = "Y"
+===============================================================
+
+PURPOSE: Execute automated pause actions on underperforming ad entities — pausing the specific Google Ads campaign or Facebook Ads ad set that triggered the breach, logging the action with full context, notifying the team that an auto-pause was applied, and setting a scheduled review reminder so the team can manually assess and re-enable.
+
+ZAP 3 · STEP 1 — Load alert and ad entity data from trigger row:
+From trigger row: alert_id, entity_id, entity_name, platform, kpi_name, alert_tier, current_value, threshold_breached, account_manager_slack_id, media_buyer_slack_id, account_manager_email
+
+- Google Sheets "Lookup Row" in "Ad Master Log" where Entity ID = entity_id
+- Extract: campaign_id, adset_id, platform, status (current), auto_pause_enabled, account_manager_email, account_manager_slack_id, media_buyer_slack_id
+- Zapier Filter: if auto_pause_enabled != "Y" → stop Zap (auto-pause not enabled for this entity)
+- Zapier Filter: if status = "Auto-Paused" → stop (already paused — prevent duplicate API calls)
+
+ZAP 3 · STEP 2 — Execute pause on the correct platform (Zapier Paths):
+
+Path A — platform = "Google":
+  - HTTP PATCH to Google Ads API to set campaign status to PAUSED:
+    PATCH https://googleads.googleapis.com/v16/customers/[customer_id]/campaigns/[campaign_id]
+    Authorization: Bearer [Google Ads OAuth token]
+    developer-token: [developer_token]
+    Content-Type: application/json
+    Body: { "campaign": { "resourceName": "customers/[customer_id]/campaigns/[campaign_id]", "status": "PAUSED" }, "updateMask": "status" }
+  - Verify response: confirm no errors array in response
+  - Store: pause_status = "Success", previous_status = "ENABLED"
+
+Path B — platform = "Facebook":
+  - HTTP POST to Facebook Marketing API to pause ad set:
+    https://graph.facebook.com/v19.0/[adset_id]
+    Authorization: Bearer [Facebook access token]
+    Body (form-encoded): status=PAUSED&access_token=[fb_access_token]
+  - Verify response: check id in response matches adset_id and no error object
+  - Store: pause_status = "Success", previous_status = "ACTIVE"
+
+ZAP 3 · STEP 3 — Log auto-pause action to Action Log:
+- Google Sheets "Create Row" in "Action Log":
+  Action ID = "ACT-" + Date.now().toString().slice(-8), Timestamp = today ISO, Entity ID = entity_id, Entity Name = entity_name, Platform = platform, Action Type = "Auto-Pause", Previous Status = previous_status, New Status = "PAUSED", Trigger KPI = kpi_name, Trigger Value = current_value
+
+- Google Sheets "Update Row" in "Ad Master Log" (find by Entity ID):
+  Status = "Auto-Paused", Notes = append "Auto-paused [today] — KPI: " + kpi_name + " at " + current_value + " (threshold: " + threshold_breached + ")"
+
+ZAP 3 · STEP 4 — Notify team of auto-pause via Slack and Gmail:
+
+Slack post to #ad-alerts-critical:
+"⛔ *AUTO-PAUSED: [entity_name]* ([platform])
+KPI breach: *[kpi_name]* at [current_value] (threshold: [threshold_breached])
+Alert tier: [alert_tier] | Budget protected: ~$[remaining_daily_budget]
+Entity type: [entity_type] | Campaign ID: [campaign_id or adset_id]
+Action taken at: [today formatted]
+⚠️ Manual review required before re-enabling. Check performance in ads manager."
+
+Slack DM to account_manager_slack_id:
+"Your ad *[entity_name]* on [platform] was automatically paused.
+Reason: [kpi_name] = [current_value] (limit: [threshold_breached])
+Review in [platform] Ads Manager and re-enable manually when ready.
+Action logged in Ad Performance Engine."
+
+Slack DM to media_buyer_slack_id (if different from account manager):
+Same DM content as account manager.
+
+Gmail "Send Email" to account_manager_email:
+Subject: "[AUTO-PAUSED] [entity_name] — [kpi_name] breach on [platform]"
+Body:
+"Hi,
+
+An automated pause was applied to the following ad entity due to a KPI breach:
+
+Entity: [entity_name]
+Platform: [platform]
+KPI breached: [kpi_name]
+Current value: [current_value]
+Threshold: [threshold_breached]
+Alert tier: [alert_tier]
+Paused at: [today formatted]
+
+Estimated budget protected: The entity's remaining daily budget has been preserved.
+
+Please review the ad performance in [platform] Ads Manager and re-enable the entity manually once you have assessed the root cause.
+
+View full audit log: [google_sheets_action_log_url — store as constant]
+
+[Company Name] Paid Media Automation"
+Apply Gmail label: "Ad Alerts / Auto-Paused"
+
+ZAP 3 · STEP 5 — Update Alert Log with pause confirmation:
+- Google Sheets "Update Row" in "Alert Log" (find by Alert ID = alert_id):
+  Auto-Pause Triggered = "Completed"
+
+===============================================================
+ZAP 4 — TIERED ALERT DISTRIBUTION (SLACK + GMAIL)
+Trigger: Google Sheets "New Row" in "Alert Log" where Auto-Pause Triggered = "N" OR "Pending"
+(i.e. alerts that did NOT trigger an auto-pause still need human notification)
+===============================================================
+
+PURPOSE: Send appropriately tiered alerts for every KPI breach that did not result in an auto-pause — posting Warning alerts to #paid-media-ops, Critical alerts to #ad-alerts-critical with DMs to the media buyer, and Breach-tier alerts with Gmail escalation to the account manager — each with full context to enable immediate human action.
+
+ZAP 4 · STEP 1 — Load alert data from trigger row:
+From trigger row: alert_id, entity_id, entity_name, platform, kpi_name, alert_tier, current_value, threshold_breached, account_manager_email, account_manager_slack_id, media_buyer_slack_id, escalate_to_manager, escalate_on_tier
+- Zapier Filter: if Auto-Pause Triggered = "Completed" → stop (already handled by Zap 3)
+
+ZAP 4 · STEP 2 — Build alert content (Code — JavaScript):
+const tier_config = {
+  "Warning": { emoji: "⚠️", channel: "#paid-media-ops", urgency: "Monitor", action: "Monitor this entity closely. No immediate action required but consider reviewing if this continues." },
+  "Critical": { emoji: "🔴", channel: "#ad-alerts-critical", urgency: "Review Now", action: "Immediate review recommended. Consider pausing this entity or adjusting targeting/bids." },
+  "Breach": { emoji: "🚨", channel: "#ad-alerts-critical", urgency: "Action Required", action: "Budget waste risk. Manually pause this entity if auto-pause is not enabled, or investigate the root cause immediately." }
+};
+const cfg = tier_config[alert_tier] || tier_config["Warning"];
+const slack_message = `${cfg.emoji} *${alert_tier}: ${kpi_name} — ${entity_name}* (${platform})
+Current value: *${current_value}* | Threshold: ${threshold_breached}
+Entity: ${entity_type} | ID: ${entity_id}
+Urgency: ${cfg.urgency}
+${cfg.action}`;
+const email_subject = `[${alert_tier}] Ad Alert: ${kpi_name} breach — ${entity_name} (${platform})`;
+return { slack_message, email_subject, slack_channel: cfg.slack_channel, urgency: cfg.urgency, action_text: cfg.action };
+
+ZAP 4 · STEP 3 — Send Slack alerts (Zapier Paths by alert_tier):
+
+Path A — alert_tier = "Warning":
+  - Slack post to #paid-media-ops: slack_message
+  - No DM required for Warning tier
+
+Path B — alert_tier = "Critical":
+  - Slack post to #ad-alerts-critical: slack_message
+  - Slack DM to media_buyer_slack_id: slack_message + "\nPlease review and take action if needed."
+
+Path C — alert_tier = "Breach":
+  - Slack post to #ad-alerts-critical: slack_message
+  - Slack DM to media_buyer_slack_id: slack_message + "\n🚨 Immediate action required."
+  - Slack DM to account_manager_slack_id: same message
+
+ZAP 4 · STEP 4 — Send Gmail escalation for Critical and Breach tiers:
+- Zapier Filter: only proceed if escalate_to_manager = "Y" AND alert_tier IN ("Critical","Breach")
+- Gmail "Send Email":
+  To: account_manager_email
+  Subject: email_subject
+  Body:
+  "Hi,
+
+  A [alert_tier] ad performance alert has been triggered requiring your attention:
+
+  ALERT DETAILS:
+  Entity: [entity_name] ([entity_type])
+  Platform: [platform]
+  KPI breached: [kpi_name]
+  Current value: [current_value]
+  Threshold: [threshold_breached]
+  Alert tier: [alert_tier]
+  Detected at: [scan_timestamp formatted]
+
+  RECOMMENDED ACTION:
+  [action_text]
+
+  QUICK LINKS:
+  — [platform] Ads Manager: [ads_manager_url — store as constant per platform]
+  — Performance log: [google_sheets_snapshot_log_url — constant]
+  — Alert log: [google_sheets_alert_log_url — constant]
+
+  This alert was generated automatically. Cooldown is active for [cooldown_hours] hours.
+
+  [Company Name] Paid Media Automation"
+  Apply Gmail label: "Ad Alerts / [alert_tier]"
+
+ZAP 4 · STEP 5 — Update Alert Log:
+- Google Sheets "Update Row" in "Alert Log" (find by Alert ID):
+  Slack Sent = "Y", Email Sent = escalate_to_manager === "Y" AND tier >= escalate_on_tier ? "Y" : "N", Account Manager Notified = escalate_to_manager ? "Y" : "N/A"
+
+===============================================================
+ZAP 5 — DAILY SPEND & PERFORMANCE DIGEST
+Trigger: Schedule — every weekday at 8:30 AM (after the 6:00 AM scan and 8:00 AM scan have completed)
+===============================================================
+
+PURPOSE: Aggregate all previous day's performance snapshots and alert activity into a consolidated daily digest, calculate key ad health metrics, surface the entities with the highest wasted spend, and post a structured briefing to the paid media team via Slack and Gmail.
+
+ZAP 5 · STEP 1 — Load yesterday's snapshot and alert data:
+- Google Sheets "Get Many Rows" from "Performance Snapshot Log" where Scan Timestamp >= yesterday 00:00 AND Scan Timestamp <= yesterday 23:59
+  (Take only the LATEST snapshot per entity for the day — deduplicate by entity_id keeping the row with the highest scan timestamp)
+- Google Sheets "Get Many Rows" from "Alert Log" where Scan Timestamp >= yesterday 00:00
+- Google Sheets "Get Many Rows" from "Action Log" where Timestamp >= yesterday 00:00
+
+ZAP 5 · STEP 2 — Calculate digest metrics (Code — JavaScript):
+const snapshots_raw = JSON.parse(snapshots_json);
+const alerts = JSON.parse(alerts_json);
+const actions = JSON.parse(actions_json);
+const today = new Date();
+const yesterday_str = new Date(today - 86400000).toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric" });
+
+// Dedup to latest snapshot per entity
+const seen = new Map();
+snapshots_raw.forEach(s => {
+  const eid = s.fields["Entity ID"];
+  const ts = new Date(s.fields["Scan Timestamp"]);
+  if (!seen.has(eid) || ts > seen.get(eid).ts) seen.set(eid, { data: s, ts });
+});
+const snapshots = Array.from(seen.values()).map(v => v.data);
+
+const google_snapshots = snapshots.filter(s => s.fields["Platform"] === "Google");
+const fb_snapshots = snapshots.filter(s => s.fields["Platform"] === "Facebook");
+
+const total_spend = snapshots.reduce((s,r) => s + parseFloat(r.fields["Spend"]||0), 0);
+const google_spend = google_snapshots.reduce((s,r) => s + parseFloat(r.fields["Spend"]||0), 0);
+const fb_spend = fb_snapshots.reduce((s,r) => s + parseFloat(r.fields["Spend"]||0), 0);
+const total_conversions = snapshots.reduce((s,r) => s + parseFloat(r.fields["Conversions"]||0), 0);
+const blended_cpa = total_conversions > 0 ? (total_spend / total_conversions).toFixed(2) : "N/A";
+
+// Alert counts
+const warning_count = alerts.filter(a => a.fields["Alert Tier"] === "Warning").length;
+const critical_count = alerts.filter(a => a.fields["Alert Tier"] === "Critical").length;
+const breach_count = alerts.filter(a => a.fields["Alert Tier"] === "Breach").length;
+const auto_pauses = actions.filter(a => a.fields["Action Type"] === "Auto-Pause").length;
+
+// Avg CPA per platform
+const gads_with_cpa = google_snapshots.filter(s => parseFloat(s.fields["CPA"]||0) > 0);
+const fb_with_cpa = fb_snapshots.filter(s => parseFloat(s.fields["CPA"]||0) > 0);
+const avg_cpa_google = gads_with_cpa.length > 0
+  ? (gads_with_cpa.reduce((s,r) => s + parseFloat(r.fields["CPA"]||0), 0) / gads_with_cpa.length).toFixed(2) : "N/A";
+const avg_cpa_fb = fb_with_cpa.length > 0
+  ? (fb_with_cpa.reduce((s,r) => s + parseFloat(r.fields["CPA"]||0), 0) / fb_with_cpa.length).toFixed(2) : "N/A";
+
+// Avg ROAS
+const with_roas = snapshots.filter(s => parseFloat(s.fields["ROAS"]||0) > 0);
+const avg_roas = with_roas.length > 0
+  ? (with_roas.reduce((s,r) => s + parseFloat(r.fields["ROAS"]||0), 0) / with_roas.length).toFixed(2) : "N/A";
+
+// Highest wasted spend: entities with CPA > 2x threshold that weren't paused
+const wasted = snapshots
+  .filter(s => parseFloat(s.fields["Alert Tier"] === "Critical" || s.fields["Alert Tier"] === "Breach"))
+  .sort((a,b) => parseFloat(b.fields["Spend"]||0) - parseFloat(a.fields["Spend"]||0))
+  .slice(0,3)
+  .map(s => s.fields["Entity Name"] + " ($" + parseFloat(s.fields["Spend"]||0).toFixed(2) + " — " + s.fields["Alert Tier"] + ")");
+
+return {
+  yesterday_str, total_spend: total_spend.toFixed(2), google_spend: google_spend.toFixed(2),
+  fb_spend: fb_spend.toFixed(2), total_conversions: total_conversions.toFixed(0),
+  blended_cpa, warning_count, critical_count, breach_count, auto_pauses,
+  avg_cpa_google, avg_cpa_fb, avg_roas,
+  total_entities: snapshots.length, google_count: google_snapshots.length, fb_count: fb_snapshots.length,
+  top_wasted: wasted.join(", ") || "None"
+};
+
+ZAP 5 · STEP 3 — Update Daily Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Daily Digest Summary": Date = yesterday, all calculated metrics
+
+ZAP 5 · STEP 4 — Post daily digest to Slack #paid-media-ops:
+- Slack post:
+  "*Daily Ad Performance Digest — [yesterday_str]*
+  ─────────────────────────────
+  Total spend: *$[total_spend]* | Google: $[google_spend] | Facebook: $[fb_spend]
+  Conversions: [total_conversions] | Blended CPA: $[blended_cpa]
+  Avg ROAS: [avg_roas]x
+  ─────────────────────────────
+  Avg CPA — Google: $[avg_cpa_google] | Facebook: $[avg_cpa_fb]
+  Entities monitored: [total_entities] ([google_count] Google, [fb_count] Facebook)
+  ─────────────────────────────
+  *Alerts yesterday:*
+  ⚠️ Warnings: [warning_count] | 🔴 Critical: [critical_count] | 🚨 Breach: [breach_count]
+  ⛔ Auto-pauses executed: [auto_pauses]
+  ─────────────────────────────
+  [top_wasted !== "None" ? '⚠️ Highest wasted spend entities: ' + top_wasted : '✅ No critical wasted spend detected']"
+
+ZAP 5 · STEP 5 — Send Gmail digest to paid media team:
+- Gmail "Send Email" to paid_media_team_email (constant):
+  Subject: "Daily Ad Report — $[total_spend] spend | [breach_count + critical_count] alerts — [yesterday_str]"
+  Body: full digest + links to Performance Snapshot Log and Alert Log Google Sheets
+  Apply Gmail label: "Ad Reports / Daily"
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every Google Ads API call, check for errors array in the response; if 401 (UNAUTHENTICATED) → Slack alert to #paid-media-ops: "Google Ads API auth expired — refresh OAuth token immediately. Scan paused."; stop the Zap; if RESOURCE_EXHAUSTED (quota) → Zapier Delay 60 seconds and retry once; if INVALID_ARGUMENT (bad query) → log error to Performance Snapshot Log Notes and skip this entity
+- After every Facebook Marketing API call, check for error.code; if 190 (expired token) → Slack alert "Facebook Ads API token expired — refresh required"; if 17 (rate limit) → Zapier Delay 60 seconds and retry once; if 200 (permissions error) → "Facebook API permission denied — check ad account access levels"
+- Auto-pause safety gate: before executing any pause action in Zap 3, always re-verify the entity's current status by making a fresh API GET call to confirm it is still ENABLED/ACTIVE. Never pause an entity that is already paused — this prevents the auto-pause action from incorrectly logging a pause on an entity that was manually paused by a team member between the scan and the action execution
+- Google Ads API minimum data threshold: the Google Ads API may return 0 values for campaigns with very low spend today (< $0.01). Add a Zapier Filter in Zap 1 that skips KPI evaluation for entities where spend < 0.50 AND impressions < 10 — insufficient data for reliable KPI assessment
+- Facebook Insights latency: Facebook's today-date insights have a 15–30 minute data lag. The 2-hour scan interval naturally accommodates this. Do not reduce the scan interval below 1 hour as Facebook rate limits become a risk
+- Cooldown check in Zap 2 Step 4 is the most critical safeguard — without it, every 2-hour scan will fire Slack alerts for the same underperforming entity indefinitely, causing severe alert fatigue. Always verify the cooldown check ran before writing any row to the Alert Log
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the paid media ops owner's email address
+- Google Ads OAuth tokens expire every 60 minutes. For Zapier, the native Google Ads OAuth connection handles refresh automatically. For raw HTTP Request nodes, implement a token refresh step at the start of Zap 1 that checks token expiry and refreshes if within 10 minutes of expiry — storing the fresh token in a "Token Store" Google Sheets tab
+- Never pause more than 3 ad entities in a single Zap run automatically. Add a counter guard in Zap 3: if action_log shows 3+ auto-pauses in the last 30 minutes → pause the auto-pause engine and send a Slack alert to #ad-alerts-critical: "Auto-pause limit reached — [n] entities paused in 30 minutes. Manual review required before further automated pauses." This prevents a misconfigured threshold from pausing your entire account
+
+n8n Prompt
+< to be filled later >
+-------------------------------------

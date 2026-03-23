@@ -1,0 +1,2261 @@
+
+---------------------------------------
+Automation Name
+Data Entry
+
+Zapier Prompt
+Build a data entry automation called "Data Entry" that completely eliminates manual data entry by automatically capturing submissions from Typeform, detecting and extracting new or changed records from Google Sheets and Excel, validating and cleaning all data fields, deduplicating across systems, syncing every record to Airtable and Zapier Tables as the primary databases, detecting field-level changes in existing records and propagating updates to all connected systems, handling bulk CSV imports, maintaining a full audit trail of every data operation, and delivering a daily data quality digest — saving teams 10+ hours per week of manual work.
+
+ZAPIER APPS TO USE:
+- Typeform (new submission trigger — primary form intake source)
+- Google Sheets (new row trigger, updated row trigger, lookup row, create row, update row, get many rows)
+- Airtable (create record, update record, find record, search records, get record)
+- Zapier Tables (create record, update record, find record, search records — Zapier's native database)
+- Excel / Microsoft Excel (new row in table trigger, updated row trigger, add row to table, update row, find row — via Microsoft 365 / OneDrive integration)
+- Slack (post to #data-ops, post to #data-errors, DM to data owner)
+- Gmail (send validation failure notification, send digest)
+- Google Sheets (additional: audit log, dedup tracker, field mapping config, validation rules, daily digest summary)
+
+BUILD AS SIX SEPARATE ZAPS. Google Sheets serves dual roles: as both a data source (source of new/changed data) and as the audit log and configuration store. Airtable and Zapier Tables are the destination databases that receive all synced data.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Data Entry Engine" with the following tabs:
+
+1. "Master Data Log" — append-only audit trail of every data operation across all Zaps
+   Columns: Timestamp | Record ID | Operation Type (Create/Update/Delete/Import/Validate/Reject) | Source (Typeform/Google Sheets/Excel/Manual/Bulk Import) | Destination (Airtable/Zapier Tables/Both) | Record Key (email or unique ID) | Fields Changed (comma-separated) | Old Values (JSON) | New Values (JSON) | Validation Status (Passed/Failed/Warning) | Validation Errors | Duplicate Found (Y/N) | Duplicate Record ID | Processed By Zap | Notes
+
+2. "Field Mapping Config" — maps source field names to destination field names across all systems
+   Columns: Source System | Source Field Name | Destination System | Destination Field Name | Field Type (text/number/email/phone/date/boolean/select/multi-select) | Required (Y/N) | Default Value | Transformation Rule | Validation Rule | Notes
+   Pre-populate with your actual field mappings. Example rows:
+   "Typeform | What is your email address? | Airtable | Email | email | Y | | lowercase+trim | must contain @ | Primary identifier"
+   "Typeform | Full Name | Airtable | Name | text | Y | | capitalise | min length 2 | Contact name"
+   "Typeform | Company Name | Airtable | Company | text | N | Unknown | trim | | Organisation"
+   "Typeform | What is your phone number? | Airtable | Phone | phone | N | | strip non-numeric, add country code | 7-15 digits | "
+   "Google Sheets | Email | Airtable | Email | email | Y | | lowercase+trim | must contain @ | Sync key field"
+   "Google Sheets | Amount | Airtable | Revenue | number | N | 0 | parse float | >= 0 | Currency field"
+   "Excel | Date | Airtable | Created Date | date | N | | parse ISO date | valid date format | "
+   "Airtable | Email | Zapier Tables | Email | email | Y | | lowercase+trim | must contain @ | Bidirectional sync"
+
+3. "Validation Rules" — configurable validation checks per field type
+   Columns: Field Type | Rule Name | Rule Description | Regex Pattern or Condition | Error Message | Severity (Error/Warning/Info) | Notes
+   Pre-populate:
+   "email | valid_format | Must contain @ and domain | ^[^\s@]+@[^\s@]+\.[^\s@]+$ | Invalid email format | Error"
+   "email | no_disposable | Must not be disposable email domain | NOT IN [mailinator.com,guerrillamail.com,tempmail.com,yopmail.com] | Disposable email detected | Warning"
+   "phone | min_digits | Must have 7–15 digits after stripping non-numeric | \d{7,15} | Phone number too short or too long | Error"
+   "text | not_empty | Must not be blank | .+ | Required field is empty | Error"
+   "text | min_length_2 | Must be at least 2 characters | .{2,} | Value too short | Error"
+   "number | non_negative | Must be >= 0 | >= 0 | Negative number not allowed | Error"
+   "date | valid_format | Must parse as a valid date | parseable as Date object | Invalid date format | Error"
+   "url | valid_format | Must start with http or https | ^https?:// | Invalid URL format | Warning"
+
+4. "Dedup Tracker" — records every deduplication decision
+   Columns: Timestamp | Incoming Record Key | Match Found (Y/N) | Matched Record ID | Match Confidence (Exact/Fuzzy/Partial) | Action Taken (Skip/Merge/Create New/Flag for Review) | Source | Destination | Notes
+
+5. "Change Log" — tracks field-level changes detected in existing records
+   Columns: Timestamp | Record ID | Record Key | Source System | Field Name | Old Value | New Value | Propagated To (comma-separated destinations) | Propagation Status | Notes
+
+6. "Bulk Import Queue" — staging area for bulk CSV/Excel imports processed by Zap 5
+   Columns: Import ID | File Name | Source System | Row Number | Record Key | Status (Pending/Processing/Completed/Failed/Skipped-Duplicate) | Validation Errors | Airtable Record ID | Zapier Tables Record ID | Processed At | Notes
+
+7. "Daily Digest Summary" — updated by Zap 6 each day
+   Columns: Date | Total Records Processed | Created | Updated | Rejected | Duplicates Skipped | Validation Errors | Warnings | Sources Breakdown | Avg Processing Time | Notes
+
+---
+AIRTABLE BASE SETUP:
+---
+Create an Airtable base named "Data Entry Hub" with:
+- Table: "Records" — the primary synced data table. Fields include all your standard record fields (Name, Email, Company, Phone, etc.) plus system fields: Source, Created At, Last Updated, Last Updated By Zap, Sync Status, Airtable Record ID, Zapier Tables Record ID, Validation Status, Duplicate Flag, Notes
+
+---
+ZAPIER TABLES SETUP:
+---
+Create a Zapier Table named "Synced Records" mirroring the Airtable "Records" table structure, with identical field names. This serves as a secondary database and real-time operational store.
+
+===============================================================
+ZAP 1 — TYPEFORM SUBMISSION INTAKE & EXTRACTION
+Trigger: Typeform "New Entry" — fires on every new form submission
+===============================================================
+
+PURPOSE: Capture every Typeform submission the moment it arrives, extract all field values using the field mapping config, normalise and transform each field according to its transformation rules, run initial format checks, write the raw record to the Master Data Log, and pass to Zap 2 by creating a "Pending Validation" record in a Google Sheets staging tab.
+
+ZAP 1 · STEP 1 — Extract all Typeform fields:
+From the Typeform "New Entry" trigger, extract every question/answer pair. Typeform exposes answers by question ID. Use a Zapier Code step to map all answer fields to named variables:
+- Load the "Field Mapping Config" from Google Sheets (preloaded as a JSON object keyed by Source Field Name for Source System = "Typeform")
+- Map each Typeform question to its canonical field name using the config
+- Extract: response_id (Typeform's unique submission ID), submitted_at, all answer field values by their canonical names
+
+const raw_answers = JSON.parse(typeform_answers_json); // Typeform answers array
+const field_map = JSON.parse(field_mapping_json); // loaded from Field Mapping Config
+const extracted = {};
+raw_answers.forEach(answer => {
+  const question_text = answer.field?.title || "";
+  const mapping = field_map.find(m => m.source_field_name === question_text && m.source_system === "Typeform");
+  if (mapping) {
+    const raw_value = answer.text || answer.email || answer.number?.toString() || answer.boolean?.toString() || answer.choice?.label || answer.choices?.labels?.join(",") || answer.date || "";
+    extracted[mapping.destination_field_name] = raw_value;
+  }
+});
+// Ensure record_key (primary identifier) is extracted — default to Email field
+const record_key = extracted["Email"] || extracted["email"] || "";
+const submission_id = typeform_response_id;
+return { extracted_json: JSON.stringify(extracted), record_key, submission_id, field_count: Object.keys(extracted).length };
+
+ZAP 1 · STEP 2 — Apply transformation rules (Zapier Code — JavaScript):
+const extracted = JSON.parse(extracted_json);
+const field_map = JSON.parse(field_mapping_json);
+const transformed = {};
+
+field_map.filter(m => m.source_system === "Typeform").forEach(m => {
+  let value = extracted[m.destination_field_name] || m.default_value || "";
+  const rule = (m.transformation_rule || "").toLowerCase();
+
+  if (rule.includes("lowercase")) value = value.toLowerCase();
+  if (rule.includes("trim")) value = value.trim();
+  if (rule.includes("capitalise") || rule.includes("capitalize")) {
+    value = value.replace(/\b\w/g, c => c.toUpperCase());
+  }
+  if (rule.includes("strip non-numeric")) value = value.replace(/[^\d]/g, "");
+  if (rule.includes("add country code") && value.length === 10) value = "+1" + value;
+  if (rule.includes("parse float")) value = parseFloat(value) || 0;
+  if (rule.includes("parse iso date") && value) {
+    const d = new Date(value);
+    value = isNaN(d.getTime()) ? "" : d.toISOString().split("T")[0];
+  }
+  if (rule.includes("parse iso date") && value) value = value;
+
+  transformed[m.destination_field_name] = value;
+});
+
+// Add system metadata
+transformed["Source"] = "Typeform";
+transformed["Submission ID"] = submission_id;
+transformed["Created At"] = submitted_at || new Date().toISOString();
+transformed["Sync Status"] = "Pending Validation";
+
+return { transformed_json: JSON.stringify(transformed), email: transformed["Email"] || "", name: transformed["Name"] || "" };
+
+ZAP 1 · STEP 3 — Write to staging tab (Google Sheets "Pending Validation"):
+Create a "Pending Validation" tab in the Data Entry Engine Google Sheets workbook with columns: Record Key | Source | Submission ID | Transformed Data (JSON) | Status | Created At
+- Google Sheets "Create Row" in "Pending Validation":
+  Record Key = record_key, Source = "Typeform", Submission ID = submission_id, Transformed Data = transformed_json, Status = "Pending", Created At = today ISO
+- Store returned row number as staging_row_number
+
+ZAP 1 · STEP 4 — Write initial entry to Master Data Log:
+- Google Sheets "Create Row" in "Master Data Log":
+  Timestamp = today, Record ID = submission_id, Operation Type = "Create", Source = "Typeform", Destination = "Pending", Record Key = record_key, Fields Changed = Object.keys(transformed).join(","), New Values = transformed_json, Validation Status = "Pending", Processed By Zap = "Zap 1 — Typeform Intake"
+- Post to Slack #data-ops: "New Typeform submission received: [record_key] | [field_count] fields extracted | Source: Typeform | Pending validation."
+
+===============================================================
+ZAP 2 — DATA VALIDATION, CLEANING & DEDUPLICATION
+Trigger: Google Sheets "New Row" in "Pending Validation" tab where Status = "Pending"
+===============================================================
+
+PURPOSE: Run every field in the pending record through the full validation rule set, check for duplicates across Airtable and Zapier Tables, decide whether to create a new record, merge with an existing one, or reject, and pass clean records to Zap 3 by setting Status = "Validated".
+
+ZAP 2 · STEP 1 — Load record from trigger row and parse:
+From trigger row extract: record_key, source, submission_id, transformed_data (parse JSON), staging_row_number
+- Load "Validation Rules" from Google Sheets (all rows as JSON array)
+- Load "Field Mapping Config" for this source (filter by source_system = source)
+
+ZAP 2 · STEP 2 — Run all validation checks (Zapier Code — JavaScript):
+const record = JSON.parse(transformed_data_json);
+const rules = JSON.parse(validation_rules_json);
+const field_map = JSON.parse(field_mapping_json);
+
+const errors = [];
+const warnings = [];
+
+field_map.forEach(mapping => {
+  const field_name = mapping.destination_field_name;
+  const field_type = mapping.field_type;
+  const is_required = mapping.required === "Y";
+  const value = record[field_name] || "";
+
+  // Required check
+  if (is_required && (!value || value.toString().trim() === "")) {
+    errors.push("REQUIRED: " + field_name + " is empty");
+    return;
+  }
+  if (!value) return; // skip optional empty fields
+
+  // Apply validation rules for this field type
+  rules.filter(r => r.field_type === field_type).forEach(rule => {
+    const severity = rule.severity;
+    let passes = true;
+
+    if (rule.rule_name === "valid_format" && rule.regex_pattern) {
+      try { passes = new RegExp(rule.regex_pattern).test(value.toString()); }
+      catch(e) { passes = true; } // skip invalid regex
+    } else if (rule.rule_name === "no_disposable") {
+      const disposable = ["mailinator.com","guerrillamail.com","tempmail.com","yopmail.com","throwam.com"];
+      const domain = value.includes("@") ? value.split("@")[1] : "";
+      passes = !disposable.includes(domain);
+    } else if (rule.rule_name === "min_digits") {
+      const digits = value.replace(/\D/g,"");
+      passes = digits.length >= 7 && digits.length <= 15;
+    } else if (rule.rule_name === "non_negative") {
+      passes = parseFloat(value) >= 0;
+    } else if (rule.rule_name === "min_length_2") {
+      passes = value.toString().length >= 2;
+    } else if (rule.rule_name === "valid_format" && field_type === "date") {
+      passes = !isNaN(new Date(value).getTime());
+    }
+
+    if (!passes) {
+      if (severity === "Error") errors.push("ERROR [" + field_name + "]: " + rule.error_message);
+      else warnings.push("WARNING [" + field_name + "]: " + rule.error_message);
+    }
+  });
+});
+
+const validation_passed = errors.length === 0;
+const validation_status = errors.length > 0 ? "Failed" : warnings.length > 0 ? "Warning" : "Passed";
+
+return {
+  validation_passed, validation_status,
+  errors: errors.join(" | "),
+  warnings: warnings.join(" | "),
+  error_count: errors.length,
+  warning_count: warnings.length
+};
+
+ZAP 2 · STEP 3 — Handle validation failure (Zapier Paths):
+
+Path A — validation_passed = false (hard errors):
+  - Google Sheets "Update Row" in "Pending Validation": Status = "Rejected — Validation Failed", Notes = errors
+  - Google Sheets "Update Row" in "Master Data Log" (find by Record ID = submission_id): Validation Status = "Failed", Validation Errors = errors
+  - Gmail "Send Email" to data_owner_email (store as constant):
+    Subject: "Data validation failure: [record_key] from [source]"
+    Body: "A record submitted via [source] failed validation and was not saved.\n\nRecord: [record_key]\nErrors:\n[errors, each on a new line]\n\nWarnings:\n[warnings]\n\nPlease correct and resubmit. The record has not been written to any database."
+  - Post to Slack #data-errors: "Validation failed: [record_key] | Source: [source] | [error_count] error(s): [errors] | Record rejected — not synced."
+  - Stop Zap
+
+Path B — validation_passed = true (may have warnings):
+  - If warning_count > 0: Post to Slack #data-ops: "Validation warning: [record_key] | [warning_count] warning(s): [warnings] | Record will be synced — please review."
+  - Proceed to deduplication check
+
+ZAP 2 · STEP 4 — Deduplication check across Airtable and Zapier Tables:
+- Airtable "Find Record" in "Records" table, searching Email field = record_key (or whatever the primary key field is)
+  - If found: store airtable_existing_record_id, airtable_existing_record_data (JSON), match_type = "Exact"
+  - If not found: airtable_existing_record_id = ""
+- If airtable not found AND record_key contains a name (not email): do a secondary fuzzy check — Airtable "Search Records" where Name field contains the first word of the name AND company name matches
+  - If a close match found: match_type = "Fuzzy", flag for review
+
+- Zapier Tables "Find Record" in "Synced Records" table searching Email = record_key
+  - If found: zt_existing_record_id = returned ID
+  - If not found: zt_existing_record_id = ""
+
+ZAP 2 · STEP 5 — Deduplication decision (Zapier Code — JavaScript):
+const existing_at = airtable_existing_record_id !== "";
+const existing_zt = zt_existing_record_id !== "";
+let dedup_action = "Create New";
+let is_duplicate = false;
+
+if (existing_at || existing_zt) {
+  is_duplicate = true;
+  if (match_type === "Exact") {
+    dedup_action = "Update Existing"; // merge new data into existing record
+  } else if (match_type === "Fuzzy") {
+    dedup_action = "Flag for Review"; // don't auto-merge fuzzy matches
+  }
+}
+
+return { dedup_action, is_duplicate, airtable_existing_record_id, zt_existing_record_id };
+
+ZAP 2 · STEP 6 — Log dedup decision and update staging:
+- Google Sheets "Create Row" in "Dedup Tracker": Timestamp, Incoming Record Key = record_key, Match Found = is_duplicate ? "Y" : "N", Matched Record ID = airtable_existing_record_id, Match Confidence = match_type || "N/A", Action Taken = dedup_action, Source = source, Destination = "Airtable + Zapier Tables"
+- If dedup_action = "Flag for Review": Google Sheets "Update Row" in "Pending Validation": Status = "Flagged — Manual Review Needed", Notes = "Fuzzy duplicate match found with record [airtable_existing_record_id]" → post to Slack #data-ops: "Fuzzy duplicate flagged: [record_key] — possible match with existing record [airtable_existing_record_id]. Manual review required before syncing." → stop Zap
+- If dedup_action = "Update Existing" OR "Create New": Google Sheets "Update Row" in "Pending Validation": Status = "Validated", Dedup Action = dedup_action, Airtable Record ID = airtable_existing_record_id, Zapier Tables Record ID = zt_existing_record_id
+
+===============================================================
+ZAP 3 — MULTI-SYSTEM SYNC (AIRTABLE + ZAPIER TABLES)
+Trigger: Google Sheets "Row Updated" in "Pending Validation" where Status changes to "Validated"
+===============================================================
+
+PURPOSE: Write every validated record to both Airtable and Zapier Tables simultaneously, handle both create and update operations based on the dedup decision, ensure field mapping is applied correctly for each destination system, and write a comprehensive audit log entry confirming sync completion.
+
+ZAP 3 · STEP 1 — Load validated record from trigger row:
+From trigger row: record_key, source, submission_id, transformed_data (parse JSON), dedup_action, airtable_existing_record_id, zt_existing_record_id, validation_status
+- Apply destination-specific field remapping if needed (some field names may differ between Airtable and Zapier Tables — load from Field Mapping Config filtered by Destination System)
+
+ZAP 3 · STEP 2 — Write to Airtable (Zapier Paths by dedup_action):
+
+Path A — dedup_action = "Create New":
+  - Airtable "Create Record" in "Records" table:
+    Map all fields from transformed_data to Airtable field names using Field Mapping Config:
+    Name, Email, Company, Phone, Created At, Source, Submission ID, Sync Status = "Synced", Last Updated = today, Last Updated By Zap = "Zap 3 — Multi-System Sync", Validation Status = validation_status
+  - Store returned airtable_new_record_id
+  - Note for Zapier AI: map each field individually in the Airtable "Create Record" action using the exact Airtable field names. Do not use a generic JSON payload — Airtable requires each field mapped separately in the action interface.
+
+Path B — dedup_action = "Update Existing":
+  - Airtable "Update Record" using airtable_existing_record_id:
+    Update only the fields that have new non-empty values from transformed_data
+    Always update: Last Updated = today, Last Updated By Zap = "Zap 3 — Multi-System Sync", Sync Status = "Updated"
+    Do NOT overwrite Created At, Submission ID (original values preserved)
+  - Store airtable_updated_record_id = airtable_existing_record_id
+
+ZAP 3 · STEP 3 — Write to Zapier Tables (Zapier Paths by dedup_action):
+
+Path A — dedup_action = "Create New":
+  - Zapier Tables "Create Record" in "Synced Records" table:
+    Map all fields from transformed_data using Field Mapping Config (Destination = "Zapier Tables")
+    Add system fields: Source, Created At, Airtable Record ID = airtable_new_record_id (link records across systems), Sync Status = "Synced"
+  - Store returned zt_new_record_id
+
+Path B — dedup_action = "Update Existing":
+  - Zapier Tables "Update Record" using zt_existing_record_id:
+    Update non-empty fields from transformed_data; update Last Updated = today, Airtable Record ID = airtable_existing_record_id (maintain cross-system link)
+  - Store zt_updated_record_id = zt_existing_record_id
+
+ZAP 3 · STEP 4 — Write to Excel/OneDrive (optional secondary destination):
+If your workflow also requires an Excel copy:
+- Microsoft Excel "Add Row to Table": add a row to your designated Excel table in OneDrive, mapping all transformed fields to Excel column headers
+- If dedup_action = "Update Existing": Excel "Find Row" by Email column = record_key → "Update Row" with new values
+- This step is optional — use a Zapier Filter to skip if Excel sync is not required for this source
+
+ZAP 3 · STEP 5 — Update Master Data Log with sync confirmation:
+- Google Sheets "Update Row" in "Master Data Log" (find by Record ID = submission_id):
+  Operation Type = dedup_action === "Create New" ? "Create" : "Update"
+  Destination = "Airtable + Zapier Tables"
+  New Values = transformed_data JSON
+  Validation Status = validation_status
+  Duplicate Found = is_duplicate ? "Y" : "N"
+  Duplicate Record ID = airtable_existing_record_id (if update)
+  Notes = "Synced to Airtable (ID: [airtable_record_id]) and Zapier Tables (ID: [zt_record_id])"
+- Google Sheets "Update Row" in "Pending Validation": Status = "Synced", Airtable Record ID = final_airtable_record_id, Zapier Tables Record ID = final_zt_record_id
+- Post to Slack #data-ops: "Synced: [record_key] | [dedup_action] | Source: [source] | Airtable: [airtable_record_id] | Zapier Tables: [zt_record_id] | Validation: [validation_status]"
+
+ZAP 3 · STEP 6 — Update Google Sheets source row (if source = "Google Sheets"):
+If the record originated from a Google Sheets source row (not Typeform), update the source sheet row to mark it as synced:
+- Google Sheets "Update Row" in the source sheet: add a "Synced" column value = "Yes — [today ISO]"
+- This prevents the row from being re-processed on the next Zap 4 scan
+
+===============================================================
+ZAP 4 — CHANGE DETECTION & PROPAGATION
+Trigger: Google Sheets "Updated Row" in source data sheet OR Schedule (every 2 hours)
+===============================================================
+
+PURPOSE: Detect when an existing record in Google Sheets or Excel has been modified, identify exactly which fields changed by comparing against the stored version in Airtable, propagate only the changed fields to all destination systems, and write a field-level change log entry — preventing stale data across any connected system.
+
+TRIGGER OPTIONS (build separate versions):
+  Version A — Google Sheets "Updated Row": fires when any cell in a monitored row changes. The row must have a "Synced" column already populated (meaning it was previously synced by Zap 3) and a unique Record Key column (email or ID).
+  Version B — Microsoft Excel "Updated Row in Table": fires when a row in an Excel table is modified in OneDrive.
+  Version C — Schedule (every 2 hours): scans a designated "Track Changes" sheet where team members are expected to make edits — compares current values against a snapshot tab to detect diffs.
+
+ZAP 4 · STEP 1 — Extract updated row data:
+From trigger, extract all column values from the updated row including the Record Key (email or unique ID) and all data fields.
+- Use a Zapier Code step to build a current_values object mapping column headers to values:
+const headers = JSON.parse(column_headers_json); // load from a stored header config
+const values = JSON.parse(row_values_json);
+const current = {};
+headers.forEach((h, i) => { current[h] = values[i] || ""; });
+const record_key = current["Email"] || current["ID"] || "";
+return { current_values_json: JSON.stringify(current), record_key };
+
+ZAP 4 · STEP 2 — Retrieve current stored version from Airtable for comparison:
+- Airtable "Find Record" in "Records" table where Email = record_key
+- Zapier Filter: if no Airtable record found → this is a NEW record not yet synced → update the Pending Validation staging tab with this row and stop Zap (Zaps 2 and 3 will handle it)
+- Extract Airtable record's current field values as a JSON object: stored_values_json
+- Store: airtable_record_id
+
+ZAP 4 · STEP 3 — Compute field-level diff (Zapier Code — JavaScript):
+const current = JSON.parse(current_values_json);
+const stored = JSON.parse(stored_values_json);
+const field_map = JSON.parse(field_mapping_json); // load source→destination mapping
+
+const changes = [];
+const changed_field_names = [];
+
+field_map.filter(m => m.source_system === source_system).forEach(m => {
+  const src_field = m.source_field_name;
+  const dst_field = m.destination_field_name;
+  const current_val = (current[src_field] || "").toString().trim();
+  const stored_val = (stored[dst_field] || "").toString().trim();
+
+  if (current_val !== stored_val && current_val !== "") {
+    changes.push({
+      field: dst_field,
+      old_value: stored_val,
+      new_value: current_val
+    });
+    changed_field_names.push(dst_field);
+  }
+});
+
+const has_changes = changes.length > 0;
+return {
+  has_changes,
+  changes_json: JSON.stringify(changes),
+  changed_fields: changed_field_names.join(","),
+  change_count: changes.length
+};
+
+ZAP 4 · STEP 4 — Filter: only proceed if changes detected:
+- Zapier Filter: if has_changes = false → stop Zap (no changes to propagate — row was touched but values unchanged)
+
+ZAP 4 · STEP 5 — Validate changed fields only (Zapier Code — JavaScript):
+Run the validation rules only against the fields that actually changed (not the full record):
+const changes = JSON.parse(changes_json);
+const rules = JSON.parse(validation_rules_json);
+const field_map = JSON.parse(field_mapping_json);
+const errors = [];
+
+changes.forEach(change => {
+  const mapping = field_map.find(m => m.destination_field_name === change.field);
+  if (!mapping) return;
+  const field_type = mapping.field_type;
+  const value = change.new_value;
+
+  rules.filter(r => r.field_type === field_type && r.severity === "Error").forEach(rule => {
+    let passes = true;
+    if (rule.regex_pattern) {
+      try { passes = new RegExp(rule.regex_pattern).test(value); } catch(e) {}
+    }
+    if (!passes) errors.push("ERROR [" + change.field + "]: " + rule.error_message);
+  });
+});
+
+return { change_validation_passed: errors.length === 0, change_validation_errors: errors.join(" | ") };
+- Zapier Filter: if change_validation_passed = false → post to Slack #data-errors: "Invalid update detected: [record_key] | Fields: [changed_fields] | Errors: [change_validation_errors] | Change NOT propagated." → write to Master Data Log → stop Zap
+
+ZAP 4 · STEP 6 — Propagate changes to all destination systems:
+Update only the changed fields in each destination:
+
+Airtable "Update Record" using airtable_record_id:
+  For each item in changes array → update that specific Airtable field with new_value
+  Always update: Last Updated = today, Last Updated By Zap = "Zap 4 — Change Detection", Last Update Source = source_system
+
+Zapier Tables "Find Record" by Email = record_key:
+  If found → Zapier Tables "Update Record": update same changed fields + Last Updated = today
+  If not found → Zapier Tables "Create Record" (record exists in AT but not ZT — sync gap)
+
+Excel (if Excel is a destination AND source was Google Sheets):
+  Excel "Find Row" by Email column = record_key → "Update Row" with changed field values only
+
+ZAP 4 · STEP 7 — Write change log entries and notify:
+- Google Sheets "Create Row" in "Change Log" for each changed field (loop):
+  For each item in changes array: Timestamp, Record ID = airtable_record_id, Record Key = record_key, Source System = source_system, Field Name = change.field, Old Value = change.old_value, New Value = change.new_value, Propagated To = "Airtable, Zapier Tables", Propagation Status = "Success"
+- Google Sheets "Create Row" in "Master Data Log": Operation Type = "Update", Source = source_system, Destination = "All Systems", Record Key = record_key, Fields Changed = changed_fields, Old Values = JSON of old values, New Values = JSON of new values, Validation Status = "Passed"
+- Post to Slack #data-ops: "Change propagated: [record_key] | Source: [source_system] | [change_count] field(s) changed: [changed_fields] | All systems updated."
+- If change_count >= 5: DM to data owner Slack ID: "Large update detected: [record_key] had [change_count] fields changed simultaneously from [source_system]. Please verify this was intentional."
+
+===============================================================
+ZAP 5 — BULK IMPORT HANDLER
+Trigger: Google Sheets "New Row" in "Bulk Import Queue" tab where Status = "Pending"
+===============================================================
+
+PURPOSE: Process bulk data imports from CSV uploads or Excel files that have been staged in the Bulk Import Queue — validating, deduplicating, and syncing each row sequentially with rate limiting and error recovery — so teams can import hundreds of records without manual effort.
+
+ZAP 5 · STEP 1 — Load pending import row from trigger:
+From the "Bulk Import Queue" trigger row extract: import_id, file_name, source_system, row_number, record_key, raw_data (JSON of all field values for this row), status
+
+ZAP 5 · STEP 2 — Parse and transform the raw row data (Zapier Code — JavaScript):
+const raw = JSON.parse(raw_data_json);
+const field_map = JSON.parse(field_mapping_json); // load for source_system
+const transformed = {};
+
+field_map.filter(m => m.source_system === source_system || m.source_system === "Excel" || m.source_system === "CSV").forEach(m => {
+  let value = raw[m.source_field_name] || m.default_value || "";
+  const rule = (m.transformation_rule || "").toLowerCase();
+  if (rule.includes("lowercase")) value = value.toLowerCase();
+  if (rule.includes("trim")) value = value.trim();
+  if (rule.includes("capitalise")) value = value.replace(/\b\w/g, c => c.toUpperCase());
+  if (rule.includes("strip non-numeric")) value = value.replace(/\D/g,"");
+  if (rule.includes("parse float")) value = parseFloat(value) || 0;
+  if (rule.includes("parse iso date") && value) {
+    const d = new Date(value);
+    value = isNaN(d.getTime()) ? "" : d.toISOString().split("T")[0];
+  }
+  transformed[m.destination_field_name] = value;
+});
+
+transformed["Source"] = source_system;
+transformed["Import ID"] = import_id;
+transformed["Created At"] = new Date().toISOString();
+
+const record_key_resolved = transformed["Email"] || transformed["Name"] || record_key;
+return { transformed_json: JSON.stringify(transformed), record_key_resolved };
+
+ZAP 5 · STEP 3 — Run validation on transformed data (reuse logic from Zap 2 Step 2):
+Same validation Code step as Zap 2 Step 2 — apply all validation rules to all fields.
+- If validation fails → Google Sheets "Update Row" in Bulk Import Queue: Status = "Failed", Validation Errors = errors → Google Sheets "Create Row" in Master Data Log: Operation Type = "Reject", Validation Status = "Failed" → continue to next row (do NOT stop Zap — bulk import must process all rows)
+
+ZAP 5 · STEP 4 — Deduplication check (same as Zap 2 Step 4):
+- Airtable "Find Record" by Email = record_key_resolved
+- Zapier Tables "Find Record" by Email = record_key_resolved
+- Determine dedup_action: "Create New" / "Update Existing" / "Skip Duplicate"
+- For bulk imports, use a stricter dedup rule: if exact match found AND source_system is the same as the existing record's source → use "Skip Duplicate" (not "Update Existing") to prevent bulk import from overwriting newer data with potentially older imported data
+- If dedup_action = "Skip Duplicate" → Google Sheets "Update Row": Status = "Skipped-Duplicate" → continue to next row
+
+ZAP 5 · STEP 5 — Write to Airtable and Zapier Tables:
+Same as Zap 3 Steps 2 and 3 — create or update records in both systems.
+- Airtable: Create or Update record
+- Zapier Tables: Create or Update record
+- Add Zapier Delay "Wait" step: 500ms (0.5 seconds) between each record to respect Airtable API rate limits (5 requests per second). For Zapier Looping, the delay is added inside the loop.
+
+ZAP 5 · STEP 6 — Update Bulk Import Queue row and log:
+- Google Sheets "Update Row" in Bulk Import Queue: Status = "Completed", Airtable Record ID = airtable_record_id, Zapier Tables Record ID = zt_record_id, Processed At = today ISO
+- Google Sheets "Create Row" in Master Data Log: Operation Type = dedup_action === "Create New" ? "Create" : "Update", Source = source_system + " (Bulk Import)", Destination = "Airtable + Zapier Tables", Record Key = record_key_resolved, Validation Status = "Passed", Notes = "Row [row_number] of [file_name] import [import_id]"
+- Post to Slack #data-ops (batch summary — only once at end of batch, not per row): handled by Zap 6 digest
+
+ZAP 5 · STEP 7 — Post batch completion summary when all rows in an import_id are processed:
+- Google Sheets "Search Rows" in Bulk Import Queue where Import ID = import_id: count rows by status
+- If all rows have Status != "Pending" → post to Slack #data-ops: "Bulk import complete: [file_name] (Import ID: [import_id]) | Total rows: [total] | Completed: [completed] | Failed: [failed] | Skipped (duplicate): [skipped] | Review failures in the Bulk Import Queue tab."
+
+===============================================================
+ZAP 6 — DAILY DATA QUALITY AUDIT DIGEST
+Trigger: Schedule — every day at 7:30 AM
+===============================================================
+
+PURPOSE: Read all data operations from the past 24 hours across the Master Data Log, calculate data quality and throughput metrics, surface validation failures and unresolved duplicates needing manual attention, and deliver a structured daily audit report to the data team.
+
+ZAP 6 · STEP 1 — Load yesterday's operations from Master Data Log:
+- Google Sheets "Get Many Rows" from "Master Data Log" where Timestamp >= yesterday 00:00 AND Timestamp <= yesterday 23:59
+- Google Sheets "Get Many Rows" from "Dedup Tracker" where Timestamp >= yesterday 00:00
+- Google Sheets "Get Many Rows" from "Change Log" where Timestamp >= yesterday 00:00
+- Google Sheets "Get Many Rows" from "Pending Validation" where Status = "Flagged — Manual Review Needed" (all unresolved, not just yesterday)
+
+ZAP 6 · STEP 2 — Calculate data quality metrics (Zapier Code — JavaScript):
+const ops = JSON.parse(master_log_json);
+const dedups = JSON.parse(dedup_log_json);
+const changes = JSON.parse(change_log_json);
+const flagged = JSON.parse(flagged_records_json);
+
+const total = ops.length;
+const created = ops.filter(r => r.fields["Operation Type"] === "Create").length;
+const updated = ops.filter(r => r.fields["Operation Type"] === "Update").length;
+const rejected = ops.filter(r => r.fields["Operation Type"] === "Reject").length;
+const bulk_imports = ops.filter(r => (r.fields["Source"]||"").includes("Bulk Import")).length;
+
+// Validation metrics
+const validation_passed = ops.filter(r => r.fields["Validation Status"] === "Passed").length;
+const validation_failed = ops.filter(r => r.fields["Validation Status"] === "Failed").length;
+const validation_warnings = ops.filter(r => r.fields["Validation Status"] === "Warning").length;
+const data_quality_rate = total > 0 ? Math.round(validation_passed / total * 100) : 100;
+
+// Dedup metrics
+const duplicates_found = dedups.filter(r => r.fields["Match Found"] === "Y").length;
+const exact_matches = dedups.filter(r => r.fields["Match Confidence"] === "Exact").length;
+const fuzzy_flags = dedups.filter(r => r.fields["Match Confidence"] === "Fuzzy").length;
+
+// Source breakdown
+const by_source = {};
+ops.forEach(r => { const s = r.fields["Source"]||"Unknown"; by_source[s]=(by_source[s]||0)+1; });
+const source_breakdown = Object.entries(by_source).map(([k,v])=>k+": "+v).join(" | ");
+
+// Most changed fields
+const field_change_counts = {};
+changes.forEach(r => { const f = r.fields["Field Name"]||"Unknown"; field_change_counts[f]=(field_change_counts[f]||0)+1; });
+const top_changed_fields = Object.entries(field_change_counts).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([k,v])=>k+"("+v+")").join(", ");
+
+// Common validation errors
+const error_counts = {};
+ops.filter(r => r.fields["Validation Errors"]).forEach(r => {
+  (r.fields["Validation Errors"]||"").split("|").forEach(e => {
+    const key = e.trim().split(":")[0]; if(key) error_counts[key]=(error_counts[key]||0)+1;
+  });
+});
+const top_errors = Object.entries(error_counts).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([k,v])=>k+"("+v+")").join(", ");
+
+return {
+  total, created, updated, rejected, bulk_imports,
+  validation_passed, validation_failed, validation_warnings, data_quality_rate,
+  duplicates_found, exact_matches, fuzzy_flags,
+  pending_manual_review: flagged.length,
+  source_breakdown, top_changed_fields, top_errors
+};
+
+ZAP 6 · STEP 3 — Update Daily Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Daily Digest Summary":
+  Date = yesterday formatted, Total Records Processed = total, Created = created, Updated = updated, Rejected = rejected, Duplicates Skipped = exact_matches, Validation Errors = validation_failed, Warnings = validation_warnings, Sources Breakdown = source_breakdown, Notes = top_errors
+
+ZAP 6 · STEP 4 — Post daily digest to Slack #data-ops:
+- Post structured message:
+  "DAILY DATA ENTRY REPORT — [yesterday date]
+  ─────────────────────────────
+  Total operations: [total] | Created: [created] | Updated: [updated] | Rejected: [rejected]
+  Bulk import rows: [bulk_imports]
+  ─────────────────────────────
+  Data quality rate: [data_quality_rate]%
+  Validation: [validation_passed] passed | [validation_failed] failed | [validation_warnings] warnings
+  ─────────────────────────────
+  Deduplication: [duplicates_found] duplicates found | [exact_matches] auto-merged | [fuzzy_flags] flagged for review
+  Records pending manual review: [pending_manual_review] — [pending_manual_review > 0 ? 'ACTION REQUIRED' : 'All clear']
+  ─────────────────────────────
+  Top data sources: [source_breakdown]
+  Most changed fields: [top_changed_fields]
+  Top validation errors: [top_errors or 'None']"
+- If pending_manual_review > 0: also DM to data owner Slack ID: "[pending_manual_review] records are flagged for manual deduplication review in the Pending Validation tab. Please resolve to unblock their sync."
+- If data_quality_rate < 90: post to Slack #data-errors: "Data quality alert: quality rate dropped to [data_quality_rate]% yesterday (below 90% threshold). [validation_failed] records rejected. Top errors: [top_errors]. Please review validation rules and source data."
+
+ZAP 6 · STEP 5 — Send Gmail digest to data team:
+- Gmail "Send Email" to data team distribution list:
+  Subject: "Daily Data Entry Report — [data_quality_rate]% Quality Rate — [yesterday date]"
+  Body: full digest with all metrics, error details, pending manual reviews list (names/emails of flagged records), and direct links to the Master Data Log and Pending Validation tabs in Google Sheets
+
+ZAP 6 · STEP 6 — Weekly cleanup (if today is Monday): archive old completed staging rows:
+- Zapier Filter: only proceed if today = Monday
+- Google Sheets "Get Many Rows" from "Pending Validation" where Status IN ("Synced", "Rejected — Validation Failed") AND Created At <= 7 days ago
+- For each old row: Google Sheets "Delete Row" (or move to an "Archive" tab by copying + deleting)
+- Post to Slack #data-ops: "Weekly cleanup: [n] old staging rows archived from Pending Validation tab."
+
+===============================================================
+GLOBAL ERROR HANDLING (all six Zaps):
+===============================================================
+- After every Airtable "Create Record" or "Update Record" action, use a Zapier Filter to confirm a valid Airtable record ID was returned; if empty → log to Master Data Log: Operation Type = "Error", Notes = "Airtable write failed — no record ID returned"; post to Slack #data-errors: "Airtable sync failed for record [record_key] in [Zap name]. Manual retry required."; do not stop the Zap — still attempt Zapier Tables write
+- After every Zapier Tables action, confirm valid record ID returned; if empty → log error; continue without stopping
+- After every Excel action, confirm response indicates success; if error → log and continue; flag "Excel sync pending" in Master Data Log Notes
+- If Google Sheets "Find Row" or "Lookup Row" returns empty in Zap 4 (no existing record found for change detection) → treat as a new record; create a "Pending Validation" row and stop Zap 4 so Zaps 2 and 3 handle the creation
+- For Zap 5 bulk imports: never stop the Zap on a single row failure — always log the error to the Bulk Import Queue row and continue to the next row. Bulk imports must complete all rows regardless of individual failures
+- If Slack post fails → continue without stopping; Slack failures should never block data operations
+- If Gmail send fails → log to Master Data Log Notes; retry will not occur automatically — data ops team should monitor Master Data Log for important failures
+- All six Zaps must have Zapier's built-in error notification emails enabled, directed to the data owner's email address
+- For Zap 4 (change detection scheduled version): add a startup Filter confirming the source tracking sheet has at least one "Synced" row before running the change comparison; if no synced rows exist yet, stop gracefully
+- Add a Zapier Delay "Wait" of 500ms between consecutive Airtable writes in any Zap that processes multiple records in a loop to avoid Airtable's 5 requests/second rate limit
+- If any Zap runs for more than 25 minutes (Zapier's execution limit), it will be automatically stopped. For bulk imports, ensure Zap 5 processes one row per trigger (not a loop of all rows) — the "New Row" trigger in the Bulk Import Queue will fire separately for each staged row, naturally distributing the workload
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Report Generation
+
+Zapier Prompt
+Build a report generation automation called "Report Generation" that automatically pulls metrics from Google Sheets and Databox on a defined schedule, calculates period-over-period trends and variance, assembles structured daily, weekly, and monthly reports, distributes them to the right audiences via Slack and Gmail with Looker Studio dashboard links, fires real-time KPI threshold alerts when metrics breach defined limits, handles on-demand report requests, archives every report to Google Sheets with a full audit trail, and detects data freshness issues before sending — so leadership always has insights without anyone lifting a finger.
+
+ZAPIER APPS TO USE:
+- Google Sheets (get many rows, lookup row, create row, update row — data source + report archive + config store)
+- Databox (push custom metric, get databox via HTTP API — metric source and KPI tracking destination)
+- Slack (post to channel, DM to individual — report distribution and real-time alerts)
+- Gmail (send email with formatted report — scheduled distribution to leadership)
+- Looker Studio (share report link — embedded as URL in Slack and Gmail distributions; no native Zapier integration needed, use pre-built shareable URLs stored in config)
+- Google Drive (create file from template, share file — optional: generate Google Doc snapshots of reports for archival)
+
+BUILD AS SIX SEPARATE ZAPS. Google Sheets serves as the data warehouse (source of all metrics), configuration store (report config, KPI thresholds, distribution lists, Looker Studio URLs), and report archive. All six Zaps write completed report records to a shared Report Master Log.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Report Generation Engine" with the following tabs:
+
+1. "Report Master Log" — one row per report generated, updated by all Zaps
+   Columns: Report ID | Report Type (Daily/Weekly/Monthly/KPI Alert/On-Demand) | Report Name | Period Covered (e.g. "Week of Mar 17") | Generated At | Status (Generating/Complete/Failed/Skipped-Stale Data) | Slack Sent (Y/N) | Slack Channel | Email Sent (Y/N) | Email Recipients | Databox Pushed (Y/N) | Looker Studio URL | Google Sheets Snapshot URL | Total Metrics Included | Threshold Breaches | Data Freshness Status | Notes
+
+2. "Metrics Data" — the primary data source tab where all your metrics live
+   Columns: Date | Metric Name | Value | Previous Period Value | Target | Unit (%, $, count, etc.) | Category (Revenue/Growth/Engagement/Operations/etc.) | Source System | Last Updated | Notes
+   This tab is updated by your data pipelines, other Zaps, or manual entry. All report Zaps read from here.
+   Example rows:
+   "2026-03-21 | MRR | 48500 | 45200 | 50000 | $ | Revenue | Stripe | 2026-03-21 08:00"
+   "2026-03-21 | New Signups | 142 | 128 | 150 | count | Growth | Product DB | 2026-03-21 08:00"
+   "2026-03-21 | Churn Rate | 2.1 | 2.4 | 2.0 | % | Retention | Stripe | 2026-03-21 08:00"
+   "2026-03-21 | Support Tickets | 38 | 44 | 35 | count | Operations | Zendesk | 2026-03-21 08:00"
+   "2026-03-21 | Email Open Rate | 31.4 | 28.7 | 30.0 | % | Marketing | Mailchimp | 2026-03-21 08:00"
+
+3. "Report Config" — defines every report's schedule, metrics, and distribution
+   Columns: Report ID | Report Name | Report Type | Schedule (cron-style description) | Metric Names (comma-separated — these must match Metric Name column in Metrics Data) | Slack Channel | Slack Message Template | Email Subject Template | Email Recipients (comma-separated) | Looker Studio URL | Include Trend (Y/N) | Include Targets (Y/N) | Include Commentary (Y/N) | Max Staleness Hours | Active (Y/N) | Notes
+   Pre-populate:
+   "RPT-001 | Daily Operations Report | Daily | Every weekday 8:00 AM | MRR,New Signups,Churn Rate,Support Tickets,Email Open Rate | #daily-metrics | Daily metrics for [date] | Daily Ops Report — [date] | ops@company.com,ceo@company.com | https://lookerstudio.google.com/u/0/reporting/[your-daily-id] | Y | Y | N | 4 | Y"
+   "RPT-002 | Weekly Business Review | Weekly | Every Monday 7:30 AM | MRR,New Signups,Churn Rate,CAC,LTV,NPS,Support Tickets | #weekly-review | Weekly business metrics — week of [week_start] | Weekly Business Review — [week_start] | leadership@company.com | https://lookerstudio.google.com/u/0/reporting/[your-weekly-id] | Y | Y | Y | 48 | Y"
+   "RPT-003 | Monthly Executive Report | Monthly | 1st of each month 7:00 AM | MRR,ARR,New Customers,Churn Rate,NPS,CAC,LTV,Headcount | #leadership | Monthly Executive Report — [month_year] | Monthly Executive Report — [month_year] | board@company.com,ceo@company.com,cfo@company.com | https://lookerstudio.google.com/u/0/reporting/[your-monthly-id] | Y | Y | Y | 168 | Y"
+
+4. "KPI Thresholds" — defines alert rules for real-time metric monitoring
+   Columns: Threshold ID | Metric Name | Condition (above/below/equals/change_pct) | Threshold Value | Comparison Period (current/daily/weekly) | Severity (Info/Warning/Critical) | Alert Channel | Alert Email | Alert Message Template | Cooldown Hours (min hours between repeat alerts) | Active (Y/N) | Last Alerted At | Notes
+   Example rows:
+   "TH-001 | Churn Rate | above | 3.0 | current | Critical | #alerts-critical | ops@company.com | Churn rate has breached 3.0% — immediate review needed | 24 | Y"
+   "TH-002 | MRR | below | 40000 | current | Warning | #alerts-warning | cfo@company.com | MRR dropped below $40k threshold | 12 | Y"
+   "TH-003 | New Signups | change_pct | -20 | daily | Warning | #alerts-warning | growth@company.com | Signups dropped >20% vs yesterday | 8 | Y"
+   "TH-004 | Support Tickets | above | 60 | current | Critical | #alerts-critical | support@company.com | Support ticket volume critical — above 60 | 4 | Y"
+
+5. "Distribution Lists" — maps report IDs to recipient email addresses and Slack users
+   Columns: Report ID | Recipient Type (Email/Slack Channel/Slack DM) | Recipient Address | Name | Frequency Override | Active (Y/N) | Notes
+
+6. "Report Archive" — append-only record of every report's content for historical reference
+   Columns: Report ID | Report Name | Report Type | Period | Generated At | Metrics Snapshot (JSON) | Slack Message Sent | Email Body Sent | Status | Notes
+
+7. "Data Freshness Log" — tracks when each metric was last updated
+   Columns: Metric Name | Last Updated | Expected Refresh Interval Hours | Freshness Status (Fresh/Stale/Missing) | Last Checked | Notes
+
+===============================================================
+ZAP 1 — DAILY REPORT GENERATION & DISTRIBUTION
+Trigger: Schedule — every weekday at 8:00 AM
+===============================================================
+
+PURPOSE: Pull all daily metrics from the Metrics Data sheet, calculate day-over-day trends and variance against targets, detect data freshness issues, assemble a structured daily report, push summary KPIs to Databox for dashboard tracking, post a formatted digest to the configured Slack channel, send a formatted Gmail to daily recipients, and archive the report — all automatically every morning.
+
+ZAP 1 · STEP 1 — Load report configuration:
+- Google Sheets "Lookup Row" in "Report Config" where Report ID = "RPT-001" AND Active = "Y"
+- Extract: report_name, metric_names (split comma-separated to array), slack_channel, email_subject_template, email_recipients (split to array), looker_studio_url, include_trend, include_targets, max_staleness_hours
+
+ZAP 1 · STEP 2 — Load today's and yesterday's metrics (Zapier Code + Google Sheets):
+- Google Sheets "Get Many Rows" from "Metrics Data" where Date >= yesterday AND Date <= today
+- Use a Zapier Code step to organise:
+const rows = JSON.parse(metrics_rows_json);
+const today_str = new Date().toISOString().split("T")[0];
+const yesterday = new Date(); yesterday.setDate(yesterday.getDate()-1);
+const yesterday_str = yesterday.toISOString().split("T")[0];
+const report_metrics = metric_names_array; // from Step 1
+
+const today_metrics = {};
+const yesterday_metrics = {};
+
+rows.forEach(r => {
+  const name = r.fields["Metric Name"];
+  const date = r.fields["Date"];
+  const value = parseFloat(r.fields["Value"]) || 0;
+  if (report_metrics.includes(name)) {
+    if (date === today_str) today_metrics[name] = { value, target: parseFloat(r.fields["Target"])||null, unit: r.fields["Unit"]||"", category: r.fields["Category"]||"", source: r.fields["Source System"]||"", last_updated: r.fields["Last Updated"]||"" };
+    if (date === yesterday_str) yesterday_metrics[name] = { value };
+  }
+});
+return { today_metrics_json: JSON.stringify(today_metrics), yesterday_metrics_json: JSON.stringify(yesterday_metrics), today_str, yesterday_str };
+
+ZAP 1 · STEP 3 — Check data freshness (Zapier Code — JavaScript):
+const today_metrics = JSON.parse(today_metrics_json);
+const max_stale_hours = parseInt(max_staleness_hours) || 4;
+const now = new Date();
+const stale_metrics = [];
+const missing_metrics = [];
+
+metric_names_array.forEach(name => {
+  if (!today_metrics[name]) {
+    missing_metrics.push(name);
+    return;
+  }
+  const last_updated_str = today_metrics[name].last_updated;
+  if (last_updated_str) {
+    const last_updated = new Date(last_updated_str);
+    const hours_since_update = (now - last_updated) / 3600000;
+    if (hours_since_update > max_stale_hours) stale_metrics.push(name + " (" + Math.round(hours_since_update) + "h ago)");
+  }
+});
+
+const has_stale = stale_metrics.length > 0;
+const has_missing = missing_metrics.length > 0;
+const data_freshness_status = has_missing ? "Missing Data" : has_stale ? "Stale Data" : "Fresh";
+const freshness_warning = has_missing ? "MISSING: " + missing_metrics.join(", ") : has_stale ? "STALE: " + stale_metrics.join(", ") : "";
+
+// Proceed even with stale data — but flag clearly in report
+return { data_freshness_status, freshness_warning, stale_metrics: stale_metrics.join(", "), missing_metrics: missing_metrics.join(", "), has_stale, has_missing };
+
+ZAP 1 · STEP 4 — Calculate trends and build metrics narrative (Zapier Code — JavaScript):
+const today_m = JSON.parse(today_metrics_json);
+const yesterday_m = JSON.parse(yesterday_metrics_json);
+const report_date = new Date().toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric", year:"numeric" });
+const report_id = "RPT-001-" + new Date().toISOString().split("T")[0].replace(/-/g,"");
+
+const metric_lines = [];
+const databox_pushes = [];
+let threshold_breaches = 0;
+
+metric_names_array.forEach(name => {
+  const today = today_m[name];
+  if (!today) { metric_lines.push("• " + name + ": No data"); return; }
+
+  const current = today.value;
+  const prev = yesterday_m[name]?.value;
+  const target = today.target;
+  const unit = today.unit;
+
+  // Format value
+  const format_val = (v, u) => u === "$" ? "$" + v.toLocaleString() : u === "%" ? v.toFixed(1) + "%" : v.toLocaleString() + (u && u !== "count" ? " " + u : "");
+  const current_str = format_val(current, unit);
+
+  // Trend
+  let trend_str = "";
+  let trend_emoji = "";
+  if (prev !== undefined && prev !== null) {
+    const change = current - prev;
+    const change_pct = prev !== 0 ? ((change / prev) * 100).toFixed(1) : "N/A";
+    const direction = change > 0 ? "▲" : change < 0 ? "▼" : "→";
+    // Determine if up is good or bad (for churn: up is bad; for revenue: up is good)
+    const inverse_metrics = ["churn rate", "support tickets", "cac", "bounce rate"];
+    const is_inverse = inverse_metrics.some(k => name.toLowerCase().includes(k));
+    trend_emoji = change === 0 ? "→" : (change > 0 && !is_inverse) || (change < 0 && is_inverse) ? "✅" : "⚠️";
+    trend_str = ` ${direction} ${format_val(Math.abs(change), unit)} (${change_pct}% vs yesterday)`;
+  }
+
+  // Target comparison
+  let target_str = "";
+  if (target) {
+    const vs_target_pct = target !== 0 ? ((current / target) * 100).toFixed(0) : "N/A";
+    const on_track = current >= target;
+    target_str = ` | Target: ${format_val(target, unit)} (${vs_target_pct}% achieved ${on_track ? "✅" : "❌"})`;
+  }
+
+  metric_lines.push(`${trend_emoji} *${name}*: ${current_str}${trend_str}${target_str}`);
+  databox_pushes.push({ metric: name, value: current, date: today_str });
+});
+
+const metrics_narrative = metric_lines.join("\n");
+return { metrics_narrative, databox_pushes_json: JSON.stringify(databox_pushes), report_id, report_date, threshold_breaches };
+
+ZAP 1 · STEP 5 — Push metrics to Databox (Zapier HTTP POST per metric):
+For each item in databox_pushes array (use Zapier Looping or individual steps for key metrics):
+- HTTP POST to Databox Push API: https://push.databox.com/
+  Authorization: Basic [base64 encoded token from Databox Settings + ":"]
+  Content-Type: application/json
+  Body:
+  {
+    "data": [
+      {
+        "$[metric_name_slug]": [current_value],
+        "date": "[today_str]"
+      }
+    ]
+  }
+  Note: Databox metric keys must be pre-configured in your Databox account. The $key format must match exactly. Replace spaces with underscores and lowercase: "MRR" → "$mrr", "New Signups" → "$new_signups", "Churn Rate" → "$churn_rate"
+- Use a Zapier Filter after each push to confirm HTTP 200 response; if non-200 → log to Report Master Log Notes "Databox push failed for [metric_name]" and continue
+
+ZAP 1 · STEP 6 — Post to Slack:
+- Slack post to slack_channel (from Report Config):
+  Message:
+  "*[report_name] — [report_date]*
+  [has_stale or has_missing ? '⚠️ Data freshness warning: ' + freshness_warning + '\n' : '']
+  ─────────────────────────────
+  [metrics_narrative]
+  ─────────────────────────────
+  [looker_studio_url ? '📊 Full dashboard: ' + looker_studio_url : '']
+  [threshold_breaches > 0 ? '🚨 ' + threshold_breaches + ' KPI threshold breach(es) detected — check #alerts-critical' : '']"
+
+ZAP 1 · STEP 7 — Send Gmail:
+- Gmail "Send Email":
+  To: email_recipients (comma-separated)
+  Subject: email_subject_template with [report_date] substituted
+  Body (formatted plain text):
+  "[report_name]
+  [report_date]
+  [data_freshness_status != 'Fresh' ? 'DATA FRESHNESS WARNING: ' + freshness_warning + '\n\n' : '']
+
+  TODAY'S METRICS:
+  [metric lines formatted for email — same data as Slack but without emoji for clean email rendering]
+
+  FULL DASHBOARD:
+  [looker_studio_url]
+
+  This report was automatically generated. Reply to this email to request a custom report or data correction."
+  Apply Gmail label: "Auto-Reports / Daily"
+
+ZAP 1 · STEP 8 — Archive and log:
+- Google Sheets "Create Row" in "Report Archive": Report ID = report_id, Report Name = report_name, Report Type = "Daily", Period = report_date, Generated At = today ISO, Metrics Snapshot = today_metrics_json, Slack Message Sent = slack_channel, Email Body Sent = "[metrics_narrative first 500 chars]", Status = "Complete"
+- Google Sheets "Create Row" in "Report Master Log": all fields populated, Status = "Complete", Data Freshness Status = data_freshness_status
+- Update "Data Freshness Log": for each metric, update Last Checked = today ISO, Freshness Status = data_freshness_status
+
+===============================================================
+ZAP 2 — WEEKLY REPORT GENERATION & DISTRIBUTION
+Trigger: Schedule — every Monday at 7:30 AM
+===============================================================
+
+PURPOSE: Pull the past 7 days of metrics, aggregate to weekly totals and averages, calculate week-over-week trends, generate a comprehensive weekly business review, include commentary on significant movements, post to Slack and email to leadership, and update Databox with weekly aggregate KPIs.
+
+ZAP 2 · STEP 1 — Load weekly report config:
+- Google Sheets "Lookup Row" in "Report Config" where Report ID = "RPT-002" AND Active = "Y"
+- Extract all config fields
+
+ZAP 2 · STEP 2 — Load last 14 days of metrics for WoW comparison:
+- Google Sheets "Get Many Rows" from "Metrics Data" where Date >= 14 days ago
+- Use a Zapier Code step to aggregate into current week (last 7 days) and prior week (8–14 days ago):
+const rows = JSON.parse(metrics_rows_json);
+const today = new Date();
+const week_start = new Date(today); week_start.setDate(today.getDate() - 6);
+const prev_week_start = new Date(today); prev_week_start.setDate(today.getDate() - 13);
+const report_metrics = metric_names_array;
+
+const current_week = {}; // metric → {sum, count, latest, target, unit, category}
+const prior_week = {};   // metric → {sum, count}
+
+rows.forEach(r => {
+  const name = r.fields["Metric Name"];
+  const date = new Date(r.fields["Date"]);
+  const value = parseFloat(r.fields["Value"]) || 0;
+  if (!report_metrics.includes(name)) return;
+
+  if (date >= week_start && date <= today) {
+    if (!current_week[name]) current_week[name] = { sum: 0, count: 0, latest: 0, target: parseFloat(r.fields["Target"])||null, unit: r.fields["Unit"]||"", category: r.fields["Category"]||"" };
+    current_week[name].sum += value;
+    current_week[name].count++;
+    current_week[name].latest = value; // last seen value for rate metrics
+  }
+  if (date >= prev_week_start && date < week_start) {
+    if (!prior_week[name]) prior_week[name] = { sum: 0, count: 0 };
+    prior_week[name].sum += value;
+    prior_week[name].count++;
+  }
+});
+
+// For rate/percentage metrics use average; for count/$ metrics use sum
+const rate_metrics = ["Churn Rate", "Email Open Rate", "NPS", "CAC"]; // configurable
+const weekly_totals = {};
+const prior_totals = {};
+
+Object.entries(current_week).forEach(([name, data]) => {
+  weekly_totals[name] = rate_metrics.includes(name) ? data.sum / Math.max(data.count, 1) : data.sum;
+});
+Object.entries(prior_week).forEach(([name, data]) => {
+  prior_totals[name] = rate_metrics.includes(name) ? data.sum / Math.max(data.count, 1) : data.sum;
+});
+
+const week_start_formatted = week_start.toLocaleDateString("en-US", { month:"short", day:"numeric" });
+const week_end_formatted = today.toLocaleDateString("en-US", { month:"short", day:"numeric", year:"numeric" });
+const report_id = "RPT-002-" + today.toISOString().split("T")[0].replace(/-/g,"");
+
+return { weekly_totals_json: JSON.stringify(weekly_totals), prior_totals_json: JSON.stringify(prior_totals), current_week_json: JSON.stringify(current_week), week_start_formatted, week_end_formatted, report_id };
+
+ZAP 2 · STEP 3 — Check data freshness (same pattern as Zap 1 Step 3 but with 48-hour max staleness):
+Use max_staleness_hours = 48 from Report Config RPT-002.
+
+ZAP 2 · STEP 4 — Calculate WoW trends, target attainment, and auto-commentary (Zapier Code — JavaScript):
+const weekly = JSON.parse(weekly_totals_json);
+const prior = JSON.parse(prior_totals_json);
+const current_week_detail = JSON.parse(current_week_json);
+
+const metric_sections = [];
+const highlights = [];   // positive movements
+const concerns = [];     // negative movements
+const databox_pushes = [];
+const report_date_range = week_start_formatted + " – " + week_end_formatted;
+
+metric_names_array.forEach(name => {
+  const curr = weekly[name];
+  const prev = prior[name];
+  if (curr === undefined) return;
+
+  const meta = current_week_detail[name] || {};
+  const unit = meta.unit || "";
+  const target = meta.target;
+  const category = meta.category || "General";
+
+  const format_val = (v, u) => u === "$" ? "$" + Math.round(v).toLocaleString() : u === "%" ? v.toFixed(1) + "%" : Math.round(v).toLocaleString() + (u && u !== "count" ? " " + u : "");
+
+  let wow_str = "";
+  let wow_pct = 0;
+  if (prev !== undefined && prev !== null && prev !== 0) {
+    wow_pct = ((curr - prev) / prev) * 100;
+    const direction = wow_pct > 0 ? "▲" : wow_pct < 0 ? "▼" : "→";
+    wow_str = ` ${direction} ${Math.abs(wow_pct).toFixed(1)}% WoW`;
+  }
+
+  const target_str = target ? ` | Target: ${format_val(target, unit)} (${target !== 0 ? Math.round(curr/target*100) : "N/A"}%)` : "";
+  const inverse_metrics = ["churn rate", "support tickets", "cac", "bounce rate"];
+  const is_inverse = inverse_metrics.some(k => name.toLowerCase().includes(k));
+  const is_positive = wow_pct > 0;
+  const is_good = (is_positive && !is_inverse) || (!is_positive && is_inverse);
+
+  const status_emoji = Math.abs(wow_pct) < 1 ? "→" : is_good ? "✅" : "⚠️";
+  metric_sections.push(`${status_emoji} *${name}* [${category}]: ${format_val(curr, unit)}${wow_str}${target_str}`);
+
+  // Auto-commentary for significant movements (>10% change)
+  if (Math.abs(wow_pct) >= 10) {
+    const direction_word = is_positive ? "increased" : "decreased";
+    if (is_good) highlights.push(`${name} ${direction_word} ${Math.abs(wow_pct).toFixed(1)}% week-over-week to ${format_val(curr, unit)}.`);
+    else concerns.push(`${name} ${direction_word} ${Math.abs(wow_pct).toFixed(1)}% week-over-week to ${format_val(curr, unit)} — monitor closely.`);
+  }
+
+  databox_pushes.push({ metric: "weekly_" + name.toLowerCase().replace(/\s+/g,"_"), value: curr });
+});
+
+const commentary = [
+  highlights.length > 0 ? "Highlights:\n" + highlights.map(h => "• " + h).join("\n") : "",
+  concerns.length > 0 ? "Areas to watch:\n" + concerns.map(c => "• " + c).join("\n") : ""
+].filter(Boolean).join("\n\n");
+
+return { metric_sections: metric_sections.join("\n"), commentary, highlights_count: highlights.length, concerns_count: concerns.length, databox_pushes_json: JSON.stringify(databox_pushes), report_date_range, report_id };
+
+ZAP 2 · STEP 5 — Push weekly aggregates to Databox (same HTTP pattern as Zap 1 Step 5, but keyed with "weekly_" prefix).
+
+ZAP 2 · STEP 6 — Post to Slack #weekly-review:
+- Slack post:
+  "*Weekly Business Review — [report_date_range]*
+  [freshness_warning ? '⚠️ ' + freshness_warning + '\n' : '']
+  ─────────────────────────────
+  [metric_sections]
+  ─────────────────────────────
+  [commentary ? commentary : '']
+  ─────────────────────────────
+  📊 Full dashboard: [looker_studio_url]
+  📋 Historical data: [google_sheets_data_url — link to Metrics Data tab]"
+
+ZAP 2 · STEP 7 — Send Gmail weekly report:
+- Gmail "Send Email":
+  To: email_recipients
+  Subject: email_subject_template with [report_date_range] substituted
+  Body (formatted plain text including metric lines and commentary)
+  Apply Gmail label: "Auto-Reports / Weekly"
+
+ZAP 2 · STEP 8 — Archive and log:
+Same pattern as Zap 1 Step 8 — write to Report Archive and Report Master Log with Report Type = "Weekly", Period = report_date_range.
+
+===============================================================
+ZAP 3 — MONTHLY EXECUTIVE REPORT
+Trigger: Schedule — 1st of every month at 7:00 AM
+===============================================================
+
+PURPOSE: Aggregate the full previous month's metrics, calculate month-over-month and year-over-year trends where available, build an executive-level report with target attainment scores, narrative highlights, and Looker Studio dashboard link, distribute to the board and executive team via Gmail, post a condensed summary to the leadership Slack channel, and create a Google Sheets snapshot tab for permanent record.
+
+ZAP 3 · STEP 1 — Load monthly report config:
+- Google Sheets "Lookup Row" in "Report Config" where Report ID = "RPT-003" AND Active = "Y"
+- Extract all config fields; determine previous month dates:
+  const today = new Date();
+  const prev_month_start = new Date(today.getFullYear(), today.getMonth()-1, 1);
+  const prev_month_end = new Date(today.getFullYear(), today.getMonth(), 0);
+  const prev_prev_month_start = new Date(today.getFullYear(), today.getMonth()-2, 1);
+  const month_name = prev_month_start.toLocaleDateString("en-US", { month:"long", year:"numeric" });
+
+ZAP 3 · STEP 2 — Load previous two months of metrics for MoM comparison:
+- Google Sheets "Get Many Rows" from "Metrics Data" where Date >= first day of 2 months ago
+- Aggregate into current_month and prior_month using same aggregation logic as Zap 2 Step 2 but with monthly date boundaries
+
+ZAP 3 · STEP 3 — Check data freshness (max_staleness_hours = 168 from config — 7 days for monthly):
+If any metric is missing for the previous month → flag as "Incomplete Data" but still generate report for available metrics; note missing metrics in the report
+
+ZAP 3 · STEP 4 — Calculate MoM trends and target attainment with executive narrative (Zapier Code — JavaScript):
+Same aggregation pattern as Zap 2 Step 4 but comparing current_month vs prior_month.
+Additionally calculate:
+- Overall target attainment score: count metrics at or above target / total metrics with targets → percentage
+- Scorecard: for each metric, classify as "Exceeded" / "On Track" / "Off Track" / "No Data"
+- Executive summary line: generate a one-line summary of the month based on key movements
+
+const scorecard = {};
+let metrics_on_track = 0, metrics_off_track = 0, metrics_no_target = 0;
+metric_names_array.forEach(name => {
+  const curr = monthly_totals[name];
+  const target = monthly_targets[name];
+  if (curr === undefined) { scorecard[name] = "No Data"; return; }
+  if (!target) { scorecard[name] = "No Target"; metrics_no_target++; return; }
+  const inverse = ["churn rate","cac","bounce rate"].some(k => name.toLowerCase().includes(k));
+  const exceeds = inverse ? curr <= target * 0.9 : curr >= target * 1.1;
+  const on_track = inverse ? curr <= target : curr >= target;
+  if (exceeds) { scorecard[name] = "Exceeded"; metrics_on_track++; }
+  else if (on_track) { scorecard[name] = "On Track"; metrics_on_track++; }
+  else { scorecard[name] = "Off Track"; metrics_off_track++; }
+});
+
+const overall_attainment = (metrics_on_track + metrics_off_track) > 0
+  ? Math.round(metrics_on_track / (metrics_on_track + metrics_off_track) * 100) : 0;
+
+const exec_summary = `${month_name}: ${metrics_on_track} of ${metrics_on_track + metrics_off_track} targets met (${overall_attainment}% attainment). ${highlights.length > 0 ? "Key wins: " + highlights.slice(0,2).join("; ") + "." : ""} ${concerns.length > 0 ? "Watch items: " + concerns.slice(0,2).join("; ") + "." : ""}`;
+
+return { scorecard_json: JSON.stringify(scorecard), overall_attainment, exec_summary, metrics_on_track, metrics_off_track, metrics_no_target, report_id };
+
+ZAP 3 · STEP 5 — Create a Google Sheets snapshot tab for this month's report:
+- Google Sheets "Create Spreadsheet" (or use an existing archive workbook): create a new tab named "[month_name] Executive Report" in a dedicated "Monthly Reports Archive" Google Sheet
+- Google Sheets "Create Row" multiple times to write the full metrics table to this tab (one row per metric with: Metric, Value, Prior Month, MoM Change, Target, Attainment Status)
+- This creates a permanent, human-readable snapshot of every monthly report
+
+ZAP 3 · STEP 6 — Post condensed summary to Slack #leadership:
+- Slack post (condensed for executive audience):
+  "*Monthly Executive Report — [month_name]*
+  Overall Target Attainment: *[overall_attainment]%* ([metrics_on_track] of [metrics_on_track + metrics_off_track] targets met)
+  ─────────────────────────────
+  [metric_sections — full list with MoM trends]
+  ─────────────────────────────
+  Executive summary: [exec_summary]
+  ─────────────────────────────
+  📊 Full executive dashboard: [looker_studio_url]
+  📋 Monthly snapshot: [google_sheets_snapshot_url]"
+
+ZAP 3 · STEP 7 — Send Gmail to executive team and board:
+- Gmail "Send Email":
+  To: email_recipients (board and executive distribution list)
+  Subject: email_subject_template with [month_name] substituted
+  Body (comprehensive plain text including full metrics table, scorecard, MoM and YoY trends where available, executive summary, and Looker Studio link)
+  Apply Gmail label: "Auto-Reports / Monthly Executive"
+
+ZAP 3 · STEP 8 — Push monthly KPIs to Databox with "monthly_" prefix and archive:
+- Databox HTTP pushes for all monthly aggregates (same pattern as Zap 2 Step 5)
+- Google Sheets "Create Row" in Report Archive and Report Master Log with all monthly report details
+
+===============================================================
+ZAP 4 — KPI THRESHOLD ALERT (REAL-TIME)
+Trigger: Schedule — every 2 hours on weekdays (8AM, 10AM, 12PM, 2PM, 4PM, 6PM)
+===============================================================
+
+PURPOSE: Scan all metrics in the Metrics Data sheet against defined thresholds in the KPI Thresholds config, detect any breaches (above, below, or percentage change violations), respect cooldown windows to prevent alert spam, fire immediate alerts to the right Slack channel and email, and push the breached metric to Databox with a breach flag.
+
+ZAP 4 · STEP 1 — Load latest metrics (today's rows only):
+- Google Sheets "Get Many Rows" from "Metrics Data" where Date = today
+- Build today_metrics object (same pattern as Zap 1 Step 2)
+- Also load yesterday_metrics for change_pct comparisons
+
+ZAP 4 · STEP 2 — Load all active KPI thresholds:
+- Google Sheets "Get Many Rows" from "KPI Thresholds" where Active = "Y"
+
+ZAP 4 · STEP 3 — Evaluate all thresholds (Zapier Code — JavaScript):
+const today_m = JSON.parse(today_metrics_json);
+const yesterday_m = JSON.parse(yesterday_metrics_json);
+const thresholds = JSON.parse(thresholds_json);
+const now = new Date();
+const breaches = [];
+
+thresholds.forEach(t => {
+  const metric_name = t.fields["Metric Name"];
+  const condition = (t.fields["Condition"]||"").toLowerCase();
+  const threshold_value = parseFloat(t.fields["Threshold Value"]) || 0;
+  const severity = t.fields["Severity"] || "Warning";
+  const cooldown_hours = parseFloat(t.fields["Cooldown Hours"]) || 4;
+  const last_alerted = t.fields["Last Alerted At"] ? new Date(t.fields["Last Alerted At"]) : null;
+  const threshold_id = t.fields["Threshold ID"];
+
+  // Cooldown check
+  if (last_alerted && (now - last_alerted) / 3600000 < cooldown_hours) return; // skip — in cooldown
+
+  const current = today_m[metric_name]?.value;
+  const previous = yesterday_m[metric_name]?.value;
+  if (current === undefined || current === null) return; // no data for this metric today
+
+  let breached = false;
+  let breach_description = "";
+
+  if (condition === "above" && current > threshold_value) {
+    breached = true;
+    breach_description = metric_name + " is " + current + " — above threshold of " + threshold_value;
+  } else if (condition === "below" && current < threshold_value) {
+    breached = true;
+    breach_description = metric_name + " is " + current + " — below threshold of " + threshold_value;
+  } else if (condition === "change_pct" && previous && previous !== 0) {
+    const change_pct = ((current - previous) / previous) * 100;
+    if (change_pct <= threshold_value) { // threshold_value is negative for drops (e.g. -20)
+      breached = true;
+      breach_description = metric_name + " changed " + change_pct.toFixed(1) + "% vs yesterday (threshold: " + threshold_value + "%)";
+    }
+  }
+
+  if (breached) {
+    breaches.push({
+      threshold_id,
+      metric_name,
+      current_value: current,
+      threshold_value,
+      condition,
+      severity,
+      alert_channel: t.fields["Alert Channel"],
+      alert_email: t.fields["Alert Email"],
+      alert_message_template: t.fields["Alert Message Template"],
+      breach_description
+    });
+  }
+});
+
+return { breaches_json: JSON.stringify(breaches), breach_count: breaches.length, has_breaches: breaches.length > 0 };
+
+ZAP 4 · STEP 4 — Filter: stop if no breaches:
+- Zapier Filter: if has_breaches = false → stop Zap (no alerts needed this run)
+
+ZAP 4 · STEP 5 — Send alerts for each breach (Zapier Looping):
+For each breach in breaches array:
+  - Slack post to breach.alert_channel:
+    Message:
+    "[breach.severity === 'Critical' ? '🚨 CRITICAL KPI ALERT' : '⚠️ KPI WARNING']
+    [breach.breach_description]
+    [breach.alert_message_template]
+    Current value: [breach.current_value] | Threshold: [breach.threshold_value]
+    Metric: [breach.metric_name] | Detected: [now formatted]
+    📊 Monitor in Databox: [your_databox_url]"
+
+  - Gmail "Send Email" to breach.alert_email:
+    Subject: "[breach.severity] KPI Alert: [breach.metric_name] threshold breached"
+    Body: full alert details including current value, threshold, trend, and recommended action
+
+  - Databox HTTP POST: push the metric with its current value AND a separate push for a "_breach" flag metric (value = 1 for breach, 0 for clear) — lets Databox display breach indicators on dashboards
+
+  - Google Sheets "Update Row" in "KPI Thresholds" (find by Threshold ID = breach.threshold_id): update "Last Alerted At" = now ISO to start the cooldown clock
+
+ZAP 4 · STEP 6 — Log all breaches to Report Master Log:
+- Google Sheets "Create Row" in Report Master Log: Report Type = "KPI Alert", Report Name = "KPI Threshold Breach — " + breach_count + " metrics", Generated At = today ISO, Status = "Complete", Threshold Breaches = breach_count, Notes = breaches_json (first 500 chars)
+
+===============================================================
+ZAP 5 — ON-DEMAND REPORT REQUEST HANDLER
+Trigger: Google Sheets "New Row" in "On-Demand Requests" tab OR Slack slash command via Zapier Slackbot
+===============================================================
+
+PURPOSE: Allow any team member to request a report on demand by adding a row to the On-Demand Requests tab in Google Sheets (with fields: Requested By, Email, Report Type, Date Range, Metrics, Notes) — the Zap detects the new row, generates the requested report using the same calculation logic as the scheduled Zaps, and delivers it back to the requester within minutes.
+
+Create an "On-Demand Requests" tab in the Data Entry Engine workbook with columns:
+  Request ID (auto-generated) | Requested By | Requester Email | Report Type (Daily/Weekly/Monthly/Custom) | Date Range Start | Date Range End | Metrics Requested (comma-separated or "All") | Delivery Channel (Email/Slack/Both) | Slack Channel or User | Status (Pending/Processing/Delivered/Failed) | Submitted At | Delivered At | Notes
+
+ZAP 5 · STEP 1 — Load request details from trigger row:
+Extract: requested_by, requester_email, report_type, date_start, date_end, metrics_requested, delivery_channel, slack_target
+- Validate: date_start and date_end must be valid dates; if invalid → update Status = "Failed", Notes = "Invalid date range" → Gmail "Send Email" to requester_email: "Your report request failed — invalid date range provided. Please submit again with dates in YYYY-MM-DD format." → stop Zap
+- Generate request_id = "OD-" + Date.now().toString().slice(-6)
+- Update Status = "Processing" in On-Demand Requests row
+
+ZAP 5 · STEP 2 — Load requested metrics for the specified date range:
+- Google Sheets "Get Many Rows" from "Metrics Data" where Date >= date_start AND Date <= date_end
+- Filter to only the requested metrics (if metrics_requested = "All", include all available metrics)
+- Run same aggregation and trend calculation logic as Zap 2 Step 2 — adapted for the custom date range
+- Handle edge cases: if metrics_requested contains metric names not in the Metrics Data tab → note as "Not found: [metric_name]" in the report but don't fail
+
+ZAP 5 · STEP 3 — Check data freshness for requested period:
+Same pattern as Zap 1 Step 3 — if requested dates have no data at all → send failure notification to requester and stop
+
+ZAP 5 · STEP 4 — Build report (same calculation as Zap 2 Step 4 — adapted for custom date range):
+Generate metric_sections, commentary, and a custom period label: "Custom Report: [date_start] to [date_end]"
+
+ZAP 5 · STEP 5 — Deliver report to requester (Zapier Paths by delivery_channel):
+
+Path A — delivery_channel includes "Email":
+  - Gmail "Send Email" to requester_email:
+    Subject: "Your requested report: [report_type] — [date_start] to [date_end]"
+    Body: full report with all requested metrics, trends, and Looker Studio dashboard link (use the report_type to select the correct Looker Studio URL from Report Config)
+    Apply Gmail label: "Auto-Reports / On-Demand"
+
+Path B — delivery_channel includes "Slack":
+  - Slack post to slack_target (channel or user DM):
+    "*On-Demand Report for [requested_by]*
+    Period: [date_start] to [date_end] | Type: [report_type]
+    Requested at: [submitted_at] | Delivered: [now]
+    ─────────────────────────────
+    [metric_sections]
+    ─────────────────────────────
+    [commentary]
+    ─────────────────────────────
+    📊 Dashboard: [looker_studio_url]"
+
+Path C — delivery_channel = "Both": fire both Path A and Path B
+
+ZAP 5 · STEP 6 — Update request status and log:
+- Google Sheets "Update Row" in "On-Demand Requests": Status = "Delivered", Delivered At = today ISO
+- Google Sheets "Create Row" in Report Master Log: Report Type = "On-Demand", Report Name = "On-Demand: [requested_by] — [date_start] to [date_end]", Status = "Complete"
+- Post to Slack #data-ops: "On-demand report delivered to [requested_by] ([requester_email]) | Period: [date_start] to [date_end] | Metrics: [metrics_requested] | Channel: [delivery_channel]"
+
+===============================================================
+ZAP 6 — REPORT ARCHIVE MAINTENANCE & HEALTH CHECK
+Trigger: Schedule — every Sunday at 9:00 PM
+===============================================================
+
+PURPOSE: Run weekly archive maintenance — verify all scheduled reports fired correctly during the past week, identify any missed or failed reports, generate a report health summary, alert the data team if any scheduled report is overdue, and clean up old on-demand request rows from the staging tab.
+
+ZAP 6 · STEP 1 — Load last 7 days from Report Master Log:
+- Google Sheets "Get Many Rows" from "Report Master Log" where Generated At >= 7 days ago
+
+ZAP 6 · STEP 2 — Verify all scheduled reports fired (Zapier Code — JavaScript):
+const reports = JSON.parse(report_log_json);
+const today = new Date();
+const expected_reports = [
+  { id: "RPT-001", name: "Daily Operations Report", type: "Daily", expected_count: 5 }, // 5 weekdays
+  { id: "RPT-002", name: "Weekly Business Review", type: "Weekly", expected_count: 1 },
+  // RPT-003 (Monthly) — only check if this week includes the 1st of a month
+];
+
+const health_issues = [];
+expected_reports.forEach(expected => {
+  const actual = reports.filter(r => (r.fields["Report Name"]||"").includes(expected.name) && r.fields["Status"] === "Complete");
+  if (actual.length < expected.expected_count) {
+    health_issues.push(expected.name + ": expected " + expected.expected_count + " reports, found " + actual.length + " complete.");
+  }
+});
+
+const failed_reports = reports.filter(r => r.fields["Status"] === "Failed");
+const stale_data_reports = reports.filter(r => r.fields["Data Freshness Status"] !== "Fresh");
+
+return {
+  health_issues: health_issues.join(" | "),
+  failed_count: failed_reports.length,
+  stale_data_count: stale_data_reports.length,
+  total_reports_this_week: reports.length,
+  has_issues: health_issues.length > 0 || failed_reports.length > 0
+};
+
+ZAP 6 · STEP 3 — Post weekly health check to Slack #data-ops:
+- Post:
+  "REPORT HEALTH CHECK — Week ending [today formatted]
+  Total reports generated: [total_reports_this_week]
+  Failed reports: [failed_count] | Stale data incidents: [stale_data_count]
+  [has_issues ? '⚠️ Issues detected:\n' + health_issues : '✅ All scheduled reports delivered successfully this week.']"
+- If has_issues = true: DM to data owner Slack ID with the full health issues list and a request to investigate
+
+ZAP 6 · STEP 4 — Clean up old on-demand requests (older than 30 days):
+- Google Sheets "Get Many Rows" from "On-Demand Requests" where Status = "Delivered" AND Submitted At <= 30 days ago
+- For each old row: Google Sheets "Delete Row" — keeps the staging tab clean
+- Post to Slack #data-ops: "Archive cleanup: [n] old on-demand request rows removed from staging."
+
+ZAP 6 · STEP 5 — Update Report Master Log with health check record:
+- Google Sheets "Create Row" in Report Master Log: Report Type = "Health Check", Report Name = "Weekly Report Health Check", Generated At = today ISO, Status = has_issues ? "Issues Detected" : "All Clear", Notes = health_issues || "All reports delivered on schedule"
+
+===============================================================
+GLOBAL ERROR HANDLING (all six Zaps):
+===============================================================
+- After every Google Sheets "Get Many Rows" action that serves as the data source, use a Zapier Filter to confirm at least one row was returned with today's or the relevant period's date; if empty → update Report Master Log: Status = "Skipped-Stale Data", Notes = "No data found for the requested period" → post to Slack #data-ops: "Report [report_name] skipped — no data found for [period]. Check the Metrics Data tab." → stop Zap (do not send an empty report)
+- After every Databox HTTP POST, confirm HTTP 200 response; if non-200 → log "Databox push failed" in Report Master Log Notes; continue with Slack and Gmail distribution (Databox failure should never block report delivery)
+- If Gmail "Send Email" fails → log failure to Report Master Log Notes; Slack DM to data owner with the full report content so they can forward manually; do not stop the Zap
+- If Slack post fails → log failure; attempt Gmail delivery instead if Gmail recipients are configured; Slack failures should never block the archive step
+- If Google Sheets "Lookup Row" for Report Config returns empty (report config missing) → post to Slack #data-ops: "Report config missing for [Report ID] — check Report Config tab. Zap stopped." → stop Zap
+- For Zap 4 (KPI alerts): add a startup check confirming at least one row exists in KPI Thresholds where Active = "Y"; if none → stop gracefully with no alert
+- For Zap 3 (monthly): add a startup check confirming today is the 1st of the month (scheduled trigger should ensure this, but add as a safety filter)
+- All six Zaps must have Zapier's built-in error notification emails enabled, directed to the data owner's email address
+- Looker Studio URLs are static pre-configured links stored in the Report Config tab — if a URL is empty for a report, omit the dashboard link from the report rather than failing the whole Zap
+- Add a Zapier Delay "Wait" of 1 second between sequential Databox API calls to respect rate limits — Databox allows 60 API calls per minute on most plans
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+File Processing
+
+Zapier Prompt
+Build a file processing automation called "File Processing" that detects incoming files from Google Drive, Dropbox, Box, and OneDrive — as well as email attachments via Gmail — classifies each file by type and content using filename and extension rules, applies a standardised naming convention, sorts it into the correct folder in each connected storage platform, detects duplicates before creating copies, syncs files across all four cloud storage systems, archives completed files with a timestamped folder structure, maintains a full audit trail in Google Sheets, and sends a daily file operations digest — removing a hidden but costly operational bottleneck with zero manual effort.
+
+ZAPIER APPS TO USE:
+- Google Drive (new file in folder trigger, upload file, create folder, move file, copy file, get file, share file, find folder)
+- Dropbox (new file trigger, upload file, create folder, move file, copy file, get file metadata)
+- Box (new file trigger, upload file, create folder, copy file, move file, get file info)
+- OneDrive / Microsoft OneDrive (new file trigger, upload file, create folder, copy file, move file, get file metadata)
+- Gmail (new email matching search trigger — for attachment extraction, send notification email)
+- Google Sheets (file master log, routing rules, naming convention config, dedup tracker, daily digest summary)
+- Slack (post to #file-ops, post to #file-errors, DM to file owner)
+
+BUILD AS FIVE SEPARATE ZAPS. Google Sheets is the coordination layer, routing config store, dedup tracker, and audit log. Google Drive is the primary storage destination; Dropbox, Box, and OneDrive receive synced copies.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "File Processing Engine" with the following tabs:
+
+1. "File Master Log" — append-only audit trail of every file operation
+   Columns: Timestamp | File ID | Original Filename | Cleaned Filename | File Type | File Extension | File Size (KB) | Source Platform (Google Drive/Dropbox/Box/OneDrive/Gmail) | Source Folder | Category | Destination Folder (GDrive) | Destination Folder (Dropbox) | Destination Folder (Box) | Destination Folder (OneDrive) | Operation (Intake/Rename/Move/Copy/Sync/Archive) | Status (Processing/Complete/Failed/Skipped-Duplicate) | Duplicate Found (Y/N) | Duplicate File ID | Archive Path | Processed By Zap | Notes
+
+2. "Routing Rules" — maps file types and categories to destination folders
+   Columns: Rule ID | Match Type (extension/keyword/prefix/category) | Match Value | Category | GDrive Folder ID | GDrive Folder Name | Dropbox Folder Path | Box Folder ID | OneDrive Folder Path | Archive Subfolder | Priority | Notes
+   Pre-populate with your folder structure. Example rows:
+   "RR-001 | extension | .pdf | Documents | gdrive_docs_id | Documents/PDFs | /Documents/PDFs | box_docs_id | /Documents/PDFs | Archive/Documents | 10 | All PDF files"
+   "RR-002 | extension | .docx,.doc | Documents | gdrive_docs_id | Documents/Word | /Documents/Word | box_docs_id | /Documents/Word | Archive/Documents | 10 | Word documents"
+   "RR-003 | extension | .xlsx,.xls,.csv | Spreadsheets | gdrive_sheets_id | Data/Spreadsheets | /Data/Spreadsheets | box_data_id | /Data/Spreadsheets | Archive/Data | 10 | Data files"
+   "RR-004 | extension | .jpg,.jpeg,.png,.gif,.webp | Images | gdrive_images_id | Media/Images | /Media/Images | box_media_id | /Media/Images | Archive/Media | 10 | Image files"
+   "RR-005 | extension | .mp4,.mov,.avi,.mkv | Video | gdrive_video_id | Media/Video | /Media/Video | box_media_id | /Media/Video | Archive/Media | 10 | Video files"
+   "RR-006 | extension | .mp3,.wav,.aac | Audio | gdrive_audio_id | Media/Audio | /Media/Audio | box_media_id | /Media/Audio | Archive/Media | 10 | Audio files"
+   "RR-007 | extension | .zip,.rar,.7z,.tar | Archives | gdrive_archive_id | Files/Archives | /Files/Archives | box_files_id | /Files/Archives | Archive/Compressed | 10 | Compressed files"
+   "RR-008 | keyword | invoice | Finance | gdrive_finance_id | Finance/Invoices | /Finance/Invoices | box_finance_id | /Finance/Invoices | Archive/Finance | 20 | Files with 'invoice' in name"
+   "RR-009 | keyword | contract | Legal | gdrive_legal_id | Legal/Contracts | /Legal/Contracts | box_legal_id | /Legal/Contracts | Archive/Legal | 20 | Contract files"
+   "RR-010 | keyword | report | Reports | gdrive_reports_id | Reports | /Reports | box_reports_id | /Reports | Archive/Reports | 20 | Report files"
+   "RR-000 | default | * | Uncategorised | gdrive_inbox_id | Inbox/Uncategorised | /Inbox/Uncategorised | box_inbox_id | /Inbox/Uncategorised | Archive/Misc | 99 | Fallback for unmatched files"
+
+3. "Naming Convention Config" — defines the standardised filename format
+   Columns: Config Key | Config Value | Notes
+   Pre-populate:
+   "date_format | YYYYMMDD | Date prefix format"
+   "separator | _ | Character between filename parts"
+   "include_date_prefix | Y | Prepend date to all filenames"
+   "include_category | Y | Include category in filename"
+   "include_source | N | Include source platform in filename"
+   "max_filename_length | 100 | Maximum characters in final filename"
+   "lowercase_filename | N | Convert filename to lowercase"
+   "replace_spaces_with | _ | Replace spaces in original filename"
+   "strip_special_chars | Y | Remove chars: !@#$%^&*()+=[]{}|;:',<>?`~"
+   "version_separator | _v | Separator before version number for conflicts"
+
+4. "Dedup Tracker" — records every duplicate detection decision
+   Columns: Timestamp | Incoming Filename | Incoming File Size (KB) | Incoming Source | Match Found (Y/N) | Matched File ID | Matched Filename | Match Type (Exact Name/Exact Hash/Similar Name) | Action (Skip/Version/Overwrite) | Notes
+
+5. "Daily Digest Summary" — updated by Zap 5 daily
+   Columns: Date | Total Files Processed | By Category | By Source Platform | Successful | Failed | Duplicates Skipped | New Folders Created | Storage Added (KB) | Notes
+
+===============================================================
+ZAP 1 — FILE INTAKE & DETECTION
+Triggers: new file appears in any monitored folder across all platforms + Gmail attachment extraction
+===============================================================
+
+PURPOSE: Detect every incoming file from any connected storage platform or Gmail, extract all available metadata, normalise into a unified file object, run a quick format check, and write a "Processing" record to the File Master Log — handing off to Zap 2 via a new log row.
+
+BUILD FIVE TRIGGER VERSIONS of Zap 1 (one per source) — all execute identical Steps 1–5:
+  Version A — Google Drive "New File in Folder": monitors your designated Google Drive "Inbox" folder. Extract: id (gdrive_file_id), name (original_filename), mimeType, size, createdTime, modifiedTime, parents (folder IDs), webViewLink
+  Version B — Dropbox "New File in Folder": monitors your Dropbox "/Inbox" folder. Extract: id, name, path_lower, size, client_modified, server_modified
+  Version C — Box "New File": monitors your Box "Inbox" folder. Extract: id, name, size, created_at, modified_at, parent.id, parent.name, shared_link
+  Version D — OneDrive "New File": monitors your OneDrive "Inbox" folder. Extract: id, name, size, createdDateTime, lastModifiedDateTime, parentReference.path
+  Version E — Gmail "New Email Matching Search": search filter = "has:attachment -in:spam -in:trash". Fires when an email with attachments arrives. Extract: id, subject, from, attachments (array — name, mimeType, size, attachmentId). Process each attachment as a separate file.
+    For Gmail: use a Zapier Code step to iterate through attachments and create one file entry per attachment. For each attachment, download it via Gmail API HTTP GET and upload to Google Drive "Inbox" folder — then it will be caught by Version A.
+
+ZAP 1 · STEP 1 — Normalise metadata into unified file object (Zapier Code — JavaScript):
+Map all platform-specific fields to a standard schema:
+const source = gdrive_file_id ? "Google Drive" : dropbox_id ? "Dropbox" : box_id ? "Box" : onedrive_id ? "OneDrive" : "Gmail";
+const platform_file_id = gdrive_file_id || dropbox_id || box_id || onedrive_id || gmail_attachment_id;
+const original_filename = (gdrive_name || dropbox_name || box_name || onedrive_name || gmail_attachment_name || "unknown_file").trim();
+const file_size_bytes = parseInt(gdrive_size || dropbox_size || box_size || onedrive_size || 0);
+const file_size_kb = Math.round(file_size_bytes / 1024 * 10) / 10;
+const created_at = gdrive_created_time || dropbox_client_modified || box_created_at || onedrive_created_at || new Date().toISOString();
+const source_folder = gdrive_parent_folder || dropbox_path_lower?.split("/").slice(0,-1).join("/") || box_parent_name || onedrive_parent_path || "Gmail Attachment";
+
+// Extract file extension
+const ext_match = original_filename.match(/\.([^.]+)$/);
+const file_extension = ext_match ? "." + ext_match[1].toLowerCase() : "";
+const filename_without_ext = original_filename.replace(/\.[^.]+$/, "");
+
+// Generate internal tracking ID
+const file_tracking_id = "FILE-" + Date.now().toString().slice(-8);
+
+return {
+  source, platform_file_id, original_filename, filename_without_ext, file_extension,
+  file_size_kb, created_at, source_folder, file_tracking_id
+};
+
+ZAP 1 · STEP 2 — Validate file is processable (Zapier Code + Filter):
+const blocked_extensions = [".exe",".bat",".sh",".cmd",".ps1",".vbs",".scr"]; // security blocklist
+const max_size_kb = 500000; // 500MB limit — configurable
+const is_blocked = blocked_extensions.includes(file_extension);
+const is_too_large = file_size_kb > max_size_kb;
+const is_valid = !is_blocked && !is_too_large;
+const rejection_reason = is_blocked ? "Blocked file type: " + file_extension : is_too_large ? "File too large: " + file_size_kb + "KB" : "";
+return { is_valid, rejection_reason };
+- Zapier Filter: if is_valid = false → Google Sheets "Create Row" in File Master Log: Status = "Failed", Notes = rejection_reason → Slack post to #file-errors: "File rejected: [original_filename] from [source] — [rejection_reason]" → stop Zap
+
+ZAP 1 · STEP 3 — Quick duplicate pre-check by filename (Google Sheets Dedup Tracker lookup):
+- Google Sheets "Lookup Row" in "Dedup Tracker" where Incoming Filename = original_filename AND Match Found = "Y" AND Timestamp >= 7 days ago
+- If match found → flag potential_duplicate = true; store matched_filename and matched_file_id for Zap 2 to handle
+- If not found → potential_duplicate = false
+
+ZAP 1 · STEP 4 — Write initial record to File Master Log:
+- Google Sheets "Create Row" in "File Master Log":
+  Timestamp = today ISO, File ID = file_tracking_id, Original Filename = original_filename, File Extension = file_extension, File Size = file_size_kb, Source Platform = source, Source Folder = source_folder, Operation = "Intake", Status = "Processing", Duplicate Found = potential_duplicate ? "Possible" : "N", Processed By Zap = "Zap 1 — File Intake"
+- Store returned row number as log_row_number
+
+ZAP 1 · STEP 5 — Post intake confirmation to Slack #file-ops:
+Post to Slack #file-ops: "File intake: [original_filename] ([file_size_kb]KB) | Source: [source] | Extension: [file_extension] | [potential_duplicate ? 'Possible duplicate — checking now.' : 'Processing now.']"
+
+===============================================================
+ZAP 2 — FILE CLASSIFICATION, NAMING & DEDUPLICATION
+Trigger: Google Sheets "New Row" in "File Master Log" where Status = "Processing"
+===============================================================
+
+PURPOSE: Load the file's metadata from the master log, match it against the routing rules to determine category and destination folders, apply the standardised naming convention to generate a clean filename, run a thorough deduplication check across Google Drive, and write the classification decision back to the log — triggering Zap 3.
+
+ZAP 2 · STEP 1 — Load file data from trigger row:
+Extract: file_tracking_id, original_filename, filename_without_ext, file_extension, source, source_folder, file_size_kb, log_row_number, platform_file_id
+
+ZAP 2 · STEP 2 — Load routing rules and naming config (Google Sheets):
+- Google Sheets "Get Many Rows" from "Routing Rules" (all rows, ordered by Priority ascending)
+- Google Sheets "Get Many Rows" from "Naming Convention Config" (all rows)
+- Parse naming config into a key-value object in a Zapier Code step
+
+ZAP 2 · STEP 3 — Classify file against routing rules (Zapier Code — JavaScript):
+const rules = JSON.parse(routing_rules_json).sort((a,b) => parseInt(a.fields["Priority"]||99) - parseInt(b.fields["Priority"]||99));
+const name_lower = original_filename.toLowerCase();
+const ext_lower = file_extension.toLowerCase();
+
+let matched_rule = null;
+for (const rule of rules) {
+  const match_type = (rule.fields["Match Type"]||"").toLowerCase();
+  const match_value = (rule.fields["Match Value"]||"").toLowerCase();
+
+  if (match_type === "extension") {
+    const extensions = match_value.split(",").map(e => e.trim());
+    if (extensions.includes(ext_lower)) { matched_rule = rule; break; }
+  } else if (match_type === "keyword") {
+    if (name_lower.includes(match_value)) { matched_rule = rule; break; }
+  } else if (match_type === "prefix") {
+    if (name_lower.startsWith(match_value)) { matched_rule = rule; break; }
+  } else if (match_type === "category") {
+    // Explicit category tag in filename e.g. "[finance] report.pdf"
+    if (name_lower.includes("[" + match_value + "]")) { matched_rule = rule; break; }
+  } else if (match_type === "default") {
+    matched_rule = rule; // always matches — used as fallback
+  }
+}
+
+if (!matched_rule) matched_rule = rules[rules.length - 1]; // ultimate fallback to default row
+
+const category = matched_rule.fields["Category"] || "Uncategorised";
+const gdrive_folder_id = matched_rule.fields["GDrive Folder ID"] || "";
+const gdrive_folder_name = matched_rule.fields["GDrive Folder Name"] || "Inbox/Uncategorised";
+const dropbox_folder_path = matched_rule.fields["Dropbox Folder Path"] || "/Inbox/Uncategorised";
+const box_folder_id = matched_rule.fields["Box Folder ID"] || "";
+const onedrive_folder_path = matched_rule.fields["OneDrive Folder Path"] || "/Inbox/Uncategorised";
+const archive_subfolder = matched_rule.fields["Archive Subfolder"] || "Archive/Misc";
+const rule_id = matched_rule.fields["Rule ID"] || "RR-000";
+
+return { category, gdrive_folder_id, gdrive_folder_name, dropbox_folder_path, box_folder_id, onedrive_folder_path, archive_subfolder, rule_id };
+
+ZAP 2 · STEP 4 — Apply naming convention (Zapier Code — JavaScript):
+const config = JSON.parse(naming_config_json); // key-value pairs from Naming Convention Config
+const get_cfg = key => config[key] || "";
+
+// Date prefix
+const today = new Date();
+const date_str = today.getFullYear().toString() +
+  String(today.getMonth()+1).padStart(2,"0") +
+  String(today.getDate()).padStart(2,"0");
+
+// Clean the base filename
+let base = filename_without_ext;
+// Replace spaces
+base = base.replaceAll(" ", get_cfg("replace_spaces_with") || "_");
+// Strip special characters
+if (get_cfg("strip_special_chars") === "Y") {
+  base = base.replace(/[!@#$%^&*()\+=\[\]{}|;:'",<>?`~]/g, "");
+}
+// Lowercase
+if (get_cfg("lowercase_filename") === "Y") base = base.toLowerCase();
+// Trim to max length (leave room for prefix and extension)
+const max_len = parseInt(get_cfg("max_filename_length")) || 100;
+const sep = get_cfg("separator") || "_";
+const date_prefix = get_cfg("include_date_prefix") === "Y" ? date_str + sep : "";
+const category_part = get_cfg("include_category") === "Y" ? category + sep : "";
+const source_part = get_cfg("include_source") === "Y" ? source.replace(" ","") + sep : "";
+const reserved_len = date_prefix.length + category_part.length + source_part.length + file_extension.length;
+if (base.length + reserved_len > max_len) base = base.substring(0, max_len - reserved_len);
+
+const cleaned_filename = date_prefix + category_part + source_part + base + file_extension;
+return { cleaned_filename, date_prefix, category_part };
+
+ZAP 2 · STEP 5 — Full deduplication check in Google Drive destination folder:
+- Google Drive "Find File" in the destination folder (gdrive_folder_id): search by name = cleaned_filename
+- If found → exact name match: set dedup_action = "Version" (append _v2, _v3 etc. to prevent collision)
+- If not found → check if a file with the ORIGINAL filename already exists in the destination folder:
+  Google Drive "Find File" search by name = original_filename (with or without extension)
+  If found → set dedup_action = "Version" (original also exists — version the incoming file)
+  If not found → dedup_action = "Create"
+
+- For Version action, generate versioned filename:
+  const version_sep = get_cfg("version_separator") || "_v";
+  let versioned = cleaned_filename.replace(file_extension, version_sep + "2" + file_extension);
+  // In practice, scan existing files to find the correct next version number
+  // Simplified: add _v2 — if that also exists Zap error handling will catch and version further
+
+- Google Sheets "Create Row" in "Dedup Tracker":
+  Timestamp, Incoming Filename = original_filename, Incoming File Size = file_size_kb, Incoming Source = source, Match Found = dedup_action === "Create" ? "N" : "Y", Match Type = dedup_action === "Version" ? "Exact Name" : "N/A", Action = dedup_action
+
+ZAP 2 · STEP 6 — Update File Master Log with classification and naming:
+- Google Sheets "Update Row" (find by File ID = file_tracking_id):
+  Cleaned Filename = cleaned_filename (or versioned_filename if versioning), File Type = category, Category = category, Destination Folder (GDrive) = gdrive_folder_name, Destination Folder (Dropbox) = dropbox_folder_path, Destination Folder (Box) = box_folder_id, Destination Folder (OneDrive) = onedrive_folder_path, Duplicate Found = dedup_action !== "Create" ? "Y" : "N", Status = "Classified"
+
+===============================================================
+ZAP 3 — SORT TO DESTINATION FOLDER (GOOGLE DRIVE PRIMARY)
+Trigger: Google Sheets "Row Updated" in "File Master Log" where Status changes to "Classified"
+===============================================================
+
+PURPOSE: Move or copy the file into its classified destination folder in Google Drive (the primary storage), ensure the destination folder exists (creating it if needed), apply the cleaned filename by renaming the file in Drive, and update the log — this is the core sort-and-rename step.
+
+ZAP 3 · STEP 1 — Load classified file data from trigger row:
+Extract: file_tracking_id, original_filename, cleaned_filename, platform_file_id, source, gdrive_folder_id, gdrive_folder_name, dropbox_folder_path, box_folder_id, onedrive_folder_path, category, file_extension, file_size_kb, dedup_action, log_row_number
+
+ZAP 3 · STEP 2 — Ensure destination folder exists in Google Drive:
+- Google Drive "Find Folder" by name within the parent destination area: search for gdrive_folder_name
+- If folder not found → Google Drive "Create Folder": folder name = gdrive_folder_name (last segment after the last "/"), in the appropriate parent folder
+  Use a Zapier Code step to extract the parent folder name from gdrive_folder_name (e.g. "Documents/PDFs" → parent = "Documents", new folder = "PDFs")
+- Store: confirmed_gdrive_folder_id = found or newly created folder ID
+
+ZAP 3 · STEP 3 — Move or copy the file to the destination folder in Google Drive (Zapier Paths by source):
+
+Path A — source = "Google Drive" (file is already in Drive):
+  - Google Drive "Move File" using platform_file_id: move to confirmed_gdrive_folder_id
+  - Google Drive "Rename File" (or use Google Drive HTTP PATCH to /drive/v3/files/[id] with body { "name": "[cleaned_filename]" }):
+    Update filename to cleaned_filename
+  - Store: final_gdrive_file_id = platform_file_id (same file, now renamed and moved)
+
+Path B — source = "Dropbox", "Box", or "OneDrive" (file is on another platform):
+  - Download the file content from its source platform:
+    Dropbox: Dropbox "Get File" → retrieve download URL
+    Box: Box "Get File" → retrieve download URL (Box HTTP GET to /files/[id]/content)
+    OneDrive: OneDrive "Get File" → retrieve download URL
+  - Google Drive "Upload File": upload file content to confirmed_gdrive_folder_id with filename = cleaned_filename
+  - Store: final_gdrive_file_id = new uploaded file ID
+
+Path C — source = "Gmail" (file came from email attachment):
+  - The Gmail attachment was already uploaded to Drive Inbox in Zap 1 (Version E)
+  - File is now in Drive — use same logic as Path A (Move + Rename)
+
+ZAP 3 · STEP 4 — Handle versioning if dedup_action = "Version":
+- If dedup_action = "Version": add version suffix to the filename in Drive using the Rename step:
+  final_filename = cleaned_filename.replace(file_extension, "_v2" + file_extension)
+  Update File Master Log Cleaned Filename field with the versioned name
+
+ZAP 3 · STEP 5 — Set sharing permissions if needed:
+- If category = "Legal" or "Finance": Google Drive "Share File" — set to "restricted" (only people explicitly shared can access)
+- If category = "Reports" or "Documents": Google Drive "Share File" — set to "anyone in organisation can view"
+- All other categories: leave at default permissions (inherits from folder)
+
+ZAP 3 · STEP 6 — Update File Master Log and notify:
+- Google Sheets "Update Row" (find by File ID = file_tracking_id):
+  Cleaned Filename = final_filename, Operation = "Move+Rename", Status = "Sorted", Notes = "GDrive file ID: " + final_gdrive_file_id
+- Post to Slack #file-ops: "Sorted: [original_filename] → [final_filename] | Category: [category] | Folder: [gdrive_folder_name] | Source: [source] | [dedup_action = 'Version' ? 'Versioned (name conflict)' : 'No conflicts']"
+
+===============================================================
+ZAP 4 — CROSS-PLATFORM SYNC (DROPBOX + BOX + ONEDRIVE)
+Trigger: Google Sheets "Row Updated" in "File Master Log" where Status changes to "Sorted"
+===============================================================
+
+PURPOSE: Sync the now-sorted and renamed file from Google Drive to all three secondary storage platforms (Dropbox, Box, OneDrive), ensuring the same folder structure and clean filename exists everywhere — creating destination folders as needed on each platform.
+
+ZAP 4 · STEP 1 — Load sorted file data from trigger row:
+Extract: file_tracking_id, cleaned_filename (final_filename), final_gdrive_file_id, category, dropbox_folder_path, box_folder_id, onedrive_folder_path, file_size_kb, source
+
+ZAP 4 · STEP 2 — Get shareable download link from Google Drive:
+- Google Drive HTTP GET to /drive/v3/files/[final_gdrive_file_id]?alt=media — with Authorization header (OAuth bearer token)
+- This retrieves the file binary content for re-upload to other platforms
+- Alternatively: Google Drive "Get File" action and use the direct download URL if Zapier exposes it
+- Store: file_download_url (the Drive download link with access token — use within the same Zap run)
+
+ZAP 4 · STEP 3 — Sync to Dropbox:
+- Dropbox "Create Folder" (if not exists): create folder at dropbox_folder_path
+  Dropbox handles nested folder creation natively via the path — use Dropbox "Create Folder" with full path
+- Dropbox "Upload File": path = dropbox_folder_path + "/" + cleaned_filename, mode = "add" (creates new if not exists), autorename = true (Dropbox automatically appends (1), (2) etc. if filename conflicts)
+- If upload succeeds: store dropbox_sync_status = "Synced"
+- If upload fails: store dropbox_sync_status = "Failed — " + error message; continue to Box (don't stop)
+
+ZAP 4 · STEP 4 — Sync to Box:
+- Box HTTP POST to create folder if needed: https://api.box.com/2.0/folders with body { "name": "[folder_name]", "parent": {"id": "[parent_box_folder_id]"} } — handle 409 Conflict (folder already exists) gracefully by using the existing folder
+- Box "Upload File": parent_folder_id = confirmed_box_folder_id, file_name = cleaned_filename
+- If upload succeeds: store box_sync_status = "Synced"
+- If upload fails: store box_sync_status = "Failed — " + error message; continue to OneDrive
+
+ZAP 4 · STEP 5 — Sync to OneDrive:
+- OneDrive "Create Folder" (if not exists): create at onedrive_folder_path
+- OneDrive "Upload File": folder path = onedrive_folder_path, file name = cleaned_filename, conflict behaviour = "rename" (OneDrive auto-renames on conflict)
+- If upload succeeds: store onedrive_sync_status = "Synced"
+- If upload fails: store onedrive_sync_status = "Failed — " + error message
+
+ZAP 4 · STEP 6 — Calculate sync summary and update log:
+const sync_results = [dropbox_sync_status, box_sync_status, onedrive_sync_status];
+const all_synced = sync_results.every(s => s === "Synced");
+const sync_failures = sync_results.filter(s => s.startsWith("Failed")).length;
+const overall_sync_status = all_synced ? "Synced" : sync_failures === 3 ? "Sync Failed" : "Partial Sync";
+- Google Sheets "Update Row" (find by File ID = file_tracking_id):
+  Operation = "Cross-Platform Sync", Status = overall_sync_status, Notes = "Dropbox: " + dropbox_sync_status + " | Box: " + box_sync_status + " | OneDrive: " + onedrive_sync_status
+- If sync_failures > 0: Slack post to #file-errors: "Sync issue: [cleaned_filename] | [sync_failures] platform(s) failed | Dropbox: [dropbox_sync_status] | Box: [box_sync_status] | OneDrive: [onedrive_sync_status]"
+- If all_synced: Slack post to #file-ops: "Synced: [cleaned_filename] | All 4 platforms | Category: [category] | Size: [file_size_kb]KB"
+- If sync_failures > 0 AND overall_sync_status != "Sync Failed": post to #file-ops: "Partial sync: [cleaned_filename] | [3 - sync_failures]/3 secondary platforms | [sync_failures] failure(s) logged."
+
+===============================================================
+ZAP 5 — ARCHIVE, DIGEST & CLEANUP
+Trigger: Schedule — every day at 11:00 PM
+===============================================================
+
+PURPOSE: Move all fully synced files older than a configured retention window from active folders to timestamped archive folders, generate a daily file operations digest with key metrics, send the digest via Gmail, and clean up the staging log.
+
+ZAP 5 · STEP 1 — Load today's completed file operations from File Master Log:
+- Google Sheets "Get Many Rows" from "File Master Log" where Timestamp >= today 00:00 AND Status IN ("Sorted", "Synced", "Partial Sync", "Failed", "Skipped-Duplicate")
+- Parse results and group by status, category, and source
+
+ZAP 5 · STEP 2 — Calculate daily metrics (Zapier Code — JavaScript):
+const files = JSON.parse(file_log_json);
+const today_str = new Date().toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric", year:"numeric" });
+const total = files.length;
+const completed = files.filter(r => ["Sorted","Synced","Partial Sync"].includes(r.fields["Status"])).length;
+const failed = files.filter(r => r.fields["Status"] === "Failed").length;
+const duplicates = files.filter(r => r.fields["Duplicate Found"] === "Y").length;
+const total_size_kb = files.reduce((s,r) => s + parseFloat(r.fields["File Size (KB)"]||0), 0);
+
+// By category
+const by_category = {};
+files.forEach(r => { const c = r.fields["Category"]||"Unknown"; by_category[c]=(by_category[c]||0)+1; });
+
+// By source
+const by_source = {};
+files.forEach(r => { const s = r.fields["Source Platform"]||"Unknown"; by_source[s]=(by_source[s]||0)+1; });
+
+const category_breakdown = Object.entries(by_category).sort((a,b)=>b[1]-a[1]).map(([k,v])=>k+": "+v).join(" | ");
+const source_breakdown = Object.entries(by_source).map(([k,v])=>k+": "+v).join(" | ");
+const success_rate = total > 0 ? Math.round(completed / total * 100) : 100;
+
+return { today_str, total, completed, failed, duplicates, total_size_kb: Math.round(total_size_kb), category_breakdown, source_breakdown, success_rate };
+
+ZAP 5 · STEP 3 — Archive files older than retention period:
+Find files in the File Master Log that are more than 30 days old (configurable) and status = "Synced":
+- Google Sheets "Get Many Rows" from "File Master Log" where Timestamp <= 30 days ago AND Status = "Synced" AND Archive Path is empty (not yet archived)
+- For each file (Zapier Looping — cap at 20 per run):
+  - Build archive path: "Archive/[YYYY]/[MM-MonthName]/[archive_subfolder from log]"
+  - Google Drive "Find Folder" OR "Create Folder" at the archive path (create year/month subfolders as needed)
+  - Google Drive "Move File" using the GDrive File ID to the archive folder
+  - Google Sheets "Update Row": Archive Path = archive_folder_path, Status = "Archived", Operation = "Archive"
+  - Repeat for Dropbox: Dropbox "Move File" to "/Archive/[YYYY]/[MM]/[archive_subfolder]/[filename]"
+
+ZAP 5 · STEP 4 — Post daily digest to Slack #file-ops:
+- Post structured message:
+  "FILE OPERATIONS DAILY DIGEST — [today_str]
+  ─────────────────────────────
+  Total files processed: [total] | Success rate: [success_rate]%
+  Completed: [completed] | Failed: [failed] | Duplicates: [duplicates]
+  Total storage: [total_size_kb]KB
+  ─────────────────────────────
+  By category: [category_breakdown]
+  By source: [source_breakdown]
+  [failed > 0 ? '⚠️ ' + failed + ' file(s) failed — check #file-errors for details.' : '✅ All files processed successfully.']"
+
+ZAP 5 · STEP 5 — Send Gmail digest to file ops owner:
+- Gmail "Send Email" to file ops owner email (store as constant):
+  Subject: "Daily File Processing Report — [success_rate]% Success — [today_str]"
+  Body: full digest with all metrics including category and source breakdowns, a note on any failures, and a link to the File Master Log Google Sheet for full audit detail
+
+ZAP 5 · STEP 6 — Update Daily Digest Summary and archive log maintenance:
+- Google Sheets "Create Row" in "Daily Digest Summary": Date = today, all calculated metrics
+- If today is Monday: scan File Master Log for rows older than 90 days with Status = "Archived" → move to a separate "Archive Log" tab (copy row + delete from master) to keep the master log lean and fast
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every Google Drive file operation (Move, Upload, Rename), use a Zapier Filter to confirm a valid file ID was returned; if empty → log to File Master Log: Status = "Failed", Notes = "GDrive operation failed — no file ID returned"; Slack post to #file-errors with file name and operation that failed; continue to Dropbox/Box/OneDrive sync steps without stopping (partial sync is better than no sync)
+- After every Dropbox, Box, or OneDrive upload in Zap 4, check the response for a valid file ID or path confirmation; if failed → log the individual platform failure in the Notes column; do NOT stop the Zap — remaining platforms must still receive the file
+- If Google Sheets "Lookup Row" for Routing Rules returns no match (unusual — the default rule RR-000 should always match) → assign category = "Uncategorised", use GDrive Inbox folder as destination, log "No routing rule matched" in Notes; still process the file
+- If the destination folder creation fails (Google Drive, Dropbox, Box, or OneDrive "Create Folder" returns error) → use the root inbox/uncategorised folder as a fallback destination; flag "Folder creation failed — placed in fallback location" in File Master Log Notes and Slack #file-errors
+- If Gmail attachment download fails in Version E of Zap 1 → log the failure; send Gmail reply to the original sender: "We received your email but were unable to process the attachment [filename]. Please re-send or upload directly to [Google Drive link]. Our team has been notified." → stop processing this attachment
+- For Zap 5 archiving loop: never delete the original file from active folders until the archive move is confirmed with a valid destination file ID — if the move fails, leave the file in place and log "Archive move failed — file remains in active folder" in the Notes column
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the file ops owner's email address
+- Cap Zapier Looping steps at 20 iterations per run in Zap 5 to avoid timeout — the next nightly run will process the remaining files
+- Blocking file types (.exe, .bat, .sh, etc.) checked in Zap 1 Step 2 must always run before any file operation — never bypass this check regardless of source platform
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Meeting Summaries
+
+Zapier Prompt
+Build a meeting summaries automation called "Meeting Summaries" that triggers the moment a Zoom meeting ends, retrieves the completed transcript from Otter.ai or Fireflies.ai, parses and structures the content into a clean summary with categorised action items and assigned owners, creates a formatted Notion page with all meeting details, distributes the summary and action items to the right Slack channels and participants, tracks outstanding action items with follow-up reminders, and maintains a searchable meeting archive in Notion — ensuring nothing falls through the cracks after any meeting.
+
+ZAPIER APPS TO USE:
+- Zoom (meeting ended trigger, get meeting recording/transcript, get meeting participants, get meeting details)
+- Otter.ai (new speech/conversation trigger — via Otter.ai webhook or Zapier integration if available; alternatively use HTTP API to retrieve transcript after meeting end)
+- Fireflies.ai (new transcript trigger — Fireflies.ai native Zapier integration fires when a new transcript is ready; retrieve full transcript, summary, and action items via Fireflies.ai API)
+- Slack (post to channel, send direct message to participant — summary distribution and action item notifications)
+- Notion (create page, update page, create database item, search database — meeting archive and action tracker)
+- Google Sheets (meeting master log, participant-to-Slack mapping, meeting type routing rules, action item tracker, weekly digest summary)
+- Gmail (send meeting summary email to external participants not on Slack)
+
+BUILD AS FIVE SEPARATE ZAPS. Google Sheets is the coordination layer, participant directory, and routing config. Notion is the primary knowledge base for all meeting summaries and action items.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Meeting Summaries Engine" with the following tabs:
+
+1. "Meeting Master Log" — one row per meeting, updated by all Zaps
+   Columns: Meeting ID | Meeting Title | Meeting Type | Host | Host Email | Date | Start Time | End Time | Duration (mins) | Participant Count | Participants (comma-separated emails) | Transcript Source (Otter/Fireflies/Zoom) | Transcript Word Count | Summary Generated (Y/N) | Action Items Count | Action Items Assigned | Notion Page ID | Notion Page URL | Slack Channels Notified | Email Sent (Y/N) | Follow-up Scheduled (Y/N) | Status (Processing/Complete/Failed) | Notes
+
+2. "Participant Directory" — maps participant email to Slack user ID and Notion user ID
+   Columns: Email | Name | Slack User ID | Notion User ID | Team/Department | Manager Email | Preferred Summary Format (Full/Digest/Action Items Only) | External (Y/N) | Notes
+
+3. "Meeting Type Routing Rules" — maps meeting titles/keywords to Notion databases and Slack channels
+   Columns: Rule ID | Match Type (keyword/prefix/host/exact) | Match Value | Meeting Type Label | Notion Database ID | Notion Template Page ID | Slack Channel | Slack Channel ID | Email Required (Y/N) | Action Item Urgency (Standard/Expedited) | Archive Subfolder | Notes
+   Pre-populate:
+   "MR-001 | keyword | 1:1,one-on-one,1on1 | 1:1 Meeting | notion_1on1_db_id | notion_1on1_tmpl | #team-1on1s | slack_1on1_id | N | Standard | 1:1s | Personal check-in meetings"
+   "MR-002 | keyword | standup,stand-up,daily | Daily Standup | notion_standup_db_id | notion_standup_tmpl | #standups | slack_standup_id | N | Standard | Standups | Daily standups"
+   "MR-003 | keyword | sprint,planning,retrospective,retro | Sprint Ceremony | notion_sprint_db_id | notion_sprint_tmpl | #engineering | slack_eng_id | N | Expedited | Sprints | Sprint ceremonies"
+   "MR-004 | keyword | client,customer,demo,sales | Client Meeting | notion_client_db_id | notion_client_tmpl | #sales | slack_sales_id | Y | Expedited | Clients | Client-facing meetings"
+   "MR-005 | keyword | board,exec,leadership,all-hands | Executive Meeting | notion_exec_db_id | notion_exec_tmpl | #leadership | slack_leadership_id | Y | Expedited | Executive | Executive meetings"
+   "MR-006 | default | * | General Meeting | notion_general_db_id | notion_general_tmpl | #meeting-notes | slack_general_id | N | Standard | General | Default catch-all"
+
+4. "Action Item Tracker" — one row per action item extracted from any meeting
+   Columns: Action ID | Meeting ID | Meeting Title | Meeting Date | Action Item Text | Assigned To (name) | Assigned Email | Due Date | Priority (High/Medium/Low) | Status (Open/In Progress/Complete/Overdue) | Notion Task ID | Slack Notified (Y/N) | Reminder 1 Sent | Reminder 2 Sent | Completed Date | Notes
+
+5. "Weekly Digest Summary" — updated by a digest sub-Zap each Monday
+   Columns: Week Of | Total Meetings | By Meeting Type | Total Action Items | Action Items Open | Action Items Complete | Overdue | Avg Meeting Duration | Avg Action Items Per Meeting | Top Meeting Host | Notes
+
+===============================================================
+ZAP 1 — MEETING END CAPTURE & TRANSCRIPT RETRIEVAL
+Trigger: Zoom "Meeting Ended" webhook OR Fireflies.ai "New Transcript" trigger
+===============================================================
+
+PURPOSE: Detect the end of every Zoom meeting, retrieve all available meeting metadata (title, host, participants, duration), trigger transcript retrieval from both Otter.ai and Fireflies.ai, create the initial meeting record in the Meeting Master Log, and hand off to Zap 2 by writing a "Transcript Pending" status.
+
+TRIGGER OPTIONS (build two versions):
+  Version A — Zoom "Meeting Ended": fires the moment a Zoom meeting ends. Extract from payload: uuid (meeting_id), topic (meeting_title), host_id, host_email, start_time, end_time, duration (minutes), total_size, recording_count, participant_count
+  Version B — Fireflies.ai "New Transcript": fires when Fireflies.ai has finished processing a meeting and the transcript is ready. Extract: id (fireflies_transcript_id), title, date, duration, meeting_attendees (array of emails and names), organizer_email, transcript_url, summary.overview, summary.action_items (array), summary.keywords
+
+ZAP 1 · STEP 1 — Retrieve full meeting details from Zoom (for Version A):
+- Zoom HTTP GET to Meeting API: https://api.zoom.us/v2/meetings/[meeting_id]
+  Authorization: Bearer [your Zoom JWT or OAuth access token]
+- Extract: id, uuid, topic, start_time, duration, host_id, host_email, agenda (meeting description if set), settings.auto_recording
+- Zoom HTTP GET to Meeting Participants: https://api.zoom.us/v2/report/meetings/[meeting_id]/participants
+  Extract: participants array → for each: user_email, user_name, duration (time in meeting), join_time, leave_time
+- Build participants_list: comma-separated emails from participants array
+- Store: meeting_id, meeting_title, host_email, start_time, end_time, duration_minutes, participants_list, participant_count
+
+ZAP 1 · STEP 2 — Classify meeting type and load routing rule (Zapier Code — JavaScript):
+const title = (meeting_title || "").toLowerCase();
+const rules = JSON.parse(routing_rules_json); // from Google Sheets Meeting Type Routing Rules
+const sorted_rules = rules.sort((a,b) => parseInt(a.fields["Rule ID"]?.slice(-3)||999) - parseInt(b.fields["Rule ID"]?.slice(-3)||999));
+
+let matched_rule = null;
+for (const rule of sorted_rules) {
+  const match_type = (rule.fields["Match Type"]||"").toLowerCase();
+  const match_value = (rule.fields["Match Value"]||"").toLowerCase();
+  if (match_type === "keyword") {
+    const keywords = match_value.split(",").map(k => k.trim());
+    if (keywords.some(k => title.includes(k))) { matched_rule = rule; break; }
+  } else if (match_type === "prefix") {
+    if (title.startsWith(match_value)) { matched_rule = rule; break; }
+  } else if (match_type === "host") {
+    if (host_email.includes(match_value)) { matched_rule = rule; break; }
+  } else if (match_type === "exact") {
+    if (title === match_value) { matched_rule = rule; break; }
+  } else if (match_type === "default") {
+    matched_rule = rule;
+  }
+}
+if (!matched_rule) matched_rule = sorted_rules[sorted_rules.length - 1]; // fallback
+
+const meeting_type = matched_rule.fields["Meeting Type Label"] || "General Meeting";
+const notion_db_id = matched_rule.fields["Notion Database ID"] || "";
+const notion_template_id = matched_rule.fields["Notion Template Page ID"] || "";
+const slack_channel = matched_rule.fields["Slack Channel"] || "#meeting-notes";
+const slack_channel_id = matched_rule.fields["Slack Channel ID"] || "";
+const email_required = matched_rule.fields["Email Required"] === "Y";
+const action_urgency = matched_rule.fields["Action Item Urgency"] || "Standard";
+const archive_subfolder = matched_rule.fields["Archive Subfolder"] || "General";
+const meeting_id_clean = "MTG-" + new Date().toISOString().replace(/[-:T.Z]/g,"").slice(0,14);
+
+return { meeting_type, notion_db_id, notion_template_id, slack_channel, slack_channel_id, email_required, action_urgency, archive_subfolder, meeting_id_clean };
+
+ZAP 1 · STEP 3 — Trigger transcript retrieval from Otter.ai (if using Otter):
+Otter.ai does not have a direct Zapier trigger for transcript completion. Use an HTTP approach:
+- Zapier Delay "Wait": 5 minutes (allow Otter.ai time to process the meeting recording)
+- HTTP GET to Otter.ai API: https://otter.ai/v1/speeches?folder_id=[your_folder_id]&page_size=1
+  Authorization: Bearer [Otter.ai API token]
+- Parse the response to find the most recent speech/conversation that matches the meeting start_time (within ±10 minutes)
+- If found: extract speech_id, title, summary, transcript_text (the full transcript body), action_items, speakers (array of names)
+- If not found: otter_status = "Not Ready" — will retry via Fireflies.ai
+
+ZAP 1 · STEP 4 — Retrieve transcript from Fireflies.ai (primary or backup):
+- Fireflies.ai HTTP POST to GraphQL API: https://api.fireflies.ai/graphql
+  Authorization: Bearer [Fireflies.ai API token]
+  Headers: Content-Type: application/json
+  Body:
+  {
+    "query": "{ transcripts(limit: 1, skip: 0) { id title date duration sentences { index speaker_name raw_words } summary { overview action_items keywords topics } participants } }"
+  }
+- From the response, find the transcript matching meeting_title and meeting date (compare transcript.title contains meeting_title OR transcript.date within ±1 hour of start_time)
+- Extract:
+  fireflies_transcript_id, transcript_title, transcript_duration,
+  transcript_sentences (array of {speaker_name, raw_words} objects — join to form full transcript),
+  summary_overview (Fireflies-generated meeting overview),
+  summary_action_items (array of action item strings from Fireflies),
+  summary_keywords (array of keywords),
+  summary_topics (array of meeting topics),
+  participants (array of email addresses from Fireflies)
+- Build full_transcript_text: join all sentence objects into a single plain text string: "Speaker: sentence text\n"
+
+ZAP 1 · STEP 5 — Write initial record to Meeting Master Log:
+- Google Sheets "Create Row" in "Meeting Master Log":
+  Meeting ID = meeting_id_clean, Meeting Title = meeting_title, Meeting Type = meeting_type, Host = host_name, Host Email = host_email, Date = start_time formatted as YYYY-MM-DD, Start Time, End Time, Duration = duration_minutes, Participant Count = participant_count, Participants = participants_list, Transcript Source = fireflies_transcript_id ? "Fireflies" : otter_speech_id ? "Otter" : "Zoom", Status = "Transcript Retrieved"
+- Post to Slack #meeting-notes (or configured slack_channel): "Meeting ended: [meeting_title] | Host: [host_email] | Duration: [duration_minutes] mins | [participant_count] participants | Transcript processing now..."
+
+===============================================================
+ZAP 2 — TRANSCRIPT PROCESSING & STRUCTURE EXTRACTION
+Trigger: Google Sheets "New Row" in "Meeting Master Log" where Status = "Transcript Retrieved"
+===============================================================
+
+PURPOSE: Parse the raw transcript text, identify speakers and their speaking time, detect key themes and decisions, extract and categorise all action items, assign owners by matching speaker names to the Participant Directory, and structure everything into a clean JSON object ready for Notion page creation.
+
+ZAP 2 · STEP 1 — Load meeting data from trigger row:
+Extract: meeting_id, meeting_title, meeting_type, host_email, date, duration_minutes, participants, transcript_source, fireflies_transcript_id
+
+ZAP 2 · STEP 2 — Retrieve full transcript content:
+If transcript_source = "Fireflies": use the full_transcript_text and summary objects cached from Zap 1 (pass through the master log or re-fetch):
+- Fireflies HTTP POST (same GraphQL query as Zap 1 Step 4, filtered by ID): retrieve the specific transcript by fireflies_transcript_id
+  Extract: full sentence array, summary_overview, summary_action_items array, summary_keywords, summary_topics, participants
+
+If transcript_source = "Otter": use Otter HTTP GET for the specific speech:
+- HTTP GET: https://otter.ai/v1/speech/[otter_speech_id]
+  Extract: summary, transcript (full text body), action_items array, speakers
+
+ZAP 2 · STEP 3 — Structure the transcript content (Zapier Code — JavaScript):
+Parse the raw transcript into a well-organised meeting structure:
+const sentences = JSON.parse(transcript_sentences_json || "[]");
+const action_items_raw = JSON.parse(action_items_json || "[]");
+const keywords = JSON.parse(keywords_json || "[]");
+const topics = JSON.parse(topics_json || "[]");
+
+// 1. Build speaker-attributed transcript (group consecutive sentences by same speaker)
+const speaker_transcript = [];
+let current_speaker = "";
+let current_block = [];
+sentences.forEach(s => {
+  const speaker = s.speaker_name || "Unknown Speaker";
+  const text = s.raw_words || s.text || "";
+  if (speaker !== current_speaker) {
+    if (current_block.length > 0) speaker_transcript.push({ speaker: current_speaker, text: current_block.join(" ") });
+    current_speaker = speaker;
+    current_block = [text];
+  } else {
+    current_block.push(text);
+  }
+});
+if (current_block.length > 0) speaker_transcript.push({ speaker: current_speaker, text: current_block.join(" ") });
+
+// 2. Calculate speaker talk time (% of transcript)
+const speaker_counts = {};
+sentences.forEach(s => {
+  const sp = s.speaker_name || "Unknown";
+  speaker_counts[sp] = (speaker_counts[sp] || 0) + (s.raw_words?.split(" ").length || 0);
+});
+const total_words = Object.values(speaker_counts).reduce((a,b)=>a+b,0);
+const speaker_summary = Object.entries(speaker_counts)
+  .sort((a,b)=>b[1]-a[1])
+  .map(([name, words]) => name + " (" + Math.round(words/total_words*100) + "%)")
+  .join(", ");
+
+// 3. Parse action items — assign priority based on keywords
+const parsed_actions = action_items_raw.map((item, i) => {
+  const text = typeof item === "string" ? item : item.text || item.description || JSON.stringify(item);
+  const text_lower = text.toLowerCase();
+  let priority = "Medium";
+  let due_date = "";
+  let assignee_name = "";
+
+  if (text_lower.includes("urgent") || text_lower.includes("asap") || text_lower.includes("today")) priority = "High";
+  else if (text_lower.includes("low priority") || text_lower.includes("nice to have")) priority = "Low";
+
+  // Extract due date hints
+  const due_match = text.match(/by\s+(monday|tuesday|wednesday|thursday|friday|eod|end of week|next week|\d{1,2}[\/\-]\d{1,2})/i);
+  if (due_match) due_date = due_match[1];
+
+  // Extract owner hints (look for "@ name" or "[name] to" or "name will" patterns)
+  const owner_match = text.match(/^([A-Z][a-z]+(?:\s[A-Z][a-z]+)?)\s+(?:to|will|should|needs to)/);
+  if (owner_match) assignee_name = owner_match[1];
+
+  return { id: "ACT-" + meeting_id.slice(-6) + "-" + String(i+1).padStart(2,"0"), text, priority, due_date, assignee_name };
+});
+
+// 4. Build concise summary if Fireflies didn't provide one
+const auto_summary = summary_overview || ("Meeting covered: " + topics.slice(0,3).join(", ") + ". Key themes: " + keywords.slice(0,5).join(", ") + ".");
+
+const transcript_word_count = total_words;
+const full_transcript_for_notion = speaker_transcript.map(b => b.speaker + ":\n" + b.text).join("\n\n");
+
+return {
+  speaker_transcript_json: JSON.stringify(speaker_transcript),
+  speaker_summary,
+  parsed_actions_json: JSON.stringify(parsed_actions),
+  auto_summary,
+  keywords_str: keywords.slice(0,8).join(", "),
+  topics_str: topics.slice(0,5).join(", "),
+  transcript_word_count,
+  full_transcript_for_notion,
+  action_count: parsed_actions.length
+};
+
+ZAP 2 · STEP 4 — Resolve action item owners from Participant Directory (Zapier Code + Google Sheets lookups):
+For each parsed action item, attempt to match assignee_name to a participant in the Participant Directory:
+- Google Sheets "Get Many Rows" from "Participant Directory" — load all participant rows
+- For each action item where assignee_name is not empty: find matching row where Name contains assignee_name OR Email contains assignee_name (case-insensitive)
+- Extract: assignee_email, assignee_slack_user_id, assignee_notion_user_id
+- If no match found → assignee_email = host_email (fall back to host), assignee_slack_user_id = host_slack_id
+
+Update each action item in parsed_actions with resolved owner fields.
+
+ZAP 2 · STEP 5 — Update Meeting Master Log with processed data:
+- Google Sheets "Update Row" (find by Meeting ID):
+  Transcript Word Count = transcript_word_count, Summary Generated = "Y", Action Items Count = action_count, Action Items Assigned = parsed_actions.filter(a => a.assignee_email).length + " of " + action_count, Status = "Processed"
+
+===============================================================
+ZAP 3 — NOTION PAGE CREATION & FORMATTING
+Trigger: Google Sheets "Row Updated" in "Meeting Master Log" where Status changes to "Processed"
+===============================================================
+
+PURPOSE: Create a richly formatted Notion page in the correct database for this meeting type, populate it with the meeting metadata, speaker summary, AI-generated overview, full action items table, key topics and keywords, and the full transcript — then create individual Notion task pages for each action item linked back to the meeting page.
+
+ZAP 3 · STEP 1 — Load all meeting and processed data from trigger row:
+From master log: meeting_id, meeting_title, meeting_type, host_email, date, duration_minutes, participants, notion_db_id, notion_template_id, slack_channel_id, email_required, action_urgency
+Load processed data (pass through master log extended columns or re-fetch from a staging tab): auto_summary, speaker_summary, keywords_str, topics_str, parsed_actions_json, full_transcript_for_notion, action_count
+
+ZAP 3 · STEP 2 — Create Notion meeting summary page:
+- Notion HTTP POST to create a database item: https://api.notion.com/v1/pages
+  Authorization: Bearer [your Notion integration token]
+  Notion-Version: 2022-06-28
+  Content-Type: application/json
+  Body (build the Notion page JSON with all required fields):
+  {
+    "parent": { "database_id": "[notion_db_id]" },
+    "properties": {
+      "Name": { "title": [{ "text": { "content": "[meeting_title] — [date]" } }] },
+      "Meeting Type": { "select": { "name": "[meeting_type]" } },
+      "Date": { "date": { "start": "[date in YYYY-MM-DD format]" } },
+      "Host": { "email": "[host_email]" },
+      "Duration": { "number": [duration_minutes as integer] },
+      "Participants": { "rich_text": [{ "text": { "content": "[participants comma-separated]" } }] },
+      "Status": { "select": { "name": "Complete" } },
+      "Action Items": { "number": [action_count as integer] },
+      "Transcript Source": { "select": { "name": "[transcript_source]" } },
+      "Keywords": { "rich_text": [{ "text": { "content": "[keywords_str]" } }] }
+    },
+    "children": [
+      {
+        "object": "block", "type": "heading_1",
+        "heading_1": { "rich_text": [{ "text": { "content": "Meeting Summary" } }] }
+      },
+      {
+        "object": "block", "type": "paragraph",
+        "paragraph": { "rich_text": [{ "text": { "content": "[auto_summary]" } }] }
+      },
+      {
+        "object": "block", "type": "heading_2",
+        "heading_2": { "rich_text": [{ "text": { "content": "Meeting Details" } }] }
+      },
+      {
+        "object": "block", "type": "bulleted_list_item",
+        "bulleted_list_item": { "rich_text": [{ "text": { "content": "Date: [date] | Duration: [duration_minutes] minutes" } }] }
+      },
+      {
+        "object": "block", "type": "bulleted_list_item",
+        "bulleted_list_item": { "rich_text": [{ "text": { "content": "Host: [host_email]" } }] }
+      },
+      {
+        "object": "block", "type": "bulleted_list_item",
+        "bulleted_list_item": { "rich_text": [{ "text": { "content": "Participants: [participants]" } }] }
+      },
+      {
+        "object": "block", "type": "bulleted_list_item",
+        "bulleted_list_item": { "rich_text": [{ "text": { "content": "Speaker breakdown: [speaker_summary]" } }] }
+      },
+      {
+        "object": "block", "type": "heading_2",
+        "heading_2": { "rich_text": [{ "text": { "content": "Topics Covered" } }] }
+      },
+      {
+        "object": "block", "type": "paragraph",
+        "paragraph": { "rich_text": [{ "text": { "content": "[topics_str]" } }] }
+      },
+      {
+        "object": "block", "type": "heading_2",
+        "heading_2": { "rich_text": [{ "text": { "content": "Action Items ([action_count])" } }] }
+      }
+      // Action item blocks added dynamically in Step 3
+    ]
+  }
+- Store returned: notion_page_id, notion_page_url
+
+ZAP 3 · STEP 3 — Append action items as a structured checklist in Notion:
+For each action item in parsed_actions (use Zapier Looping — cap at 20):
+  - Notion HTTP PATCH to append blocks: https://api.notion.com/v1/blocks/[notion_page_id]/children
+    Body: append a "to_do" block for each action item:
+    {
+      "children": [{
+        "object": "block",
+        "type": "to_do",
+        "to_do": {
+          "rich_text": [{
+            "text": {
+              "content": "[action.text] — Owner: [action.assignee_name || 'Unassigned'] | Priority: [action.priority] | Due: [action.due_date || 'Not specified']"
+            }
+          }],
+          "checked": false
+        }
+      }]
+    }
+
+ZAP 3 · STEP 4 — Append full transcript as a collapsible section:
+- Notion HTTP PATCH to append blocks after the action items:
+  Append a "toggle" block titled "Full Transcript (click to expand)" containing the full_transcript_for_notion text split into paragraph blocks (Notion has a 2000-character limit per block — split transcript into chunks):
+  const chunks = [];
+  for (let i = 0; i < full_transcript_for_notion.length; i += 1900) {
+    chunks.push(full_transcript_for_notion.slice(i, i + 1900));
+  }
+  Build toggle children array with one paragraph block per chunk.
+
+ZAP 3 · STEP 5 — Create individual Notion task pages for each action item:
+For each action item (Zapier Looping):
+  - Notion HTTP POST to create a task page in a dedicated "Action Items" Notion database:
+    Properties: Task Name, Meeting (linked to notion_page_id), Assigned To (email or Notion user if available), Due Date, Priority, Status = "Open", Source Meeting = meeting_title
+  - Store returned notion_task_id for each action item
+  - Update "Action Item Tracker" Google Sheets row with notion_task_id and notion_task_url
+
+ZAP 3 · STEP 6 — Update Meeting Master Log:
+- Google Sheets "Update Row": Notion Page ID = notion_page_id, Notion Page URL = notion_page_url, Status = "Notion Created"
+- Post to Slack #meeting-notes: "Notion page created: [meeting_title] | [notion_page_url]"
+
+===============================================================
+ZAP 4 — DISTRIBUTION (SLACK + EMAIL)
+Trigger: Google Sheets "Row Updated" in "Meeting Master Log" where Status changes to "Notion Created"
+===============================================================
+
+PURPOSE: Distribute the meeting summary and action items to all the right people — post a formatted summary to the meeting's designated Slack channel, send direct Slack messages to each action item owner, email external participants who aren't on Slack, and update the distribution status in the master log.
+
+ZAP 4 · STEP 1 — Load meeting data and processed content from trigger row:
+From master log: meeting_id, meeting_title, meeting_type, host_email, date, duration_minutes, participants, notion_page_url, slack_channel, slack_channel_id, email_required, auto_summary, parsed_actions_json, speaker_summary, keywords_str, action_count, action_urgency
+
+ZAP 4 · STEP 2 — Load participant Slack IDs (Google Sheets Participant Directory):
+- Google Sheets "Get Many Rows" from "Participant Directory"
+- For each email in participants list: find matching row and extract Slack User ID and External flag
+- Build two lists: slack_participants (internal, have Slack IDs) and external_participants (no Slack ID or External = "Y")
+
+ZAP 4 · STEP 3 — Post summary to meeting Slack channel:
+- Slack post to slack_channel_id:
+  "*Meeting Summary: [meeting_title]*
+  📅 [date] | ⏱ [duration_minutes] mins | 👥 [participants count] participants
+  ─────────────────────────────
+  *Overview*
+  [auto_summary]
+  ─────────────────────────────
+  *Topics covered:* [keywords_str]
+  *Speaker breakdown:* [speaker_summary]
+  ─────────────────────────────
+  *Action Items ([action_count])*
+  [For each action item: '• [action.text] — [action.assignee_name || 'Unassigned'] | [action.priority] priority[action.due_date ? ' | Due: ' + action.due_date : '']']
+  ─────────────────────────────
+  📝 Full notes & transcript: [notion_page_url]"
+
+ZAP 4 · STEP 4 — Send direct Slack DMs to each action item owner (Zapier Looping):
+For each action item in parsed_actions where assignee_slack_user_id is populated:
+  - Slack "Send Direct Message" to assignee_slack_user_id:
+    "Hi [action.assignee_name], you have an action item from *[meeting_title]* ([date]):
+
+    *[action.text]*
+
+    Priority: [action.priority] | [action.due_date ? 'Due: ' + action.due_date : 'No due date set']
+
+    Full meeting notes: [notion_page_url]
+
+    Please update the Notion task when complete."
+  - If action_urgency = "Expedited": also post the action item to the meeting Slack channel as a separate message mentioning the owner
+
+ZAP 4 · STEP 5 — Send email to external participants (if email_required = true OR external_participants list is non-empty):
+- Gmail "Send Email":
+  To: external_participants (comma-separated)
+  Subject: "Meeting Notes: [meeting_title] — [date]"
+  Body (formatted plain text):
+  "Hi,
+
+  Please find below the summary from our meeting: [meeting_title] on [date].
+
+  OVERVIEW:
+  [auto_summary]
+
+  TOPICS DISCUSSED:
+  [topics_str]
+
+  ACTION ITEMS:
+  [For each action item: '[i+1]. [action.text] — Owner: [action.assignee_name] | Priority: [action.priority] | Due: [action.due_date || 'TBD']']
+
+  FULL MEETING NOTES:
+  [notion_page_url]
+
+  Please don't hesitate to reach out if you have any questions.
+
+  [host_name]"
+  Apply Gmail label: "Meeting Summaries / Sent"
+
+ZAP 4 · STEP 6 — Create action item rows in Google Sheets Action Item Tracker:
+For each action item in parsed_actions (Zapier Looping):
+  - Google Sheets "Create Row" in "Action Item Tracker":
+    Action ID = action.id, Meeting ID = meeting_id, Meeting Title = meeting_title, Meeting Date = date, Action Item Text = action.text, Assigned To = action.assignee_name, Assigned Email = action.assignee_email, Due Date = action.due_date, Priority = action.priority, Status = "Open", Notion Task ID = action.notion_task_id, Slack Notified = assignee_slack_user_id ? "Y" : "N"
+
+ZAP 4 · STEP 7 — Final update to Meeting Master Log:
+- Google Sheets "Update Row": Slack Channels Notified = slack_channel + (assignee_dm_count > 0 ? " + " + assignee_dm_count + " DMs" : ""), Email Sent = email_sent ? "Y" : "N", Status = "Distributed"
+- Post to Slack #meeting-notes: "Summary distributed for [meeting_title] | Channel: [slack_channel] | [action_count] action items assigned | [external_participants.length > 0 ? external_participants.length + ' external email(s) sent' : 'Internal only']"
+
+===============================================================
+ZAP 5 — ACTION ITEM FOLLOW-UP & TRACKING
+Trigger: Schedule — runs every weekday at 9:00 AM
+===============================================================
+
+PURPOSE: Scan all open action items in the Google Sheets Action Item Tracker, identify items that are due today, overdue, or have had no update in several days, send targeted Slack reminders to assignees, update the Notion task status, and compile a weekly summary of outstanding actions for team leads.
+
+ZAP 5 · STEP 1 — Load all open action items from Action Item Tracker:
+- Google Sheets "Get Many Rows" from "Action Item Tracker" where Status IN ("Open", "In Progress")
+- For each item: calculate days_until_due and days_since_created using today's date vs Due Date and Meeting Date columns
+
+ZAP 5 · STEP 2 — Classify follow-up urgency (Zapier Code — JavaScript):
+const today = new Date();
+const items = JSON.parse(action_items_json);
+const overdue = [];
+const due_today = [];
+const due_this_week = [];
+const no_due_date_old = []; // open > 7 days with no due date
+
+items.forEach(item => {
+  const due_str = item.fields["Due Date"];
+  const created_str = item.fields["Meeting Date"];
+  const priority = item.fields["Priority"] || "Medium";
+  const reminder1_sent = item.fields["Reminder 1 Sent"] === "Y";
+  const reminder2_sent = item.fields["Reminder 2 Sent"] === "Y";
+
+  const days_since_created = created_str ? Math.floor((today - new Date(created_str)) / 86400000) : 0;
+
+  if (!due_str) {
+    if (days_since_created >= 7 && !reminder1_sent) no_due_date_old.push(item);
+    return;
+  }
+
+  const due_date = new Date(due_str);
+  const days_until_due = Math.floor((due_date - today) / 86400000);
+
+  if (days_until_due < 0 && !reminder2_sent) overdue.push(item);
+  else if (days_until_due === 0 && !reminder1_sent) due_today.push(item);
+  else if (days_until_due <= 3 && !reminder1_sent && priority === "High") due_this_week.push(item);
+});
+
+return {
+  overdue_count: overdue.length,
+  due_today_count: due_today.length,
+  overdue_json: JSON.stringify(overdue),
+  due_today_json: JSON.stringify(due_today),
+  due_this_week_json: JSON.stringify(due_this_week),
+  no_due_date_old_json: JSON.stringify(no_due_date_old)
+};
+
+ZAP 5 · STEP 3 — Send overdue reminders (Zapier Looping — overdue items):
+For each overdue action item:
+  - Load assignee Slack ID from Participant Directory by assignee_email
+  - Slack "Send Direct Message" to assignee_slack_user_id:
+    "⚠️ *Overdue action item* from [item.meeting_title]:
+
+    *[item.action_item_text]*
+
+    This was due: [item.due_date] — [Math.abs(days_until_due)] day(s) ago
+    Meeting: [item.meeting_title] ([item.meeting_date])
+    Priority: [item.priority]
+
+    📝 Update in Notion: [item.notion_task_url or notion_page_url]
+
+    Please update the status or flag if you need help."
+  - Google Sheets "Update Row" in Action Item Tracker: Reminder 2 Sent = "Y", Status = "Overdue"
+  - Notion HTTP PATCH: update the task page's Status property to "Overdue"
+
+ZAP 5 · STEP 4 — Send due-today reminders (Zapier Looping):
+For each action item due today:
+  - Slack "Send Direct Message" to assignee_slack_user_id:
+    "📌 *Action item due today* from [item.meeting_title]:
+
+    *[item.action_item_text]*
+
+    Due: Today | Priority: [item.priority]
+    Meeting: [item.meeting_title]
+
+    📝 Mark complete in Notion: [notion_task_url]"
+  - Google Sheets "Update Row": Reminder 1 Sent = "Y"
+
+ZAP 5 · STEP 5 — Weekly action item digest (if today is Monday):
+- Zapier Filter: only proceed if today = Monday
+- Google Sheets "Get Many Rows" from "Action Item Tracker" — all rows
+- Use a Code step to compute:
+  - Total open actions per assignee (ranked list)
+  - Overdue count per assignee
+  - Actions completed this past week (Status = "Complete" AND Completed Date >= last 7 days)
+  - Average days to complete (completed this week)
+  - Most active meeting type (most action items created from which meeting type)
+
+- Post to Slack #meeting-notes:
+  "*Weekly Action Item Summary*
+  ─────────────────────────────
+  Total open actions: [total_open] | Overdue: [total_overdue]
+  Completed this week: [completed_week]
+  ─────────────────────────────
+  By assignee (top 5):
+  [assignee_breakdown — name: X open, Y overdue for each]
+  ─────────────────────────────
+  View all in Notion: [notion_action_items_db_url]"
+
+ZAP 5 · STEP 6 — Update Weekly Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Weekly Digest Summary": Week Of = today, total meeting stats, action item stats
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every Notion API call, confirm HTTP 200 response and a valid page ID in the response body; if error 400 (bad request) → log to Meeting Master Log Notes and Slack #file-errors: "Notion page creation failed for [meeting_title]: [error message]. Manual creation required." → stop Zap for Notion steps; still attempt Slack and email distribution using stored content
+- If Fireflies.ai GraphQL query returns empty results (no transcript found for this meeting) → retry after a 10-minute Zapier Delay; if still empty after retry → attempt Otter.ai fallback; if both fail → set transcript_source = "Not Available", auto_summary = "Transcript could not be retrieved automatically. Please add meeting notes manually to Notion." → continue Zap with placeholder content; Slack DM to host: "Could not retrieve transcript for [meeting_title]. Please add notes manually: [notion_page_url]"
+- If Slack "Send Direct Message" fails (invalid Slack user ID) → fall back to posting the action item publicly in the meeting Slack channel with @mention by name (not ID); log "DM failed — posted to channel" in Action Item Tracker Notes
+- If Gmail "Send Email" fails → log the failure in Meeting Master Log Notes; Slack DM to host with the full email content so they can forward manually
+- If Google Sheets lookup for Participant Directory returns no entry for an email → add the unknown participant with a "Needs Directory Entry" flag in the Master Log Notes; use host's Slack ID as fallback for any action item ownership; post to #meeting-notes: "Unknown participant [email] in [meeting_title] — please add to Participant Directory"
+- Notion's API blocks have a 2000-character limit per text block — always split long transcript sections into chunks before API calls; the Code step in Zap 3 Step 4 handles this automatically
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the automation owner's email address
+- For Zap 5 (scheduled): add a startup Filter confirming the Action Item Tracker has at least one row with Status = "Open" before running reminder logic; if empty → post to Slack #meeting-notes "All action items resolved — no reminders needed today." and stop gracefully
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+

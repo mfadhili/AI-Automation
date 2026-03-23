@@ -1,0 +1,1826 @@
+---------------------------------------
+Automation Name
+Ticket Triage & Routing
+
+Zapier Prompt
+Build a ticket triage and routing automation called "Ticket Triage & Routing" that fires the instant a new support ticket arrives from Zendesk or Intercom, detects the ticket source and normalises all fields into a unified schema, enriches the submitter's profile from HubSpot CRM to identify VIP customers and account tier, uses a configurable keyword and AI-assisted classification engine to categorise the ticket by type and detect urgency signals, scores each ticket on a weighted priority model combining customer tier, issue severity, sentiment keywords, and time sensitivity, auto-assigns to the best available agent based on skills, current workload, and specialisation using a load-balanced agent directory, sends tiered Slack alerts to the assigned agent and relevant team channel, fires a personalised first-response Gmail for all P1 and P2 tickets within 60 seconds of receipt, enforces SLA response deadlines with automated escalation reminders, syncs ticket assignment and status back to HubSpot as CRM activities, and delivers a daily support health digest — cutting first-response time and preventing any ticket from getting buried.
+
+ZAPIER APPS TO USE:
+- Zendesk (new ticket trigger, update ticket, get ticket, add comment — via Zendesk REST API v2 HTTP calls with Basic Auth)
+- Intercom (new conversation trigger, reply to conversation, update conversation, get contact — via Intercom API v2.10 HTTP calls with Bearer token)
+- HubSpot (get contact, get company, update contact, create engagement/activity, search contacts — via HubSpot API v3 HTTP calls)
+- Slack (post to #support-ops, post to #support-p1, post to #support-team, DM to assigned agent, DM to support manager — channel and message routing by priority tier)
+- Gmail (send first-response email for P1/P2, send SLA breach alert, send daily digest)
+- Google Sheets (ticket master log, agent directory, routing rules config, SLA config, category taxonomy, VIP list, escalation chain, daily digest summary, cooldown tracker)
+- OpenAI — optional enrichment (used via HTTP by Zapier in Zap 2 for AI-assisted classification and sentiment scoring on ambiguous tickets)
+
+BUILD AS FIVE SEPARATE ZAPS. Google Sheets is the orchestration layer, agent directory, routing config, and full audit log. HubSpot is the customer data source. Zendesk and Intercom are the ticket platforms. All assignment and escalation logic runs through Google Sheets before writing back to the ticket platforms.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Ticket Triage Engine" with the following tabs:
+
+1. "Ticket Master Log" — one row per ticket, updated by all Zaps
+   Columns: Ticket ID | Source Platform (Zendesk/Intercom) | Platform Ticket ID | Subject | Body Preview (first 300 chars) | Submitter Email | Submitter Name | Company | Account Tier (Free/Starter/Pro/Enterprise/VIP) | Is VIP (Y/N) | HubSpot Contact ID | HubSpot Company ID | Category (Billing/Technical/Account/Feature Request/Bug/Onboarding/General/Security) | Sub-category | Urgency Signals (comma-separated) | Priority Score (0-100) | Priority Tier (P1/P2/P3/P4) | Sentiment (Positive/Neutral/Negative/Angry) | Assigned Agent ID | Assigned Agent Name | Assigned Agent Email | Assigned Agent Slack ID | Team | Assignment Method (Auto/Manual/Escalated) | First Response Sent (Y/N) | First Response At | Platform Updated (Y/N) | HubSpot Activity Created (Y/N) | SLA Response Deadline | SLA Breach Risk (Y/N) | Resolved (Y/N) | Resolved At | CSAT Score | Submitted At | Last Updated | Notes
+
+2. "Agent Directory" — one row per support agent with skills and workload
+   Columns: Agent ID | Agent Name | Email | Slack User ID | Team (Technical/Billing/Onboarding/General/Security) | Skills (comma-separated: billing,api,integrations,mobile,enterprise,security,onboarding) | Languages | Current Load (active tickets — updated by Zap 3) | Max Load (capacity) | Available (Y/N) | Zendesk Agent ID | Intercom Admin ID | Tier Specialisation (handles Free/Starter/Pro/Enterprise/All) | On Call (Y/N) | Notes
+   Example rows:
+   "AGT-001 | Alice Chen | alice@co.com | U123ABC | Technical | api,integrations,security,mobile | English | 0 | 15 | Y | zd_agnt_101 | ic_adm_201 | Pro,Enterprise | Y"
+   "AGT-002 | Bob Lee | bob@co.com | U456DEF | Billing | billing,account,enterprise | English,Spanish | 0 | 12 | Y | zd_agnt_102 | ic_adm_202 | All | N"
+   "AGT-003 | Sarah Kim | sarah@co.com | U789GHI | Onboarding | onboarding,general,account | English | 0 | 15 | Y | zd_agnt_103 | ic_adm_203 | Free,Starter,Pro | Y"
+
+3. "Routing Rules Config" — maps category + priority to team and required skills
+   Columns: Rule ID | Priority | Category | Account Tier | Required Skills (comma-separated) | Assign To Team | SLA Response Hours | SLA Resolution Hours | First Response Required (Y/N) | Escalate To (slack channel) | Notes
+   Example rows:
+   "RR-001 | 1 | Security | Any | security | Technical | 0.5 | 4 | Y | #support-p1 | Security issues highest priority"
+   "RR-002 | 2 | Technical | Enterprise | api,integrations | Technical | 1 | 8 | Y | #support-p1 | Enterprise technical"
+   "RR-003 | 3 | Billing | Any | billing | Billing | 2 | 24 | Y | #support-team | Billing issues"
+   "RR-004 | 4 | Technical | Pro | api | Technical | 2 | 24 | Y | #support-team | Pro technical"
+   "RR-005 | 5 | Technical | Starter,Free | general | Technical | 4 | 48 | N | #support-team | Standard technical"
+   "RR-006 | 6 | Onboarding | Any | onboarding | Onboarding | 4 | 48 | N | #support-ops | Onboarding support"
+   "RR-007 | 7 | General | Any | general | General | 8 | 72 | N | #support-ops | General enquiries"
+   "RR-008 | 1 | Any | VIP | | Technical | 0.5 | 4 | Y | #support-p1 | VIP clients always P1"
+
+4. "SLA Config" — response and resolution SLAs per priority tier
+   Columns: Priority Tier | First Response Hours | Resolution Hours | Escalation 1 (hours after breach) | Escalation 1 Target | Escalation 2 (hours) | Escalation 2 Target | Notes
+   Pre-populate:
+   "P1 | 0.5 | 4 | 0.25 | #support-p1 + Support Manager | 1 | VP Support + CTO | Security, VIP, data loss"
+   "P2 | 1 | 8 | 0.5 | #support-p1 + Support Manager | 2 | VP Support | Enterprise critical"
+   "P3 | 4 | 24 | 2 | #support-team | 6 | Support Manager | Standard priority"
+   "P4 | 8 | 72 | 4 | #support-ops | 24 | Support Manager | General enquiries"
+
+5. "Category Taxonomy" — keyword patterns for each category
+   Columns: Category | Sub-category | Keywords (comma-separated) | Urgency Multiplier (1.0-3.0) | Notes
+   Pre-populate:
+   "Security | Data Breach | breach,hack,compromised,unauthorized,stolen,leaked,phishing,ransomware | 3.0 | Highest urgency"
+   "Billing | Charge Dispute | charged,refund,billing error,duplicate charge,overcharged,payment failed | 1.5 | Financial impact"
+   "Technical | Outage | down,outage,not working,broken,crashed,error 500,can't access,unavailable | 2.5 | Service disruption"
+   "Technical | API | api,webhook,integration,endpoint,authentication,token,rate limit | 1.2 | Developer issue"
+   "Technical | Bug | bug,glitch,issue,problem,incorrect,wrong,unexpected | 1.3 | Product defect"
+   "Onboarding | Setup | setup,getting started,onboarding,new account,configure,install | 1.0 | Standard"
+   "Account | Access | login,password,account,access,locked,two-factor,2fa,mfa | 1.2 | Access issue"
+   "Feature Request | New Feature | feature request,suggestion,enhancement,would be nice,wish | 0.8 | Low urgency"
+   "General | Other | help,question,information,how do I | 1.0 | General"
+
+6. "VIP List" — company names and email domains for VIP detection
+   Columns: Identifier Type (email_domain/company_name/email) | Identifier Value | Client Name | Account Manager | Account Manager Slack ID | Account Manager Email | VIP Tier (Platinum/Gold) | Notes
+
+7. "Escalation Log" — append-only record of every escalation event
+   Columns: Escalation ID | Ticket ID | Escalation Level | Escalated At | Escalated To | Reason | Resolved (Y/N) | Notes
+
+8. "Daily Digest Summary" — updated by Zap 5 each morning
+   Columns: Date | Total Tickets | By Priority | By Category | By Team | Avg First Response Time (min) | SLA Breaches | Resolved Today | Open P1 | Open P2 | Busiest Agent | Top Issue Category | Notes
+
+===============================================================
+ZAP 1 — TICKET INTAKE & SCHEMA NORMALISATION
+Trigger: new ticket from Zendesk OR new conversation from Intercom
+===============================================================
+
+PURPOSE: Detect every new incoming support ticket the instant it arrives from either platform, extract all available fields, normalise them into a unified ticket schema, enrich the submitter's profile from HubSpot CRM, check the VIP list, and write the initial Ticket Master Log record — handing off to Zap 2 for classification.
+
+TRIGGER OPTIONS (build two versions — both feed identical downstream steps):
+  Version A — Zendesk "New Ticket": fires when a new ticket is created in Zendesk. Extract: id (zd_ticket_id), subject, description, requester.email, requester.name, status, priority (if set), created_at, tags, custom_fields
+  Version B — Intercom "New Conversation": fires when a new conversation starts in Intercom. Extract: id (ic_conversation_id), source.subject, source.body, source.author.email, source.author.name, created_at, conversation_parts
+
+ZAP 1 · STEP 1 — Normalise ticket payload (Code — JavaScript):
+const source = zd_ticket_id ? "Zendesk" : "Intercom";
+const platform_ticket_id = zd_ticket_id || ic_conversation_id;
+const subject = (zd_subject || ic_subject || "No Subject").trim();
+const body = (zd_description || ic_body || "").trim();
+const body_preview = body.substring(0, 300);
+const submitter_email = (zd_requester_email || ic_author_email || "").toLowerCase().trim();
+const submitter_name = (zd_requester_name || ic_author_name || "Unknown").trim();
+const submitted_at = zd_created_at || ic_created_at || new Date().toISOString();
+const combined_text = (subject + " " + body).toLowerCase();
+const ticket_id = "TKT-" + Date.now().toString().slice(-10);
+return { source, platform_ticket_id, subject, body, body_preview, submitter_email, submitter_name, combined_text, ticket_id, submitted_at };
+
+ZAP 1 · STEP 2 — HubSpot contact enrichment (HTTP GET):
+- HubSpot "Search Contacts" by email:
+  HTTP POST: https://api.hubapi.com/crm/v3/objects/contacts/search
+  Authorization: Bearer [HubSpot private app token]
+  Body: { "filterGroups": [{ "filters": [{ "propertyName": "email", "operator": "EQ", "value": "[submitter_email]" }] }], "properties": ["firstname","lastname","company","hs_lead_status","lifecyclestage","hs_analytics_source","associatedcompanyid"] }
+  Extract: hs_contact_id, hs_company_id, company_name, lifecycle_stage
+  If contact not found: hs_contact_id = "", company_name = extract from email domain
+
+- If hs_company_id found: HubSpot HTTP GET to get company properties:
+  https://api.hubapi.com/crm/v3/objects/companies/[hs_company_id]?properties=name,hs_num_employees,plan_tier,industry,account_manager
+  Extract: account_tier (custom property "plan_tier"), company_size, account_manager_name
+
+ZAP 1 · STEP 3 — VIP detection (Google Sheets + Code):
+- Google Sheets "Get Many Rows" from "VIP List"
+const vip_list = JSON.parse(vip_list_json);
+const email_domain = submitter_email.split("@")[1] || "";
+const company_lower = (company_name || "").toLowerCase();
+
+let is_vip = false;
+let vip_tier = "";
+let account_manager_slack_id = "";
+let account_manager_email = "";
+
+vip_list.forEach(vip => {
+  const type = vip.fields["Identifier Type"];
+  const value = (vip.fields["Identifier Value"] || "").toLowerCase();
+  if (type === "email_domain" && email_domain === value) { is_vip = true; vip_tier = vip.fields["VIP Tier"]; account_manager_slack_id = vip.fields["Account Manager Slack ID"]; account_manager_email = vip.fields["Account Manager Email"]; }
+  else if (type === "company_name" && company_lower.includes(value)) { is_vip = true; vip_tier = vip.fields["VIP Tier"]; account_manager_slack_id = vip.fields["Account Manager Slack ID"]; account_manager_email = vip.fields["Account Manager Email"]; }
+  else if (type === "email" && submitter_email === value) { is_vip = true; vip_tier = vip.fields["VIP Tier"]; account_manager_slack_id = vip.fields["Account Manager Slack ID"]; account_manager_email = vip.fields["Account Manager Email"]; }
+});
+
+const effective_account_tier = is_vip ? "VIP" : (account_tier_from_hs || "Free");
+return { is_vip, vip_tier, effective_account_tier, account_manager_slack_id, account_manager_email };
+
+ZAP 1 · STEP 4 — Write initial Ticket Master Log record:
+- Google Sheets "Create Row" in "Ticket Master Log":
+  Ticket ID = ticket_id, Source Platform = source, Platform Ticket ID = platform_ticket_id, Subject = subject, Body Preview = body_preview, Submitter Email = submitter_email, Submitter Name = submitter_name, Company = company_name, Account Tier = effective_account_tier, Is VIP = is_vip ? "Y" : "N", HubSpot Contact ID = hs_contact_id, HubSpot Company ID = hs_company_id, Priority Score = "0", Priority Tier = "Pending", First Response Sent = "N", Platform Updated = "N", HubSpot Activity Created = "N", Submitted At = submitted_at, Last Updated = today ISO, Status = "Classifying"
+
+- Post to Slack #support-ops: "📥 New ticket: [subject] | From: [submitter_name] ([company_name]) | [is_vip ? '⭐ VIP' : 'Tier: ' + effective_account_tier] | Source: [source] | ID: [ticket_id]"
+- If is_vip: Slack DM to account_manager_slack_id: "⭐ VIP ticket received: *[subject]* from [submitter_name] at [company_name]. Ticket ID: [ticket_id]. Classifying and assigning now — you'll be looped in."
+
+===============================================================
+ZAP 2 — AI-ASSISTED CLASSIFICATION & PRIORITY SCORING
+Trigger: Google Sheets "New Row" in "Ticket Master Log" where Priority Tier = "Pending"
+===============================================================
+
+PURPOSE: Classify each ticket by category using the keyword taxonomy, detect urgency signals in the body text, use OpenAI for sentiment analysis and ambiguous cases, calculate a weighted priority score combining account tier, category urgency, sentiment, and time signals, determine the final priority tier (P1–P4), load the matching routing rule and SLA, and advance the master log to trigger Zap 3.
+
+ZAP 2 · STEP 1 — Load ticket data and category taxonomy:
+From trigger row: ticket_id, subject, body_preview, combined_text, effective_account_tier, is_vip, submitter_email, submitter_name, company_name
+- Google Sheets "Get Many Rows" from "Category Taxonomy"
+
+ZAP 2 · STEP 2 — Keyword classification (Code — JavaScript):
+const taxonomy = JSON.parse(taxonomy_json);
+const text = (combined_text || "").toLowerCase();
+
+let matched_category = "General";
+let matched_sub_category = "Other";
+let urgency_multiplier = 1.0;
+let urgency_signals = [];
+let highest_priority_rule = null;
+
+// Sort by urgency multiplier descending — match highest-urgency category first
+const sorted_taxonomy = taxonomy.sort((a,b) => parseFloat(b.fields["Urgency Multiplier"]||1) - parseFloat(a.fields["Urgency Multiplier"]||1));
+
+for (const rule of sorted_taxonomy) {
+  const keywords = (rule.fields["Keywords"] || "").toLowerCase().split(",").map(k=>k.trim());
+  const matched_keywords = keywords.filter(kw => kw && text.includes(kw));
+  if (matched_keywords.length > 0) {
+    matched_category = rule.fields["Category"];
+    matched_sub_category = rule.fields["Sub-category"];
+    urgency_multiplier = parseFloat(rule.fields["Urgency Multiplier"] || 1.0);
+    urgency_signals = matched_keywords;
+    highest_priority_rule = rule;
+    break; // Stop at first (highest urgency) match
+  }
+}
+
+// Detect additional urgency signals even if not primary category match
+const additional_signals = ["urgent","asap","immediately","critical","emergency","losing","lost","broke","down","cannot","blocked","production","revenue","customer","breach","legal"];
+const found_signals = additional_signals.filter(s => text.includes(s));
+urgency_signals = [...new Set([...urgency_signals, ...found_signals])];
+
+return { matched_category, matched_sub_category, urgency_multiplier, urgency_signals: urgency_signals.join(","), has_urgency_signals: urgency_signals.length > 0 };
+
+ZAP 2 · STEP 3 — Sentiment and urgency scoring via OpenAI (for ambiguous or high-value tickets):
+- Condition: run OpenAI only if is_vip = "Y" OR effective_account_tier IN ("Enterprise","Pro") OR urgency_signals.length >= 2
+- OpenAI Chat Completions (GPT-4o via HTTP by Zapier):
+  HTTP POST: https://api.openai.com/v1/chat/completions
+  Authorization: Bearer [OpenAI API key]
+  Body:
+  {
+    "model": "gpt-4o-mini",
+    "messages": [
+      { "role": "system", "content": "You are a support ticket analyst. Analyse tickets for urgency, sentiment, and impact. Return ONLY valid JSON." },
+      { "role": "user", "content": "Analyse this support ticket:\n\nSubject: [subject]\nBody: [body_preview]\nCustomer tier: [effective_account_tier]\n\nReturn JSON:\n{\n  'sentiment': 'Positive/Neutral/Negative/Angry',\n  'sentiment_score': integer 0-100 (100=most negative/angry),\n  'urgency_score': integer 0-100,\n  'business_impact': 'None/Low/Medium/High/Critical',\n  'escalation_recommended': boolean,\n  'one_line_summary': 'string — one-sentence ticket summary',\n  'suggested_category': 'Billing/Technical/Account/Feature Request/Bug/Onboarding/General/Security',\n  'auto_reply_tone': 'Empathetic/Professional/Urgent'\n}" }
+    ],
+    "max_tokens": 300
+  }
+- Parse JSON response
+- If OpenAI not triggered: set defaults: sentiment = "Neutral", sentiment_score = 50, urgency_score = 30, business_impact = "Low", escalation_recommended = false, one_line_summary = subject
+
+ZAP 2 · STEP 4 — Calculate weighted priority score (Code — JavaScript):
+const sentiment_score = parseInt(ai_sentiment_score || 50);
+const urgency_score = parseInt(ai_urgency_score || 30);
+const is_vip_bool = is_vip === "Y";
+
+// Tier base scores
+const tier_scores = { "VIP": 40, "Enterprise": 35, "Pro": 25, "Starter": 15, "Free": 5 };
+const tier_score = tier_scores[effective_account_tier] || 5;
+
+// Category urgency score (0-30 from urgency_multiplier 0.8-3.0 normalised)
+const category_score = Math.round(((parseFloat(urgency_multiplier) - 0.8) / 2.2) * 30);
+
+// Sentiment score (0-15 — angrier = higher priority)
+const sentiment_priority = Math.round((sentiment_score / 100) * 15);
+
+// Urgency signals score (0-15 — more urgency keywords = higher)
+const signals_score = Math.min(15, urgency_signals.split(",").filter(Boolean).length * 3);
+
+// Total priority score (0-100)
+const total_score = Math.min(100, tier_score + category_score + sentiment_priority + signals_score);
+
+// Priority tier
+let priority_tier = "P4";
+if (total_score >= 80 || is_vip_bool || ai_business_impact === "Critical") priority_tier = "P1";
+else if (total_score >= 55 || ai_business_impact === "High") priority_tier = "P2";
+else if (total_score >= 30 || ai_business_impact === "Medium") priority_tier = "P3";
+
+// Load SLA from config
+const sla_config_by_tier = JSON.parse(sla_config_json);
+const sla = sla_config_by_tier.find(s => s.fields["Priority Tier"] === priority_tier);
+const response_sla_hours = parseFloat(sla?.fields["First Response Hours"] || 8);
+const sla_deadline = new Date(Date.now() + response_sla_hours * 3600000).toISOString();
+
+return { total_score, priority_tier, tier_score, category_score, sentiment_priority, signals_score, sla_response_hours: response_sla_hours, sla_response_deadline: sla_deadline };
+
+ZAP 2 · STEP 5 — Load matching routing rule:
+- Google Sheets "Get Many Rows" from "Routing Rules Config"
+- Code to find best matching rule:
+const routing_rules = JSON.parse(routing_rules_json);
+const sorted_rules = routing_rules.sort((a,b) => parseInt(a.fields["Priority"]||99) - parseInt(b.fields["Priority"]||99));
+let matched_rule = null;
+for (const rule of sorted_rules) {
+  const rule_category = rule.fields["Category"];
+  const rule_tier = rule.fields["Account Tier"];
+  const category_match = rule_category === matched_category || rule_category === "Any";
+  const tier_match = rule_tier === "Any" || rule_tier === "VIP" && is_vip === "Y" || rule_tier.split(",").includes(effective_account_tier);
+  if (category_match && tier_match) { matched_rule = rule; break; }
+}
+if (!matched_rule) matched_rule = sorted_rules[sorted_rules.length - 1]; // fallback to most general rule
+const assigned_team = matched_rule.fields["Assign To Team"];
+const required_skills = (matched_rule.fields["Required Skills"] || "").split(",").map(s=>s.trim()).filter(Boolean);
+const escalate_channel = matched_rule.fields["Escalate To"] || "#support-ops";
+const first_response_required = matched_rule.fields["First Response Required"] === "Y";
+return { assigned_team, required_skills: required_skills.join(","), escalate_channel, first_response_required };
+
+ZAP 2 · STEP 6 — Update Ticket Master Log with classification results:
+- Google Sheets "Update Row" (find by Ticket ID):
+  Category = matched_category, Sub-category = matched_sub_category, Urgency Signals = urgency_signals, Priority Score = total_score, Priority Tier = priority_tier, Sentiment = ai_sentiment, SLA Response Deadline = sla_response_deadline, Status = "Routing"
+- Post to Slack #support-ops: "[priority_tier === 'P1' ? '🚨' : priority_tier === 'P2' ? '🔴' : priority_tier === 'P3' ? '⚠️' : '📋'] [priority_tier] classified: *[subject]* | [matched_category] — [matched_sub_category] | Score: [total_score]/100 | Sentiment: [ai_sentiment] | Team: [assigned_team] | Assigning now..."
+
+===============================================================
+ZAP 3 — AGENT ASSIGNMENT & FIRST RESPONSE
+Trigger: Google Sheets "Row Updated" in "Ticket Master Log" where Status = "Routing"
+===============================================================
+
+PURPOSE: Select the optimal available agent from the agent directory using load balancing, skill matching, and tier specialisation — assign the ticket in both the source platform (Zendesk or Intercom) and Google Sheets — send a Slack alert to the assigned agent and the relevant team channel — fire a personalised first-response Gmail for P1 and P2 tickets — create a HubSpot CRM activity — and update the agent's current load count.
+
+ZAP 3 · STEP 1 — Load ticket and agent directory:
+From trigger row: ticket_id, platform_ticket_id, source_platform, subject, body_preview, submitter_email, submitter_name, company_name, effective_account_tier, is_vip, priority_tier, priority_score, matched_category, matched_sub_category, urgency_signals, ai_one_line_summary, sla_response_deadline, assigned_team, required_skills, escalate_channel, first_response_required, hs_contact_id, zd_ticket_id, ic_conversation_id, account_manager_slack_id
+
+- Google Sheets "Get Many Rows" from "Agent Directory" where Available = "Y" AND Team = assigned_team
+
+ZAP 3 · STEP 2 — Load-balanced agent selection (Code — JavaScript):
+const agents = JSON.parse(agents_json);
+const skills_needed = (required_skills || "").split(",").map(s=>s.trim()).filter(Boolean);
+const ticket_tier = effective_account_tier;
+const is_vip_bool = is_vip === "Y";
+
+// Filter agents: available, not at capacity, handles this account tier
+const eligible = agents.filter(a => {
+  if (a.fields["Available"] !== "Y") return false;
+  const current_load = parseInt(a.fields["Current Load"] || 0);
+  const max_load = parseInt(a.fields["Max Load"] || 15);
+  if (current_load >= max_load) return false;
+  const tier_spec = a.fields["Tier Specialisation"] || "All";
+  if (tier_spec !== "All" && !tier_spec.split(",").includes(ticket_tier) && !is_vip_bool) return false;
+  // On-call agents get priority for P1
+  return true;
+});
+
+if (eligible.length === 0) {
+  // No eligible agents — fall back to on-call or least-loaded across all teams
+  const all_available = agents.filter(a => a.fields["Available"] === "Y");
+  return { selected_agent_json: JSON.stringify(all_available.sort((a,b) => parseInt(a.fields["Current Load"]||0) - parseInt(b.fields["Current Load"]||0))[0] || null), fallback_used: true };
+}
+
+// Score agents: skill match + load capacity + on-call bonus
+const scored_agents = eligible.map(a => {
+  const agent_skills = (a.fields["Skills"] || "").split(",").map(s=>s.trim());
+  const skill_match_count = skills_needed.filter(s => agent_skills.includes(s)).length;
+  const skill_score = skills_needed.length > 0 ? skill_match_count / skills_needed.length : 1;
+  const load = parseInt(a.fields["Current Load"] || 0);
+  const max = parseInt(a.fields["Max Load"] || 15);
+  const load_score = (max - load) / max; // higher = more available
+  const on_call_bonus = (a.fields["On Call"] === "Y" && priority_tier === "P1") ? 0.3 : 0;
+  const total_agent_score = (skill_score * 0.5) + (load_score * 0.4) + on_call_bonus;
+  return { agent: a, score: total_agent_score };
+}).sort((a,b) => b.score - a.score);
+
+const selected_agent = scored_agents[0].agent;
+return {
+  selected_agent_json: JSON.stringify(selected_agent),
+  fallback_used: false,
+  agent_id: selected_agent.fields["Agent ID"],
+  agent_name: selected_agent.fields["Agent Name"],
+  agent_email: selected_agent.fields["Email"],
+  agent_slack_id: selected_agent.fields["Slack User ID"],
+  zendesk_agent_id: selected_agent.fields["Zendesk Agent ID"],
+  intercom_admin_id: selected_agent.fields["Intercom Admin ID"]
+};
+
+ZAP 3 · STEP 3 — Assign ticket on source platform (Zapier Paths):
+
+Path A — source_platform = "Zendesk":
+  - Zendesk HTTP PUT to update ticket:
+    https://[subdomain].zendesk.com/api/v2/tickets/[zd_ticket_id].json
+    Authorization: Basic [base64 encoded "email/token:api_token"]
+    Content-Type: application/json
+    Body: { "ticket": { "assignee_id": [zendesk_agent_id_integer], "priority": "[priority_tier === 'P1' ? 'urgent' : priority_tier === 'P2' ? 'high' : priority_tier === 'P3' ? 'normal' : 'low']", "tags": ["triage-auto", "priority-" + priority_tier.toLowerCase(), matched_category.toLowerCase().replace(" ","-")], "comment": { "body": "Ticket auto-triaged by routing engine. Category: [matched_category]. Priority: [priority_tier]. Score: [priority_score]. Assigned to: [agent_name].", "public": false } } }
+  - Extract: updated ticket status confirmation
+
+Path B — source_platform = "Intercom":
+  - Intercom HTTP POST to assign conversation:
+    https://api.intercom.io/conversations/[ic_conversation_id]/parts
+    Authorization: Bearer [Intercom Bearer token]
+    Accept: application/json
+    Content-Type: application/json
+    Body: { "message_type": "assignment", "type": "admin", "admin_id": "[intercom_admin_id]", "assignee_id": "[intercom_admin_id]" }
+  - Also update conversation labels via:
+    PATCH https://api.intercom.io/conversations/[ic_conversation_id]
+    Body: { "custom_attributes": { "priority_tier": "[priority_tier]", "category": "[matched_category]", "ticket_id": "[ticket_id]" } }
+
+ZAP 3 · STEP 4 — Send Slack alerts (tiered by priority):
+- Slack DM to agent_slack_id:
+  "[priority_tier === 'P1' ? '🚨 URGENT — ' : priority_tier === 'P2' ? '🔴 HIGH PRIORITY — ' : '']New ticket assigned to you:
+  *[subject]*
+  From: [submitter_name] ([company_name]) | [effective_account_tier][is_vip ? ' ⭐ VIP' : '']
+  Category: [matched_category] — [matched_sub_category]
+  Priority: *[priority_tier]* | Score: [priority_score]/100
+  [ai_one_line_summary]
+  Urgency signals: [urgency_signals || 'None']
+  SLA deadline: [sla_response_deadline formatted]
+  [source_platform === 'Zendesk' ? 'View in Zendesk: https://[subdomain].zendesk.com/agent/tickets/' + zd_ticket_id : 'View in Intercom: https://app.intercom.com/a/inbox/' + ic_conversation_id]"
+
+- Slack post to escalate_channel (from routing rule):
+  "[priority_emoji] *[priority_tier]: [subject]* | [matched_category]
+  Customer: [submitter_name] — [company_name] ([effective_account_tier])
+  Assigned: [agent_name] | SLA: respond by [sla_response_deadline formatted]"
+
+- If is_vip = "Y" AND account_manager_slack_id: Slack DM to account_manager_slack_id: "⭐ Your VIP client [submitter_name] at [company_name] submitted a [priority_tier] ticket: *[subject]*. Assigned to [agent_name]. SLA: [sla_response_deadline formatted]. Ticket: [ticket_id]"
+
+ZAP 3 · STEP 5 — Send first-response Gmail (if first_response_required = "Y" OR priority_tier IN ("P1","P2")):
+- Gmail "Send Email":
+  To: submitter_email
+  From: [support@yourcompany.com — constant]
+  Reply-To: agent_email
+  Subject: "Re: [subject] [Ticket #[ticket_id]]"
+  Body:
+  "Hi [submitter_name.split(' ')[0]],
+
+  Thank you for reaching out to [Company Name] Support.
+
+  We've received your message and [is_vip ? 'as a valued ' + vip_tier + ' client, this has been flagged as our highest priority.' : 'a member of our team has been assigned to your case.']
+
+  [priority_tier === 'P1' ? 'Given the urgency of your issue, ' + agent_name + ' from our team will be in touch within ' + sla_response_hours + ' hour(s).' : 'Your dedicated support agent ' + agent_name + ' will respond within ' + sla_response_hours + ' hour(s).']
+
+  WHAT WE KNOW:
+  [ai_one_line_summary]
+
+  Your reference number is: [ticket_id]
+  [source_platform === 'Zendesk' ? 'You can track your ticket status at: https://[subdomain].zendesk.com/hc/requests' : '']
+
+  If your issue becomes more urgent in the meantime, please reply to this email and mark it URGENT.
+
+  [Company Name] Support Team
+  [support@yourcompany.com]"
+  Apply Gmail label: "Support / First Response / [priority_tier]"
+
+ZAP 3 · STEP 6 — Create HubSpot CRM activity and update agent load:
+- HubSpot HTTP POST to create engagement (note):
+  https://api.hubapi.com/crm/v3/objects/notes
+  Body: { "properties": { "hs_note_body": "Support ticket [ticket_id] received and triaged.\n\nSubject: [subject]\nCategory: [matched_category] | Priority: [priority_tier] | Score: [priority_score]\nSentiment: [ai_sentiment]\nAssigned agent: [agent_name]\nSLA deadline: [sla_response_deadline]", "hs_timestamp": "[today milliseconds]" } }
+  Then associate note to contact: POST to /crm/v3/objects/notes/[note_id]/associations/contacts/[hs_contact_id]/202
+
+- Google Sheets "Update Row" in "Agent Directory" (find by Agent ID):
+  Current Load = current_load + 1, Last Updated = today ISO
+
+- Google Sheets "Update Row" in "Ticket Master Log":
+  Assigned Agent ID = agent_id, Assigned Agent Name = agent_name, Assigned Agent Email = agent_email, Assigned Agent Slack ID = agent_slack_id, Team = assigned_team, Assignment Method = "Auto", First Response Sent = first_response_sent ? "Y" : "N", First Response At = first_response_sent ? today ISO : "", Platform Updated = "Y", HubSpot Activity Created = "Y", Status = "Assigned"
+
+===============================================================
+ZAP 4 — SLA ENFORCEMENT & ESCALATION
+Trigger: Schedule — every 30 minutes on weekdays
+===============================================================
+
+PURPOSE: Scan all active unresolved tickets in the master log for SLA deadline breaches or approaching deadlines, fire tiered escalation alerts to the agent, then to the support manager, then to VP/CTO based on the configured escalation chain — send Gmail escalation emails for unresponded P1/P2 tickets — and log every escalation event.
+
+ZAP 4 · STEP 1 — Scan active tickets for SLA status:
+- Google Sheets "Get Many Rows" from "Ticket Master Log" where Resolved = "N" AND Status = "Assigned"
+- Google Sheets "Get Many Rows" from "SLA Config"
+
+ZAP 4 · STEP 2 — Classify each ticket's SLA status (Code — JavaScript):
+const tickets = JSON.parse(tickets_json);
+const sla_configs = JSON.parse(sla_config_json);
+const now = new Date();
+
+const approaching = []; // SLA breach in <30 minutes
+const breached_level_1 = []; // Breached — need agent/manager alert
+const breached_level_2 = []; // Breached >2x — need VP/CTO alert
+
+tickets.forEach(t => {
+  const deadline = new Date(t.fields["SLA Response Deadline"]);
+  const priority_tier = t.fields["Priority Tier"];
+  const first_response_sent = t.fields["First Response Sent"] === "Y";
+  if (first_response_sent) return; // SLA met — skip
+  const minutes_to_deadline = (deadline - now) / 60000;
+  const sla = sla_configs.find(s => s.fields["Priority Tier"] === priority_tier);
+  const esc1_hours = parseFloat(sla?.fields["Escalation 1 (hours after breach)"] || 0.5);
+  const esc2_hours = parseFloat(sla?.fields["Escalation 2 (hours)"] || 2);
+  const minutes_past_deadline = -minutes_to_deadline;
+
+  if (minutes_to_deadline > 0 && minutes_to_deadline <= 30) {
+    approaching.push({ ...t.fields, minutes_to_deadline: Math.round(minutes_to_deadline) });
+  } else if (minutes_past_deadline > 0 && minutes_past_deadline <= esc2_hours * 60) {
+    breached_level_1.push({ ...t.fields, minutes_past_deadline: Math.round(minutes_past_deadline) });
+  } else if (minutes_past_deadline > esc2_hours * 60) {
+    breached_level_2.push({ ...t.fields, minutes_past_deadline: Math.round(minutes_past_deadline) });
+  }
+});
+
+return {
+  approaching_json: JSON.stringify(approaching), approaching_count: approaching.length,
+  breached_l1_json: JSON.stringify(breached_level_1), breached_l1_count: breached_level_1.length,
+  breached_l2_json: JSON.stringify(breached_level_2), breached_l2_count: breached_level_2.length
+};
+
+ZAP 4 · STEP 3 — Alert approaching SLA deadline (Zapier Looping):
+For each ticket in approaching:
+  - Check "Escalation Log" for active cooldown (don't re-alert within 30 min):
+    Google Sheets "Lookup Row" in "Escalation Log" where Ticket ID = ticket_id AND Escalation Level = "0" AND Escalated At >= 30 minutes ago → if found: skip
+  - Slack DM to assigned_agent_slack_id: "⏰ SLA approaching: *[subject]* ([ticket_id]) | [minutes_to_deadline] minutes until SLA breach. Please respond now!"
+  - Google Sheets "Create Row" in "Escalation Log": Ticket ID, Escalation Level = "0", Escalated At = today, Escalated To = agent_name, Reason = "SLA approaching"
+
+ZAP 4 · STEP 4 — Level 1 escalation for breached tickets (Zapier Looping):
+For each ticket in breached_level_1:
+  - Load SLA config escalation_1_target for this priority tier
+  - Slack DM to assigned_agent_slack_id: "🚨 *SLA BREACHED: [subject]* ([ticket_id]) | [minutes_past_deadline] minutes overdue. Respond immediately or escalate."
+  - Slack post to #support-p1 (for P1/P2) or #support-team (for P3/P4): "🔴 SLA breach: *[subject]* | [priority_tier] | Assigned: [agent_name] | [minutes_past_deadline] min overdue | Customer: [submitter_name] ([company_name])"
+  - If priority_tier IN ("P1","P2"): Gmail "Send Email" to support_manager_email (constant):
+    Subject: "[SLA BREACH] [priority_tier]: [subject] — [minutes_past_deadline]min overdue"
+    Body: full ticket context with assigned agent, customer details, and links
+  - Google Sheets "Create Row" in "Escalation Log": Escalation Level = "1"
+  - Google Sheets "Update Row" in "Ticket Master Log": SLA Breach Risk = "Y"
+
+ZAP 4 · STEP 5 — Level 2 escalation for severely overdue tickets (Zapier Looping):
+For each ticket in breached_level_2:
+  - Load SLA config escalation_2_target
+  - Slack post to #support-p1: "🚨🚨 *CRITICAL SLA BREACH: [subject]* | [minutes_past_deadline] min overdue | [priority_tier] | Customer: [submitter_name] — [company_name] ([effective_account_tier]) | Agent: [agent_name] | MANAGEMENT ATTENTION REQUIRED"
+  - Slack DM to vp_support_slack_id (constant): same message + "Please review immediately."
+  - If priority_tier = "P1": Slack DM to cto_slack_id (constant): "P1 SLA critical breach: [subject] — [minutes_past_deadline] minutes overdue."
+  - Gmail "Send Email" to vp_support_email + support_manager_email:
+    Subject: "CRITICAL SLA BREACH — [priority_tier] ticket [minutes_past_deadline]min overdue"
+  - Google Sheets "Create Row" in "Escalation Log": Escalation Level = "2"
+  - Google Sheets "Update Row" in "Zendesk ticket via HTTP": set ticket status to urgent/escalated tag
+  - Intercom: add "escalated" tag via conversation update
+
+===============================================================
+ZAP 5 — DAILY SUPPORT HEALTH DIGEST
+Trigger: Schedule — every weekday at 8:30 AM
+===============================================================
+
+PURPOSE: Aggregate all ticket activity from the previous day, calculate first-response time averages, SLA performance rates, per-agent workload distribution, and top issue categories, surface open P1/P2 tickets requiring immediate attention, update the daily digest summary sheet, and post a structured support health briefing to the operations team.
+
+ZAP 5 · STEP 1 — Load yesterday's ticket and escalation data:
+- Google Sheets "Get Many Rows" from "Ticket Master Log" where Submitted At >= yesterday 00:00
+- Google Sheets "Get Many Rows" from "Ticket Master Log" where Resolved = "N" (all open tickets — for open P1/P2 count)
+- Google Sheets "Get Many Rows" from "Escalation Log" where Escalated At >= yesterday 00:00
+- Google Sheets "Get Many Rows" from "Agent Directory" — all agents for workload snapshot
+
+ZAP 5 · STEP 2 — Calculate digest metrics (Code — JavaScript):
+const tickets = JSON.parse(tickets_json);
+const open_tickets = JSON.parse(open_tickets_json);
+const escalations = JSON.parse(escalations_json);
+const agents = JSON.parse(agents_json);
+const today = new Date();
+const yesterday_str = new Date(today - 86400000).toLocaleDateString("en-US",{weekday:"long",month:"long",day:"numeric"});
+
+// Volume
+const total_new = tickets.length;
+const by_priority = { P1:0, P2:0, P3:0, P4:0 };
+const by_category = {};
+const by_team = {};
+tickets.forEach(t => {
+  by_priority[t.fields["Priority Tier"]] = (by_priority[t.fields["Priority Tier"]]||0)+1;
+  const cat = t.fields["Category"]||"Unknown";
+  by_category[cat]=(by_category[cat]||0)+1;
+  const team = t.fields["Team"]||"Unknown";
+  by_team[team]=(by_team[team]||0)+1;
+});
+
+// Avg first response time (min)
+const with_first_response = tickets.filter(t=>t.fields["First Response At"]&&t.fields["Submitted At"]);
+const avg_frt_min = with_first_response.length > 0
+  ? Math.round(with_first_response.reduce((s,t)=>{
+      return s + (new Date(t.fields["First Response At"])-new Date(t.fields["Submitted At"]))/60000;
+    },0)/with_first_response.length)
+  : 0;
+
+// SLA breaches yesterday
+const sla_breaches = tickets.filter(t=>t.fields["SLA Breach Risk"]==="Y").length;
+
+// Resolved yesterday
+const resolved_today = open_tickets.length; // filtered above to resolved
+
+// Open P1 and P2
+const open_p1 = open_tickets.filter(t=>t.fields["Priority Tier"]==="P1"&&t.fields["Resolved"]!=="Y").length;
+const open_p2 = open_tickets.filter(t=>t.fields["Priority Tier"]==="P2"&&t.fields["Resolved"]!=="Y").length;
+
+// Top category
+const top_cat = Object.entries(by_category).sort((a,b)=>b[1]-a[1])[0];
+const top_category = top_cat ? top_cat[0] + " (" + top_cat[1] + ")" : "N/A";
+
+// Busiest agent
+const agent_loads = {};
+tickets.forEach(t=>{const ag=t.fields["Assigned Agent Name"];if(ag)agent_loads[ag]=(agent_loads[ag]||0)+1;});
+const busiest = Object.entries(agent_loads).sort((a,b)=>b[1]-a[1])[0];
+const busiest_agent = busiest ? busiest[0] + " (" + busiest[1] + " tickets)" : "N/A";
+
+const priority_breakdown = Object.entries(by_priority).map(([k,v])=>k+": "+v).join(" | ");
+const team_breakdown = Object.entries(by_team).map(([k,v])=>k+": "+v).join(" | ");
+
+return { yesterday_str, total_new, priority_breakdown, team_breakdown, top_category, avg_frt_min, sla_breaches, open_p1, open_p2, busiest_agent, escalation_count: escalations.length };
+
+ZAP 5 · STEP 3 — Update Daily Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Daily Digest Summary": Date = yesterday, all metrics
+
+ZAP 5 · STEP 4 — Post digest to Slack #support-ops:
+- Slack post:
+  "*Support Health Digest — [yesterday_str]*
+  ─────────────────────────────
+  New tickets: [total_new] | [priority_breakdown]
+  By team: [team_breakdown]
+  ─────────────────────────────
+  Avg first response: [avg_frt_min] min
+  SLA breaches: [sla_breaches] | Escalations: [escalation_count]
+  ─────────────────────────────
+  🔴 Open P1: [open_p1] | 🟡 Open P2: [open_p2]
+  Top issue category: [top_category]
+  Busiest agent: [busiest_agent]
+  [open_p1 > 0 ? '🚨 ' + open_p1 + ' P1 ticket(s) still open — immediate attention required.' : '✅ No open P1 tickets.']"
+
+ZAP 5 · STEP 5 — Send Gmail digest to support leadership:
+- Gmail "Send Email" to support_leadership_email (constant):
+  Subject: "Daily Support Report — [total_new] tickets | [avg_frt_min]min avg FRT — [yesterday_str]"
+  Body: full digest + links to Ticket Master Log and open P1/P2 ticket list
+  Apply Gmail label: "Support / Daily Digest"
+
+ZAP 5 · STEP 6 — Alert on open P1 tickets at day start:
+- If open_p1 > 0: For each open P1 ticket:
+  - Load assigned_agent_slack_id and agent_name from master log row
+  - Slack DM to agent_slack_id: "🚨 You have an open P1 ticket requiring attention: *[subject]* ([ticket_id]) | [minutes_since_submission] minutes old | SLA: [sla_response_deadline]. Please update status or reply now."
+  - Slack DM to support_manager_slack_id (constant): "[open_p1] P1 ticket(s) open at day start. Agents have been alerted."
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every Zendesk HTTP PUT (ticket update), check HTTP status; if 401 → "Zendesk API credentials invalid — check email/token config"; if 404 → "Ticket not found in Zendesk — may have been deleted"; if 422 → "Zendesk validation error — check assignee_id and priority values are valid for your Zendesk plan"; log all errors to Ticket Master Log Notes and Slack #support-ops; do NOT stop the Zap — ticket assignment failure should not prevent Slack alerts and Gmail first response from firing
+- After every Intercom API call, check HTTP status; if 401 → "Intercom Bearer token expired — refresh required"; if 404 → "Conversation not found — may have been closed"; if 422 → "Invalid admin_id — verify agent's Intercom Admin ID in Agent Directory"; continue without stopping
+- After every HubSpot API call, check for status: "error"; if 429 (10 req/s rate limit) → wait 200ms and retry once; if contact not found in HubSpot → proceed without enrichment, set hs_contact_id = "" and account_tier = "Free"; never stop the intake pipeline due to a missing HubSpot record
+- After every OpenAI API call in Zap 2, check for a valid response; if timeout or empty → use rule-based classification defaults (skip AI enrichment); never let an OpenAI failure block ticket classification — the keyword engine is the primary classifier and OpenAI is a bonus enrichment layer
+- Agent directory load balancing: if the "Current Load" column in Agent Directory is not decremented when tickets are resolved (requires Zendesk/Intercom webhook on ticket close), it will drift over time and cause inaccurate load calculations. Add a separate Zap (or a daily cleanup step in Zap 5) that resets "Current Load" to the actual open ticket count per agent by querying Zendesk/Intercom active ticket counts daily
+- SLA escalation cooldown: the Escalation Log prevents repeat alerts within 30 minutes. Without this guard, Zap 4 running every 30 minutes would fire duplicate Slack DMs to agents for every breached ticket on every run. Always confirm the cooldown lookup ran before writing any new Escalation Log entry
+- Zendesk assignee_id must be an integer (the numeric Zendesk agent ID), not an email. The Agent Directory "Zendesk Agent ID" field must store numeric IDs. If stored as a string, cast to integer in the Code step before the HTTP PATCH call. Similarly, Intercom admin_id must be a string integer.
+- VIP detection (Zap 1 Step 3) runs on the email domain, company name, and exact email — but is only as good as the VIP List tab. Implement a process to update the VIP List when new enterprise clients sign on. Missing a VIP client in the list means their tickets won't be priority-flagged, which can cause relationship damage.
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the support operations owner's email address
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+AI Chatbot Deflection
+
+Zapier Prompt
+Build an AI chatbot deflection automation called "AI Chatbot Deflection" that intercepts every incoming support message across Intercom, Zendesk, Crisp, and Freshdesk simultaneously, uses a configurable knowledge base stored in Google Sheets to construct dynamic system prompts, sends the conversation to OpenAI GPT-4o with full conversation history and persona instructions, evaluates the AI response confidence score and escalation signals, delivers a personalised AI reply directly within the originating platform, detects when a conversation requires human handoff — based on explicit escalation requests, sentiment collapse, repeated failure, or topic category — and creates a properly categorised ticket in Zendesk or Freshdesk with full conversation context, syncs all interaction data back to Google Sheets for deflection rate tracking, and delivers a daily chatbot performance digest — enabling 24/7 resolution of up to 60% of support volume without agent involvement.
+
+NOTE: This prompt is designed for both Zapier AI and n8n. Each numbered section = one Zap (Zapier) or one workflow (n8n). All JavaScript in Code steps works identically on both platforms. See the n8n implementation section at the bottom for node mapping.
+
+APPS / NODES:
+- Intercom (new conversation trigger, new conversation reply trigger, reply to conversation, add tag to conversation, close conversation, get contact — via Intercom API v2.10 HTTP calls with Bearer token)
+- Zendesk (new ticket trigger OR new comment trigger, update ticket, add comment, create ticket, get ticket — via Zendesk REST API v2 HTTP calls with Basic Auth email/token)
+- OpenAI (HTTP POST to Chat Completions API v1 — model: gpt-4o — for all AI classification, response generation, and confidence scoring)
+- Crisp (new message trigger via Crisp webhook, send message to conversation, set conversation state — via Crisp REST API v1 HTTP calls with Basic Auth using identifier:key)
+- Freshdesk (new ticket trigger, create ticket, add reply to ticket, update ticket — via Freshdesk REST API v2 HTTP calls with API key Basic Auth)
+- Google Sheets (conversation master log, knowledge base articles, escalation rules config, platform config, deflection metrics, daily digest summary, conversation history cache, blocked topic list)
+- Slack (post to #chatbot-ops, post to #support-escalations, DM to on-call agent)
+- Gmail (send daily deflection digest)
+
+BUILD AS FIVE SEPARATE WORKFLOWS. Google Sheets is the orchestration layer, knowledge base source, conversation history cache, and deflection audit log. All four chat platforms (Intercom, Zendesk, Crisp, Freshdesk) feed into the same AI processing pipeline in Workflow 2.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY WORKFLOW:
+---
+Create a Google Sheets workbook named "AI Chatbot Engine" with the following tabs:
+
+1. "Conversation Master Log" — one row per conversation, updated by all workflows
+   Columns: Conversation ID | Source Platform (Intercom/Zendesk/Crisp/Freshdesk) | Platform Conversation ID | Contact Email | Contact Name | First Message | First Message At | Status (Active/Deflected/Escalated/Closed) | Turn Count | Last AI Response | Last User Message | Confidence Score (last) | Escalation Triggered (Y/N) | Escalation Reason | Ticket Created (Y/N) | Ticket Platform | Ticket ID | Deflected (Y/N) | Resolved At | Total Turns | CSAT | Notes
+
+2. "Knowledge Base" — one row per KB article for AI system prompt construction
+   Columns: KB ID | Category | Title | Content | Keywords (comma-separated) | Last Updated | Active (Y/N) | Notes
+   Pre-populate with your product's FAQ content. Example structure:
+   "KB-001 | Billing | How to cancel my subscription | To cancel your subscription, go to Settings > Billing > Cancel Plan... | cancel,subscription,refund | 2026-01-01 | Y"
+   "KB-002 | Technical | Reset password steps | Click 'Forgot Password' on the login page... | password,reset,login,access | 2026-01-01 | Y"
+   "KB-003 | Account | How to update billing details | Navigate to Settings > Payment Methods... | billing,payment,card,update | 2026-01-01 | Y"
+   "KB-004 | Technical | API rate limits | Our API allows 100 requests per minute per key... | api,rate limit,429,quota | 2026-01-01 | Y"
+   "KB-005 | Onboarding | Getting started guide | Welcome to [Product]! Here is how to set up your account... | setup,onboarding,start,configure | 2026-01-01 | Y"
+
+3. "Escalation Rules Config" — configurable rules that trigger human handoff
+   Columns: Rule ID | Trigger Type (keyword/confidence/sentiment/turn_count/topic) | Condition | Threshold | Priority (P1/P2/P3) | Escalation Channel | Notes
+   Pre-populate:
+   "ESC-001 | keyword | message contains any of: human,agent,person,speak to someone,talk to support,real person | | P1 | #support-escalations | Explicit human request"
+   "ESC-002 | confidence | AI confidence score below threshold | 45 | P2 | #support-escalations | Low confidence AI response"
+   "ESC-003 | turn_count | conversation turns exceed threshold | 5 | P3 | #chatbot-ops | Multi-turn unresolved"
+   "ESC-004 | topic | message category matches escalation topics | billing_dispute,legal,security,data_breach,account_hacked | P1 | #support-escalations | Always-escalate topics"
+   "ESC-005 | sentiment | consecutive negative sentiment turns | 2 | P2 | #support-escalations | Frustrated user"
+   "ESC-006 | keyword | message contains any of: refund,chargeback,fraud,lawsuit,lawyer | | P1 | #support-escalations | High-risk topics"
+
+4. "Platform Config" — stores platform-specific API credentials references and settings
+   Columns: Platform | Webhook Configured (Y/N) | API Base URL | Auth Type | Credential Reference | Bot Name | Bot Greeting | Max AI Response Length | Active (Y/N) | Notes
+   Pre-populate:
+   "Intercom | Y | https://api.intercom.io | Bearer | INTERCOM_TOKEN | Aria | Hi! I'm Aria, your AI support assistant. | 800 | Y"
+   "Zendesk | Y | https://[subdomain].zendesk.com/api/v2 | Basic | ZD_EMAIL_TOKEN | Aria | Hi! I'm Aria from [Brand] Support. | 600 | Y"
+   "Crisp | Y | https://api.crisp.chat/v1 | Basic | CRISP_ID_KEY | Aria | Hi! I'm Aria — how can I help you today? | 600 | Y"
+   "Freshdesk | Y | https://[subdomain].freshdesk.com/api/v2 | Basic | FD_API_KEY | Aria | Thank you for contacting support! | 600 | Y"
+
+5. "Conversation History Cache" — stores the last N turns per conversation for context
+   Columns: Conversation ID | Turn # | Role (user/assistant) | Content | Timestamp | Platform | Notes
+   Note: This tab acts as short-term conversation memory. Each workflow reads the last 10 turns for this conversation ID before calling OpenAI, enabling coherent multi-turn conversations.
+
+6. "Deflection Metrics" — one row per day, updated by Workflow 5
+   Columns: Date | Platform | Total Conversations | AI Deflected | Escalated | Avg Turns to Resolve | Avg Confidence Score | Top Query Categories | CSAT Avg | Notes
+
+7. "Daily Digest Summary"
+   Columns: Date | Total Messages | Deflected | Escalated | Deflection Rate % | Avg Confidence | Top Category | Tickets Created | Notes
+
+8. "Blocked Topics" — topics the AI must never attempt to answer (always escalate)
+   Columns: Topic | Keywords | Reason | Notes
+   Pre-populate: "Legal | lawsuit,attorney,lawyer,legal action | Always escalate legal matters"
+   "Security | data breach,hacked,compromised,unauthorized access | Always escalate security"
+   "Financial | chargeback,fraud,disputed charge | Always escalate financial disputes"
+
+===============================================================
+WORKFLOW 1 — MESSAGE INTAKE & NORMALISATION
+Trigger: new message/conversation from any of the four platforms
+===============================================================
+
+PURPOSE: Detect every incoming support message the instant it arrives from Intercom, Zendesk, Crisp, or Freshdesk, normalise all platform-specific payloads into a unified conversation schema, check if this is a new conversation or a continuation, retrieve conversation history from Google Sheets, and write or update the Conversation Master Log — handing off to Workflow 2 for AI processing.
+
+TRIGGER OPTIONS (build four separate versions — all feed identical downstream steps):
+
+  Version A — Intercom:
+  Configure an Intercom webhook in Intercom Developer Hub → Webhooks → Subscribe to: "conversation.user.created" (new conversation) and "conversation.user.replied" (user reply to existing conversation). Receive via Zapier "Catch Hook" or n8n Webhook node.
+  Payload: conversation_id, source.body (user message), source.author.email, source.author.name, created_at, conversation_parts (array of previous messages)
+
+  Version B — Zendesk:
+  Use Zendesk trigger "New Ticket" OR "New Comment in Ticket" via native Zapier Zendesk integration or n8n Zendesk node.
+  Extract: ticket.id, ticket.description (first message) OR comment.body (follow-up), ticket.requester.email, ticket.requester.name, ticket.created_at
+
+  Version C — Crisp:
+  Configure Crisp webhook in Crisp Dashboard → Settings → Integrations → Webhooks. Subscribe to "message:send" events.
+  Payload: session_id (conversation_id), content (message text), from (user/operator), user.email, user.nickname, timestamp
+
+  Version D — Freshdesk:
+  Use Freshdesk webhook trigger (configure in Freshdesk Admin → Automations → Webhook) or native Freshdesk Zapier trigger "New Ticket".
+  Extract: ticket.id, ticket.description_text, ticket.email, ticket.name, ticket.created_at
+
+WORKFLOW 1 · STEP 1 — Detect source and normalise payload (Code — JavaScript):
+const source = intercom_conversation_id ? "Intercom"
+  : zendesk_ticket_id ? "Zendesk"
+  : crisp_session_id ? "Crisp"
+  : "Freshdesk";
+
+const platform_conversation_id = intercom_conversation_id || zendesk_ticket_id || crisp_session_id || freshdesk_ticket_id;
+const user_message = (intercom_body || zendesk_description || crisp_content || freshdesk_description || "").trim();
+const contact_email = (intercom_email || zendesk_email || crisp_email || freshdesk_email || "unknown@unknown.com").toLowerCase().trim();
+const contact_name = (intercom_name || zendesk_name || crisp_nickname || freshdesk_name || "Customer").trim();
+const received_at = new Date().toISOString();
+const conversation_id = source.substring(0,2).toUpperCase() + "-" + platform_conversation_id;
+
+// Check if message is from a bot/agent to avoid self-triggering loops
+const is_operator_message = intercom_author_type === "admin" || zendesk_is_public === false || crisp_from === "operator" || freshdesk_incoming === false;
+return { source, platform_conversation_id, user_message, contact_email, contact_name, received_at, conversation_id, is_operator_message };
+- Zapier Filter / n8n IF: if is_operator_message = true → stop (prevents bot from replying to its own messages — critical loop prevention)
+
+WORKFLOW 1 · STEP 2 — Check for blocked topics before any AI processing:
+- Google Sheets "Get Many Rows" from "Blocked Topics"
+const blocked = JSON.parse(blocked_topics_json);
+const message_lower = user_message.toLowerCase();
+const blocked_match = blocked.find(b => {
+  const kws = (b.fields["Keywords"] || "").toLowerCase().split(",").map(k=>k.trim());
+  return kws.some(kw => message_lower.includes(kw));
+});
+const is_blocked_topic = !!blocked_match;
+const blocked_reason = blocked_match?.fields["Topic"] || "";
+return { is_blocked_topic, blocked_reason };
+// If blocked: jump directly to Workflow 3 (escalation) — do not call OpenAI for blocked topics
+
+WORKFLOW 1 · STEP 3 — Look up existing conversation in Conversation Master Log:
+- Google Sheets "Lookup Row" in "Conversation Master Log" where Conversation ID = conversation_id
+- If found: is_new = false, existing_turn_count = fields["Turn Count"], existing_status = fields["Status"]
+- If not found: is_new = true, existing_turn_count = 0, existing_status = ""
+
+WORKFLOW 1 · STEP 4 — Retrieve conversation history from History Cache:
+- Google Sheets "Get Many Rows" from "Conversation History Cache" where Conversation ID = conversation_id
+- Sort by Turn # ascending, take last 10 rows
+- Build messages array for OpenAI:
+const history_rows = JSON.parse(history_json).sort((a,b)=>parseInt(a.fields["Turn #"])-parseInt(b.fields["Turn #"])).slice(-10);
+const history_messages = history_rows.map(r => ({ role: r.fields["Role"], content: r.fields["Content"] }));
+const turn_count = (existing_turn_count || 0) + 1;
+return { history_messages_json: JSON.stringify(history_messages), turn_count, new_user_turn: turn_count };
+
+WORKFLOW 1 · STEP 5 — Write user message to History Cache and upsert Conversation Master Log:
+- Google Sheets "Create Row" in "Conversation History Cache":
+  Conversation ID = conversation_id, Turn # = turn_count, Role = "user", Content = user_message, Timestamp = received_at, Platform = source
+
+- If is_new = true: Google Sheets "Create Row" in "Conversation Master Log":
+  Conversation ID, Source Platform = source, Platform Conversation ID = platform_conversation_id, Contact Email = contact_email, Contact Name = contact_name, First Message = user_message, First Message At = received_at, Status = "Active", Turn Count = 1, Escalation Triggered = is_blocked_topic ? "Y" : "N", Escalation Reason = blocked_reason
+- If is_new = false: Google Sheets "Update Row" (find by Conversation ID):
+  Last User Message = user_message, Turn Count = turn_count, Last Updated = received_at
+
+- Post to Slack #chatbot-ops: "💬 New message: [source] | [contact_name] ([contact_email]) | Turn [turn_count] | [is_blocked_topic ? '⚠️ Blocked topic: ' + blocked_reason : user_message.substring(0,80) + '...']"
+
+===============================================================
+WORKFLOW 2 — AI CLASSIFICATION, RESPONSE GENERATION & DELIVERY
+Trigger: Google Sheets "Row Updated" in "Conversation Master Log" where Status = "Active" AND last AI response timestamp is empty or old
+OR: triggered directly at end of Workflow 1 (pass conversation_id as parameter)
+===============================================================
+
+PURPOSE: Load the relevant knowledge base articles based on the user's message, construct a persona-driven system prompt with injected KB content, call OpenAI GPT-4o with full conversation history, parse the AI response including confidence score and escalation recommendation, deliver the response directly in the source platform, and update all logs — or trigger Workflow 3 if escalation is signalled.
+
+WORKFLOW 2 · STEP 1 — Load conversation context and knowledge base:
+From trigger or passed parameters: conversation_id, source, platform_conversation_id, user_message, contact_name, contact_email, history_messages_json, turn_count, is_blocked_topic, blocked_reason
+
+- Google Sheets "Get Many Rows" from "Knowledge Base" where Active = "Y"
+- Select the most relevant KB articles for this message (Code — JavaScript):
+const kb_articles = JSON.parse(kb_json);
+const message_lower = user_message.toLowerCase();
+
+// Score each article by keyword overlap
+const scored = kb_articles.map(a => {
+  const keywords = (a.fields["Keywords"] || "").toLowerCase().split(",").map(k=>k.trim());
+  const matches = keywords.filter(kw => kw && message_lower.includes(kw)).length;
+  const title_match = message_lower.includes((a.fields["Title"] || "").toLowerCase().split(" ").join(" ")) ? 2 : 0;
+  return { ...a.fields, score: matches + title_match };
+}).filter(a => a.score > 0).sort((a,b)=>b.score-a.score).slice(0,4);
+
+const kb_context = scored.map(a => `### ${a["Title"]} (${a["Category"]})\n${a["Content"]}`).join("\n\n");
+return { kb_context, matched_categories: scored.map(a=>a["Category"]).join(",") };
+
+WORKFLOW 2 · STEP 2 — Load platform config and build system prompt (Code — JavaScript):
+- Google Sheets "Lookup Row" in "Platform Config" where Platform = source
+const bot_name = platform_bot_name || "Aria";
+const max_length = parseInt(platform_max_response_length || 600);
+
+const system_prompt = `You are ${bot_name}, a helpful AI support assistant for [Your Company Name]. You are warm, concise, and focused on solving customer problems quickly.
+
+PERSONALITY:
+- Professional but conversational — not robotic
+- Empathetic when customers are frustrated
+- Direct and clear — avoid jargon
+- Never make up information you don't have
+
+KNOWLEDGE BASE (use this to answer questions):
+${kb_context || "No specific KB articles matched — use general knowledge about our product."}
+
+RESPONSE RULES:
+1. Keep responses under ${max_length} characters
+2. If you can fully resolve the issue, do so and end with "Is there anything else I can help with?"
+3. If you cannot resolve the issue confidently, say so honestly and offer to connect them with a specialist
+4. NEVER pretend to have account-specific data you don't have (billing amounts, order details, etc.)
+5. If asked about refunds, legal matters, data breaches, or account hacking — say "Let me connect you with a specialist for this" and set escalate_to_human to true
+
+REQUIRED: Always respond with valid JSON only. No markdown fences.
+{
+  "reply": "string — your response to the customer",
+  "confidence": integer 0-100 (how confident you are this fully resolves their issue),
+  "escalate_to_human": boolean (true if this needs human attention),
+  "escalation_reason": "string — why escalation is needed, or empty string",
+  "detected_category": "string — one of: Billing/Technical/Account/Onboarding/Feature Request/General/Security/Legal",
+  "sentiment": "string — Positive/Neutral/Negative/Angry",
+  "is_resolved": boolean (true if the customer's issue appears fully resolved),
+  "follow_up_needed": boolean
+}`;
+
+return { system_prompt, bot_name, max_length };
+
+WORKFLOW 2 · STEP 3 — OpenAI GPT-4o API call (HTTP POST):
+- HTTP POST to OpenAI:
+  https://api.openai.com/v1/chat/completions
+  Authorization: Bearer [OpenAI API key]
+  Content-Type: application/json
+  Body:
+  {
+    "model": "gpt-4o",
+    "messages": [
+      { "role": "system", "content": "[system_prompt]" },
+      ...[history_messages from JSON array — spread all history turns],
+      { "role": "user", "content": "[user_message]" }
+    ],
+    "max_tokens": 600,
+    "temperature": 0.3,
+    "response_format": { "type": "json_object" }
+  }
+  Note: Using "response_format": { "type": "json_object" } with GPT-4o guarantees valid JSON output — no need to strip markdown fences.
+- Extract: choices[0].message.content → parse as JSON
+- Store: ai_reply, confidence_score, escalate_to_human, escalation_reason, detected_category, ai_sentiment, is_resolved
+
+WORKFLOW 2 · STEP 4 — Evaluate escalation triggers against config (Code — JavaScript):
+const confidence = parseInt(confidence_score || 50);
+const turn_ct = parseInt(turn_count || 1);
+const escalation_rules = JSON.parse(escalation_rules_json); // loaded from Escalation Rules Config
+let should_escalate = escalate_to_human || is_blocked_topic;
+let final_escalation_reason = escalation_reason || blocked_reason;
+let escalation_priority = "P3";
+
+// Apply rule-based escalation checks
+escalation_rules.forEach(rule => {
+  if (should_escalate) return; // already escalating
+  const trigger_type = rule.fields["Trigger Type"];
+  const threshold = parseFloat(rule.fields["Threshold"] || 0);
+  const condition = (rule.fields["Condition"] || "").toLowerCase();
+
+  if (trigger_type === "confidence" && confidence < threshold) {
+    should_escalate = true; final_escalation_reason = "Low AI confidence: " + confidence + "%";
+    escalation_priority = rule.fields["Priority"];
+  } else if (trigger_type === "turn_count" && turn_ct > threshold) {
+    should_escalate = true; final_escalation_reason = "Unresolved after " + turn_ct + " turns";
+    escalation_priority = rule.fields["Priority"];
+  } else if (trigger_type === "sentiment" && ai_sentiment === "Angry") {
+    should_escalate = true; final_escalation_reason = "Customer sentiment: Angry";
+    escalation_priority = rule.fields["Priority"];
+  } else if (trigger_type === "keyword") {
+    const keywords = condition.split(",").map(k=>k.trim().replace(/^any of: /,""));
+    if (keywords.some(kw => user_message.toLowerCase().includes(kw))) {
+      should_escalate = true; final_escalation_reason = "Escalation keyword detected";
+      escalation_priority = rule.fields["Priority"] || "P1";
+    }
+  }
+});
+
+return { should_escalate, final_escalation_reason, escalation_priority };
+
+WORKFLOW 2 · STEP 5 — Deliver AI response on the source platform (Zapier Paths / n8n Switch by source):
+
+Path A — source = "Intercom":
+  - HTTP POST to Intercom to reply to conversation:
+    https://api.intercom.io/conversations/[platform_conversation_id]/reply
+    Authorization: Bearer [Intercom token]
+    Content-Type: application/json
+    Body: { "message_type": "comment", "type": "admin", "admin_id": "[intercom_bot_admin_id — store as constant]", "body": "[ai_reply]" }
+  - If is_resolved = true AND should_escalate = false: close conversation:
+    POST https://api.intercom.io/conversations/[platform_conversation_id]/parts
+    Body: { "message_type": "close", "type": "admin", "admin_id": "[intercom_bot_admin_id]" }
+
+Path B — source = "Zendesk":
+  - HTTP POST to Zendesk to add public comment:
+    https://[subdomain].zendesk.com/api/v2/tickets/[platform_conversation_id].json
+    Authorization: Basic [base64 "email/token:api_token"]
+    Body: { "ticket": { "comment": { "body": "[ai_reply]", "public": true, "author_id": "[zendesk_bot_agent_id — constant]" }, "status": "[is_resolved && !should_escalate ? 'solved' : 'open']" } }
+
+Path C — source = "Crisp":
+  - HTTP POST to Crisp to send message:
+    https://api.crisp.chat/v1/website/[crisp_website_id]/conversation/[platform_conversation_id]/message
+    Authorization: Basic [base64 "crisp_identifier:crisp_key"]
+    Content-Type: application/json
+    Body: { "type": "text", "content": "[ai_reply]", "from": "operator", "origin": "chat" }
+  - If is_resolved AND !should_escalate: update conversation state to resolved:
+    PATCH https://api.crisp.chat/v1/website/[crisp_website_id]/conversation/[platform_conversation_id]/state
+    Body: { "state": "resolved" }
+
+Path D — source = "Freshdesk":
+  - HTTP POST to Freshdesk to add reply to ticket:
+    https://[subdomain].freshdesk.com/api/v2/tickets/[platform_conversation_id]/reply
+    Authorization: Basic [base64 "api_key:X"]
+    Content-Type: application/json
+    Body: { "body": "[ai_reply]", "from_email": "[support@yourcompany.com — constant]" }
+  - If is_resolved AND !should_escalate:
+    HTTP PUT to update ticket status:
+    https://[subdomain].freshdesk.com/api/v2/tickets/[platform_conversation_id]
+    Body: { "status": 4 } (4 = Resolved in Freshdesk)
+
+WORKFLOW 2 · STEP 6 — Update all logs and History Cache:
+- Google Sheets "Create Row" in "Conversation History Cache":
+  Conversation ID, Turn # = turn_count + 1, Role = "assistant", Content = ai_reply, Timestamp = today ISO, Platform = source
+- Google Sheets "Update Row" in "Conversation Master Log" (find by Conversation ID):
+  Status = should_escalate ? "Escalated" : is_resolved ? "Deflected" : "Active", Last AI Response = ai_reply, Confidence Score = confidence_score, Escalation Triggered = should_escalate ? "Y" : "N", Escalation Reason = final_escalation_reason, Deflected = (is_resolved && !should_escalate) ? "Y" : "N", Turn Count = turn_count + 1, Last Updated = today ISO
+
+===============================================================
+WORKFLOW 3 — ESCALATION ENGINE & HUMAN HANDOFF
+Trigger: Google Sheets "Row Updated" in "Conversation Master Log" where Escalation Triggered = "Y" AND Status = "Escalated" AND Ticket Created = "N"
+===============================================================
+
+PURPOSE: Handle every escalation case — extract full conversation context, determine escalation priority, route to the correct Slack channel with a complete briefing for the on-call agent, send a warm handoff message to the customer in the originating platform informing them a human is taking over, and trigger Workflow 4 to create a properly tagged ticket.
+
+WORKFLOW 3 · STEP 1 — Load full conversation context:
+From trigger row: conversation_id, source, platform_conversation_id, contact_email, contact_name, first_message, escalation_reason, escalation_priority, turn_count, detected_category, ai_sentiment
+- Google Sheets "Get Many Rows" from "Conversation History Cache" where Conversation ID = conversation_id
+- Build readable conversation transcript:
+const history = JSON.parse(history_json).sort((a,b)=>parseInt(a.fields["Turn #"])-parseInt(b.fields["Turn #"]));
+const transcript = history.map(h => `[${h.fields["Role"].toUpperCase()}]: ${h.fields["Content"]}`).join("\n\n");
+return { transcript };
+
+WORKFLOW 3 · STEP 2 — Determine escalation channel and agent DM target:
+const esc_channels = { "P1": "#support-escalations", "P2": "#support-escalations", "P3": "#chatbot-ops" };
+const slack_channel = esc_channels[escalation_priority] || "#chatbot-ops";
+return { slack_channel };
+
+WORKFLOW 3 · STEP 3 — Send customer handoff message in source platform (Zapier Paths / n8n Switch):
+Deliver a warm, human-sounding handoff message in the originating platform:
+
+const handoff_message = `I've got everything I need to hand this over to a specialist on our team who can help you further${escalation_reason.includes("hacked") || escalation_reason.includes("breach") ? " urgently" : ""}.
+
+Someone from our team will be with you very shortly. In the meantime, please feel free to add any additional context that might help them.
+
+Thank you for your patience, ${contact_name.split(" ")[0]}.`;
+
+- For Intercom: POST /conversations/[platform_conversation_id]/reply with handoff_message, then tag conversation: POST /conversations/[platform_conversation_id]/tags Body: { "id": "[escalation_tag_id — store as constant]" }
+- For Zendesk: POST comment to ticket (public: true) with handoff_message
+- For Crisp: POST text message with handoff_message
+- For Freshdesk: POST reply to ticket with handoff_message
+
+WORKFLOW 3 · STEP 4 — Post Slack escalation alert to correct channel:
+- Slack post to slack_channel:
+  "[escalation_priority === 'P1' ? '🚨 P1 ESCALATION' : escalation_priority === 'P2' ? '🔴 P2 ESCALATION' : '⚠️ P3 ESCALATION']: *[source] conversation*
+  Customer: [contact_name] ([contact_email])
+  Reason: [escalation_reason]
+  Category: [detected_category] | Sentiment: [ai_sentiment]
+  Turns: [turn_count] | Platform: [source]
+  
+  *Conversation summary:*
+  [first_message.substring(0,200)]
+  
+  View in [source]: [platform_conversation_url]
+  Full transcript: [google_sheets_log_url]
+  
+  Handoff message already sent to customer. Please pick up the conversation now."
+- If escalation_priority = "P1": Slack DM to on_call_agent_slack_id (constant): "🚨 P1 escalation — customer [contact_name] needs immediate human support. See #support-escalations."
+
+WORKFLOW 3 · STEP 5 — Update Conversation Master Log:
+- Google Sheets "Update Row": Status = "Escalated", Escalation Triggered = "Y", Escalation Reason = final_escalation_reason, Ticket Created = "Pending"
+
+===============================================================
+WORKFLOW 4 — TICKET CREATION IN ZENDESK OR FRESHDESK
+Trigger: Google Sheets "Row Updated" in "Conversation Master Log" where Ticket Created = "Pending"
+===============================================================
+
+PURPOSE: Create a properly structured, pre-populated support ticket in either Zendesk or Freshdesk — with the full AI conversation transcript as an internal note, correct priority, category tags, and contact details — so the human agent who picks it up has complete context from the AI conversation without needing to ask the customer to repeat themselves.
+
+WORKFLOW 4 · STEP 1 — Determine ticket target platform:
+const ticket_platform = source === "Zendesk" ? "Zendesk" : source === "Freshdesk" ? "Freshdesk" : "Zendesk"; // default to Zendesk for Intercom/Crisp escalations
+return { ticket_platform };
+
+WORKFLOW 4 · STEP 2 — Build ticket content (Code — JavaScript):
+const priority_map_zd = { "P1": "urgent", "P2": "high", "P3": "normal", "P4": "low" };
+const priority_map_fd = { "P1": 1, "P2": 2, "P3": 3, "P4": 4 }; // 1=Urgent, 2=High, 3=Medium, 4=Low in Freshdesk
+const zd_priority = priority_map_zd[escalation_priority] || "normal";
+const fd_priority = priority_map_fd[escalation_priority] || 3;
+
+const ticket_subject = "[AI Escalation] " + (first_message.substring(0, 80) || "Support Request") + " — " + contact_name;
+const internal_note = `=== AI CHATBOT CONVERSATION TRANSCRIPT ===
+Customer: ${contact_name} (${contact_email})
+Source Platform: ${source}
+Original Conversation ID: ${conversation_id}
+Escalation Reason: ${escalation_reason}
+AI Turns Completed: ${turn_count}
+Detected Category: ${detected_category}
+Customer Sentiment: ${ai_sentiment}
+
+FULL TRANSCRIPT:
+${transcript}
+
+=== END OF AI TRANSCRIPT ===
+This ticket was created automatically by the AI Chatbot Deflection system. The customer has been informed a human specialist is taking over.`;
+
+return { ticket_subject, internal_note, zd_priority, fd_priority };
+
+WORKFLOW 4 · STEP 3 — Create ticket on target platform (Zapier Paths / n8n Switch by ticket_platform):
+
+Path A — ticket_platform = "Zendesk":
+  - HTTP POST to create Zendesk ticket:
+    https://[subdomain].zendesk.com/api/v2/tickets.json
+    Authorization: Basic [base64 "email/token:api_token"]
+    Body:
+    {
+      "ticket": {
+        "subject": "[ticket_subject]",
+        "description": "[first_message]",
+        "requester": { "email": "[contact_email]", "name": "[contact_name]" },
+        "priority": "[zd_priority]",
+        "tags": ["ai-escalation", "[detected_category.toLowerCase().replace(' ','-')]", "[source.toLowerCase()]", "chatbot-handoff"],
+        "comment": { "body": "[internal_note]", "public": false },
+        "custom_fields": [{ "id": "[ai_escalation_field_id — configure in Zendesk]", "value": "true" }]
+      }
+    }
+  - Extract from response: id (zd_ticket_id), url (ticket_url)
+  - Update Zendesk ticket with the Conversation ID for traceability
+
+Path B — ticket_platform = "Freshdesk":
+  - HTTP POST to create Freshdesk ticket:
+    https://[subdomain].freshdesk.com/api/v2/tickets
+    Authorization: Basic [base64 "api_key:X"]
+    Content-Type: application/json
+    Body:
+    {
+      "subject": "[ticket_subject]",
+      "description": "[first_message]",
+      "email": "[contact_email]",
+      "name": "[contact_name]",
+      "priority": [fd_priority],
+      "status": 2,
+      "tags": ["ai-escalation", "[detected_category]", "[source]", "chatbot-handoff"],
+      "custom_fields": { "ai_conversation_id": "[conversation_id]", "escalation_reason": "[escalation_reason]" }
+    }
+  - Then HTTP POST to add internal note with full transcript:
+    https://[subdomain].freshdesk.com/api/v2/tickets/[ticket_id]/notes
+    Body: { "body": "[internal_note]", "private": true }
+  - Extract: id (fd_ticket_id), url
+
+WORKFLOW 4 · STEP 4 — Link original conversation to ticket in source platform:
+For Intercom: add internal note to the Intercom conversation with the ticket URL
+  - POST /conversations/[ic_conversation_id]/reply Body: { message_type:"note", type:"admin", admin_id: [bot_admin_id], body: "Ticket created: [ticket_url]" }
+For Crisp: add note via POST to conversation
+For Zendesk → Freshdesk escalation: add comment to Zendesk ticket with Freshdesk ticket link
+
+WORKFLOW 4 · STEP 5 — Update Conversation Master Log with ticket details:
+- Google Sheets "Update Row" (find by Conversation ID):
+  Ticket Created = "Y", Ticket Platform = ticket_platform, Ticket ID = new_ticket_id, Status = "Escalated"
+- Post to Slack #chatbot-ops: "🎫 Ticket created: [ticket_platform] #[new_ticket_id] | [contact_name] | Category: [detected_category] | Priority: [escalation_priority] | Reason: [escalation_reason]"
+
+===============================================================
+WORKFLOW 5 — DAILY DEFLECTION PERFORMANCE DIGEST
+Trigger: Schedule — every weekday at 8:00 AM
+===============================================================
+
+PURPOSE: Aggregate all chatbot conversation activity from the previous day across all four platforms, calculate deflection rate, average confidence score, top query categories, escalation patterns, and per-platform performance — update the Deflection Metrics sheet — and post a structured daily performance digest to the operations team.
+
+WORKFLOW 5 · STEP 1 — Load yesterday's conversation data:
+- Google Sheets "Get Many Rows" from "Conversation Master Log" where First Message At >= yesterday 00:00
+- Google Sheets "Get Many Rows" from "Conversation Master Log" where Status = "Escalated" AND Ticket Created = "N" (still pending)
+
+WORKFLOW 5 · STEP 2 — Calculate deflection metrics (Code — JavaScript):
+const conversations = JSON.parse(conversations_json);
+const today = new Date();
+const yesterday_str = new Date(today-86400000).toLocaleDateString("en-US",{weekday:"long",month:"long",day:"numeric"});
+
+const total = conversations.length;
+const deflected = conversations.filter(c=>c.fields["Deflected"]==="Y").length;
+const escalated = conversations.filter(c=>c.fields["Escalation Triggered"]==="Y").length;
+const deflection_rate = total > 0 ? Math.round((deflected/total)*100) : 0;
+
+// By platform
+const by_platform = {};
+conversations.forEach(c=>{
+  const p=c.fields["Source Platform"]||"Unknown";
+  if(!by_platform[p]) by_platform[p]={total:0,deflected:0,escalated:0};
+  by_platform[p].total++;
+  if(c.fields["Deflected"]==="Y") by_platform[p].deflected++;
+  if(c.fields["Escalation Triggered"]==="Y") by_platform[p].escalated++;
+});
+
+// Avg confidence
+const with_confidence=conversations.filter(c=>c.fields["Confidence Score"]);
+const avg_confidence = with_confidence.length>0
+  ? Math.round(with_confidence.reduce((s,c)=>s+parseInt(c.fields["Confidence Score"]||0),0)/with_confidence.length)
+  : 0;
+
+// Top categories
+const by_category={};
+conversations.forEach(c=>{const cat=c.fields["Notes"]||"General";by_category[cat]=(by_category[cat]||0)+1;});
+const top_cat=Object.entries(by_category).sort((a,b)=>b[1]-a[1])[0];
+
+// Avg turns
+const with_turns=conversations.filter(c=>c.fields["Turn Count"]);
+const avg_turns=with_turns.length>0
+  ? (with_turns.reduce((s,c)=>s+parseInt(c.fields["Turn Count"]||0),0)/with_turns.length).toFixed(1)
+  : 0;
+
+const platform_breakdown = Object.entries(by_platform)
+  .map(([p,d])=>`${p}: ${d.deflected}/${d.total} deflected`)
+  .join(" | ");
+
+return { yesterday_str, total, deflected, escalated, deflection_rate, avg_confidence, avg_turns, top_category: top_cat?.[0]||"N/A", platform_breakdown };
+
+WORKFLOW 5 · STEP 3 — Update Deflection Metrics and Daily Digest Summary Google Sheets:
+- Google Sheets "Create Row" in "Deflection Metrics": Date = yesterday, all platform-level metrics
+- Google Sheets "Create Row" in "Daily Digest Summary": Date = yesterday, all aggregate metrics
+
+WORKFLOW 5 · STEP 4 — Post daily digest to Slack #chatbot-ops:
+- Slack post:
+  "*AI Chatbot Performance — [yesterday_str]*
+  ─────────────────────────────
+  Total conversations: [total]
+  ✅ Deflected (AI resolved): [deflected] ([deflection_rate]%)
+  🔄 Escalated to human: [escalated]
+  ─────────────────────────────
+  Avg AI confidence: [avg_confidence]%
+  Avg turns to resolve: [avg_turns]
+  Top query category: [top_category]
+  ─────────────────────────────
+  *By platform:* [platform_breakdown]
+  [deflection_rate >= 60 ? '🏆 Target achieved: 60% deflection rate met!' : deflection_rate >= 45 ? '📈 On track toward 60% deflection target' : '⚠️ Below target — review KB coverage']"
+
+WORKFLOW 5 · STEP 5 — Send Gmail digest to support leadership:
+- Gmail "Send Email" to support_leadership_email (constant):
+  Subject: "AI Chatbot Report — [deflection_rate]% deflection — [yesterday_str]"
+  Body: full digest with platform breakdown, KB coverage gaps (based on low-confidence categories), and escalation patterns
+
+WORKFLOW 5 · STEP 6 — Identify knowledge base gaps from low-confidence deflections:
+- Conversations where Confidence Score < 50 AND Deflected = "Y" indicate KB coverage gaps
+const low_confidence_deflections = conversations.filter(c => parseInt(c.fields["Confidence Score"]||100) < 50 && c.fields["Deflected"]==="Y");
+- If any: post to Slack #chatbot-ops: "📚 KB coverage gap detected: [low_confidence_deflections.length] conversation(s) resolved with low AI confidence. Consider adding KB articles for these queries: [list first messages of low-confidence conversations]"
+
+===============================================================
+n8n-SPECIFIC IMPLEMENTATION NOTES:
+===============================================================
+
+TRIGGERS:
+  — Intercom webhook → n8n Webhook node (POST; respond 200 immediately using "Respond to Webhook" node before processing — Intercom requires fast acknowledgement)
+  — Zendesk webhook → n8n Webhook node (configure Zendesk trigger under Admin → Settings → Extensions → HTTP Targets)
+  — Crisp webhook → n8n Webhook node (configure in Crisp Dashboard → Settings → Integrations → Webhooks, subscribe to "message:send" event)
+  — Freshdesk webhook → n8n Webhook node (configure via Freshdesk Admin → Automations → New Automation → Trigger: Ticket Created → Action: Trigger Webhook)
+  — Schedule (Workflow 5, 8:00 AM weekdays) → n8n Cron node: "0 8 * * 1-5"
+
+CRITICAL — Intercom webhook loop prevention in n8n:
+  Intercom fires webhooks for ALL messages including your bot's own replies. In n8n, add an IF node immediately after the Webhook node that checks: {{ $json.body.data.item.author.type }} !== "admin" OR check for a specific bot admin ID. If the message is from an admin (your bot), route to a "No-op" node and stop. Without this, the bot will reply to its own messages infinitely.
+
+HTTP REQUESTS (Intercom, Zendesk, Crisp, Freshdesk, OpenAI):
+  — All platforms: n8n HTTP Request node
+  — OpenAI: n8n HTTP Request node OR n8n OpenAI node (built-in) → Chat: Message
+    Use the n8n OpenAI node's "Message a Model" operation for cleaner configuration
+  — Intercom: Authorization header: Bearer [token]
+  — Zendesk: Authorization: Basic [base64("email/token:token")] — note "email/token" with literal "/token" before the colon
+  — Crisp: Authorization: Basic [base64("identifier:key")]
+  — Freshdesk: Authorization: Basic [base64("api_key:X")] — literal "X" as password
+
+CODE STEPS: All JavaScript → n8n Code node (JavaScript mode)
+  Access input: const data = $input.first().json;
+  For looping patterns: const items = $input.all(); items.map(i => i.json);
+  Return: return [{ json: result_object }];
+
+GOOGLE SHEETS: n8n Google Sheets node (Get Many Rows, Append Row, Update Row, Lookup)
+SLACK: n8n Slack node → Post Message, Send DM
+GMAIL: n8n Gmail node → Send Email
+
+CONDITIONAL ROUTING:
+  — Zapier Paths → n8n Switch node (route by source platform, escalation decision, ticket platform)
+  — Zapier Filters → n8n IF node
+
+LOOP PREVENTION (critical for all platforms):
+  All four chat platforms can fire webhooks for every message including bot replies. Always check:
+  - Intercom: data.item.author.type !== "admin" (bot replies are type "admin")
+  - Zendesk: ticket.via.channel !== "api" or check comment.author_id !== bot_agent_id
+  - Crisp: message.from !== "operator" (bot sends as operator)
+  - Freshdesk: ticket.created_by_email !== "your_bot_email@yourcompany.com"
+  Add this check as the VERY FIRST node after each webhook trigger.
+
+CONVERSATION HISTORY as n8n static data:
+  n8n supports storing conversation history in workflow static data instead of Google Sheets for faster access:
+  const historyKey = "conv_" + conversation_id;
+  const existingHistory = $workflow.staticData[historyKey] || [];
+  existingHistory.push({ role: "user", content: user_message });
+  if (existingHistory.length > 20) existingHistory.shift(); // keep last 20 turns
+  $workflow.staticData[historyKey] = existingHistory;
+  This eliminates Google Sheets reads/writes for history — use for high-volume deployments.
+
+RESPONDING TO WEBHOOKS BEFORE PROCESSING (n8n):
+  All four platforms expect a 200 OK response within 3-5 seconds of the webhook firing. If your n8n workflow takes longer (especially with OpenAI calls), use n8n's "Respond to Webhook" node immediately after the trigger to send 200, then continue processing. Without this, webhooks will time out and retry — causing duplicate processing.
+
+ERROR HANDLING IN n8n:
+  — Enable "Continue on Error" on non-critical nodes (Slack, Gmail notifications)
+  — Create a dedicated Error Trigger workflow: catches any workflow failure → logs to Conversation Master Log Notes → posts to Slack #chatbot-ops → sends the customer a fallback message: "I'm having trouble right now — a human agent will be with you shortly." and triggers Workflow 3 escalation
+
+===============================================================
+GLOBAL ERROR HANDLING (all five workflows):
+===============================================================
+- LOOP PREVENTION IS THE MOST CRITICAL SAFEGUARD: every platform fires webhooks for bot replies. Without the is_operator_message check in Workflow 1 Step 1 (Zapier) or the platform-specific author type check (n8n), the bot will enter an infinite reply loop. This check must be the very first logic step after normalising the payload — before any Google Sheets writes or OpenAI calls
+- After every OpenAI API call, check for a valid choices[0].message.content in the response; if empty or API error → use a safe fallback reply: "I'm having difficulty retrieving the information right now. Let me connect you with a member of our team." and trigger Workflow 3 escalation immediately; do NOT let an OpenAI failure leave the customer with no response
+- After every platform API reply delivery (Intercom/Zendesk/Crisp/Freshdesk), check HTTP status; if 401 → Slack alert to #chatbot-ops: "[platform] API token expired — bot offline for this platform. Immediate attention required."; if 404 (conversation not found) → log and skip (conversation may have been deleted); if 429 (rate limit) → Zapier Delay / n8n Wait 2 seconds and retry once
+- OpenAI JSON response parsing: even with response_format: json_object, occasionally the JSON may be invalid. Wrap JSON.parse() in try-catch; if parse fails → use fallback escalation response immediately
+- Conversation History Cache grows unboundedly: implement a cleanup step in Workflow 5 that deletes History Cache rows older than 7 days (or when conversation status = "Closed/Deflected"). Unconstrained cache growth will cause Google Sheets to slow significantly after thousands of conversations
+- Knowledge base freshness: the KB articles in the Google Sheets "Knowledge Base" tab are injected into the OpenAI system prompt on every call. Stale KB content directly degrades AI response quality. Implement a process to review and update KB articles weekly. Mark inactive articles with Active = "N" to exclude from prompt construction
+- Freshdesk's webhook fires for all ticket updates, not just new tickets. Add a condition check in Workflow 1 for Freshdesk: only process if ticket.status === 2 (Open) AND ticket.via === "email" or "portal" — skip updates, agent notes, and system-generated tickets
+- All five workflows must have error notification emails enabled (Zapier built-in) or n8n Error Trigger workflow active, directed to the support ops owner's email address
+- For high-volume deployments (>100 conversations/day): the Google Sheets History Cache approach may hit API rate limits. Consider migrating the History Cache to n8n static data (n8n) or using a Redis/external store (Zapier Tables or Airtable) for the conversation history while keeping Google Sheets as the analytics log only
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+CSAT & Feedback Collection
+
+Zapier Prompt
+Build a CSAT and feedback collection automation called "CSAT & Feedback Collection" that fires the moment a support ticket is resolved in Zendesk, checks a configurable suppression list to prevent survey fatigue, sends a personalised CSAT survey via Typeform for detailed multi-question feedback and a parallel NPS survey via Delighted for quick rating capture, logs every survey send event with full ticket context, captures incoming responses from both platforms in real time, calculates CSAT scores, NPS bucket classification, sentiment classification, and agent-level attribution, writes all results to a structured Google Sheets response warehouse that powers a live CX dashboard, fires tiered Slack alerts for any detractor or low-CSAT response so teams can respond immediately, triggers an automated recovery workflow for unhappy customers including a personalised follow-up and Zendesk ticket re-open, and delivers a daily and weekly CX performance digest — giving leadership a real-time pulse on customer experience without any manual reporting.
+
+NOTE: This prompt is designed for both Zapier AI and n8n. Each numbered section = one Zap (Zapier) or one workflow (n8n). All JavaScript in Code steps works identically on both platforms. See the n8n implementation section at the bottom for node mapping.
+
+APPS / NODES:
+- Typeform (new entry trigger — fires when a customer submits the CSAT form; also HTTP POST to Typeform Create Response API if pre-filling fields; HTTP GET to Typeform API v1 to retrieve form responses)
+- Delighted (send survey — via Delighted People API HTTP POST; new survey response trigger — via Delighted webhook)
+- Zendesk (ticket solved trigger — fires when a Zendesk ticket status changes to "Solved"; update ticket, add internal comment — via Zendesk REST API v2 HTTP calls with Basic Auth)
+- Google Sheets (feedback master log, survey send log, agent performance tracker, NPS trend tracker, suppression list, recovery actions log, daily digest summary, CSAT config)
+- Slack (post to #cx-ops, post to #csat-alerts, DM to agent, DM to support manager)
+- Gmail (send recovery follow-up email to unhappy customers; send weekly CX digest)
+- Delighted API (HTTP calls for sending surveys and retrieving responses — Delighted People API v1)
+
+BUILD AS FIVE SEPARATE WORKFLOWS. Google Sheets is the orchestration layer, suppression store, response warehouse, and CX dashboard data source. Zendesk is the resolution trigger. Typeform handles detailed CSAT surveys. Delighted handles NPS.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY WORKFLOW:
+---
+Create a Google Sheets workbook named "CSAT & Feedback Engine" with the following tabs:
+
+1. "Feedback Master Log" — one row per survey response, the CX data warehouse
+   Columns: Response ID | Survey Type (CSAT/NPS) | Platform (Typeform/Delighted) | Ticket ID | Ticket Subject | Contact Email | Contact Name | Company | Account Tier | Agent ID | Agent Name | Agent Email | Resolved At | Survey Sent At | Response Received At | Time To Respond (hours) | CSAT Score (1-5) | CSAT Label (Terrible/Bad/Neutral/Good/Excellent) | NPS Score (0-10) | NPS Category (Promoter/Passive/Detractor) | Sentiment (Positive/Neutral/Negative) | Verbatim Feedback | Category Tags (comma-separated) | Recovery Triggered (Y/N) | Recovery Action | Zendesk Updated (Y/N) | Notes
+
+2. "Survey Send Log" — one row per survey send event (pre-response)
+   Columns: Send ID | Survey Type | Platform | Ticket ID | Contact Email | Contact Name | Agent ID | Agent Name | Resolved At | Sent At | Suppressed (Y/N) | Suppression Reason | Response Received (Y/N) | Response ID | Notes
+
+3. "Suppression List" — prevents survey fatigue
+   Columns: Contact Email | Suppression Type (Recent Survey/Opt Out/Internal/Churned) | Added At | Expires At | Reason | Notes
+   Note: A contact surveyed in the last 30 days should be suppressed to prevent fatigue. Expires At = Added At + 30 days.
+
+4. "Agent Performance Tracker" — one row per agent per time period
+   Columns: Agent ID | Agent Name | Agent Email | Period (daily/weekly/monthly) | Period Label | Tickets Resolved | Surveys Sent | Responses Received | Response Rate % | Avg CSAT Score | CSAT Excellent Count | CSAT Good Count | CSAT Neutral Count | CSAT Bad Count | CSAT Terrible Count | NPS Promoters | NPS Passives | NPS Detractors | Avg NPS Score | Notes
+
+5. "NPS Trend Tracker" — one row per day for NPS dashboard charting
+   Columns: Date | Total Responses | Promoters | Passives | Detractors | NPS Score | 7-Day Rolling NPS | 30-Day Rolling NPS | Notes
+
+6. "Recovery Actions Log" — tracks every recovery workflow triggered
+   Columns: Recovery ID | Response ID | Ticket ID | Contact Email | Contact Name | Agent Email | Recovery Trigger (Low CSAT/NPS Detractor) | Score | Verbatim | Recovery Email Sent (Y/N) | Recovery Sent At | Zendesk Reopened (Y/N) | Zendesk Note Added (Y/N) | Manager Notified (Y/N) | Resolved (Y/N) | Notes
+
+7. "CSAT Config" — configurable settings for survey behaviour
+   Columns: Config Key | Config Value | Notes
+   Pre-populate:
+   "csat_typeform_form_id | [your Typeform form ID] | The CSAT form ID in Typeform"
+   "csat_delay_minutes | 30 | Minutes after resolution before sending CSAT"
+   "nps_delay_minutes | 60 | Minutes after resolution before sending NPS"
+   "suppression_days | 30 | Days between surveys per contact"
+   "csat_low_threshold | 3 | CSAT score at or below this triggers recovery"
+   "nps_detractor_threshold | 6 | NPS score at or below this is a Detractor"
+   "nps_promoter_threshold | 9 | NPS score at or above this is a Promoter"
+   "recovery_auto_send | Y | Auto-send recovery email for low scores"
+   "zendesk_reopen_on_low_csat | Y | Reopen Zendesk ticket when CSAT <= 2"
+   "survey_from_name | [Your Brand] Support | Name shown on survey emails"
+
+8. "Daily Digest Summary"
+   Columns: Date | Total Responses | Avg CSAT | Avg NPS | Response Rate % | Detractors | Low CSAT | Recoveries Triggered | Notes
+
+===============================================================
+WORKFLOW 1 — SURVEY TRIGGER ON TICKET RESOLUTION
+Trigger: Zendesk "Ticket Solved" trigger — fires when a ticket status changes to "Solved"
+===============================================================
+
+PURPOSE: Detect every Zendesk ticket resolution, extract full ticket and agent context, check the suppression list to prevent survey fatigue, apply the configured send delay, log the survey send event, dispatch a personalised CSAT survey via Typeform and a parallel NPS survey via Delighted — and never double-send to the same customer within the suppression window.
+
+TRIGGER SETUP — Zendesk webhook configuration:
+  In Zendesk Admin → Objects & Rules → Business Rules → Triggers, create a trigger:
+  Condition: Ticket Status = Solved
+  Action: Notify by Webhook → POST to Zapier Catch Hook URL or n8n Webhook URL
+  Payload: { "ticket_id": "{{ticket.id}}", "ticket_subject": "{{ticket.title}}", "requester_email": "{{ticket.requester.email}}", "requester_name": "{{ticket.requester.name}}", "assignee_email": "{{ticket.assignee.email}}", "assignee_name": "{{ticket.assignee.name}}", "group_name": "{{ticket.group.name}}", "solved_at": "{{ticket.updated_at}}", "ticket_tags": "{{ticket.tags}}" }
+
+WORKFLOW 1 · STEP 1 — Extract and validate ticket data:
+- Extract from Zendesk webhook payload:
+  ticket_id, ticket_subject, requester_email, requester_name, assignee_email, assignee_name, solved_at, ticket_tags
+- Basic validation (Code — JavaScript):
+const email_valid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(requester_email || "");
+const is_internal = (requester_email || "").toLowerCase().includes("@yourcompany.com"); // replace with your domain
+const send_id = "SND-" + Date.now().toString().slice(-10);
+const received_at = new Date().toISOString();
+return { email_valid, is_internal, send_id, received_at };
+- Zapier Filter / n8n IF: if !email_valid OR is_internal → stop (don't survey internal tickets or invalid emails)
+
+WORKFLOW 1 · STEP 2 — Load CSAT config values:
+- Google Sheets "Get Many Rows" from "CSAT Config"
+const config_rows = JSON.parse(config_json);
+const cfg = {};
+config_rows.forEach(r => { cfg[r.fields["Config Key"]] = r.fields["Config Value"]; });
+const suppression_days = parseInt(cfg["suppression_days"] || 30);
+const csat_delay_minutes = parseInt(cfg["csat_delay_minutes"] || 30);
+const nps_delay_minutes = parseInt(cfg["nps_delay_minutes"] || 60);
+const typeform_form_id = cfg["csat_typeform_form_id"] || "";
+return { suppression_days, csat_delay_minutes, nps_delay_minutes, typeform_form_id, cfg_json: JSON.stringify(cfg) };
+
+WORKFLOW 1 · STEP 3 — Suppression check (Google Sheets "Suppression List"):
+- Google Sheets "Lookup Row" in "Suppression List" where Contact Email = requester_email
+- Code to evaluate suppression:
+const today = new Date();
+const suppression_row = JSON.parse(suppression_row_json);
+if (!suppression_row) return { is_suppressed: false, suppression_reason: "" };
+const expires = new Date(suppression_row.fields["Expires At"]);
+const suppression_type = suppression_row.fields["Suppression Type"];
+// Opt Out and Churned never expire — check separately
+if (["Opt Out","Internal","Churned"].includes(suppression_type)) {
+  return { is_suppressed: true, suppression_reason: suppression_type };
+}
+// Recent Survey: check if still within suppression window
+if (expires > today) {
+  return { is_suppressed: true, suppression_reason: "Recent Survey — suppressed until " + expires.toLocaleDateString() };
+}
+return { is_suppressed: false, suppression_reason: "" };
+
+- Zapier Filter / n8n IF: if is_suppressed → Google Sheets "Create Row" in "Survey Send Log": Suppressed = "Y", Suppression Reason = suppression_reason → stop (log suppression but don't send)
+
+WORKFLOW 1 · STEP 4 — Apply send delay and get agent context:
+- Zapier "Delay" step (if csat_delay_minutes > 0): delay by [csat_delay_minutes] minutes before sending
+  Note: For n8n, use n8n Wait node with a fixed interval. For Zapier, use the "Delay For" step.
+  This ensures the customer has time to process the resolution before receiving the survey.
+
+- Zendesk HTTP GET to enrich ticket with additional context:
+  https://[subdomain].zendesk.com/api/v2/tickets/[ticket_id].json?include=users
+  Authorization: Basic [base64 "email/token:api_token"]
+  Extract: ticket.assignee_id (zendesk_agent_id), ticket.group_id, ticket.tags (array), ticket.organization_id
+  Also retrieve: ticket.custom_fields for account tier if stored as a custom field
+
+WORKFLOW 1 · STEP 5 — Send CSAT survey via Typeform:
+- Typeform does not have a native "send survey" API — Typeform collects responses via its embeddable form URL. To send a personalised survey via email:
+  Approach A (Recommended): Send the Typeform form URL via Gmail with pre-filled hidden fields:
+    Build a personalised survey URL with hidden field parameters:
+    https://[your-typeform-username].typeform.com/to/[typeform_form_id]#ticket_id=[ticket_id]&email=[requester_email]&agent=[assignee_name]&ticket_subject=[url_encoded_subject]
+    These map to Hidden Fields in Typeform (configure in Typeform form settings → Hidden Fields: ticket_id, email, agent, ticket_subject)
+    Send this URL via Gmail:
+    Gmail "Send Email":
+    To: requester_email
+    Subject: "How did we do? — Your recent support experience"
+    Body: "Hi [requester_name], Thank you for contacting [Brand] Support. We'd love to hear how [assignee_name] did — it only takes 30 seconds: [survey_url]"
+  Approach B: Use Typeform Responses API — POST a pre-filled response skeleton (less common — only if using headless Typeform)
+
+- Store: csat_survey_url, csat_email_sent = true
+
+WORKFLOW 1 · STEP 6 — Send NPS survey via Delighted:
+- Delighted HTTP POST to send NPS survey:
+  https://api.delighted.com/v1/people.json
+  Authorization: Basic [base64 "delighted_api_key:"]
+  Content-Type: application/json
+  Body:
+  {
+    "email": "[requester_email]",
+    "name": "[requester_name]",
+    "delay": [nps_delay_minutes * 60],
+    "send": true,
+    "properties": {
+      "ticket_id": "[ticket_id]",
+      "ticket_subject": "[ticket_subject]",
+      "agent_name": "[assignee_name]",
+      "agent_email": "[assignee_email]",
+      "account_tier": "[account_tier]",
+      "resolved_at": "[solved_at]"
+    }
+  }
+  Note: The "delay" field in Delighted is in seconds. nps_delay_minutes * 60 converts to seconds.
+  The "send": true flag immediately queues the survey for delivery at the configured delay.
+  Delighted automatically deduplicates — it will not send a second survey to the same email if one was sent recently (configurable in Delighted settings).
+- Extract from response: id (delighted_person_id), created (send_timestamp)
+
+WORKFLOW 1 · STEP 7 — Log send events and update suppression list:
+- Google Sheets "Create Row" in "Survey Send Log" (two rows — one per survey type):
+  Row 1: Send ID = send_id + "-CSAT", Survey Type = "CSAT", Platform = "Typeform", Ticket ID = ticket_id, Contact Email = requester_email, Contact Name = requester_name, Agent ID = zendesk_agent_id, Agent Name = assignee_name, Resolved At = solved_at, Sent At = today ISO, Suppressed = "N", Response Received = "N"
+  Row 2: Send ID = send_id + "-NPS", Survey Type = "NPS", Platform = "Delighted", same fields
+
+- Update or create suppression list entry:
+  If existing suppression row found: Google Sheets "Update Row": Expires At = today + suppression_days days (ISO)
+  If no existing row: Google Sheets "Create Row" in "Suppression List": Contact Email = requester_email, Suppression Type = "Recent Survey", Added At = today ISO, Expires At = today + suppression_days (ISO), Reason = "Survey sent for ticket [ticket_id]"
+
+- Post to Slack #cx-ops: "📧 Surveys sent: Ticket [ticket_id] | [requester_name] ([requester_email]) | Agent: [assignee_name] | CSAT (Typeform) + NPS (Delighted) queued"
+
+===============================================================
+WORKFLOW 2 — RESPONSE CAPTURE FROM TYPEFORM AND DELIGHTED
+Trigger: Typeform "New Entry" trigger OR Delighted webhook "New Survey Response"
+===============================================================
+
+PURPOSE: Capture every incoming survey response the moment it arrives from Typeform or Delighted, extract all response fields, match the response back to the original ticket and agent via hidden fields or email lookup, and write the raw response to the Feedback Master Log — triggering Workflow 3 for scoring and classification.
+
+TRIGGER OPTIONS (build two separate versions):
+  Version A — Typeform:
+    Use native Zapier "Typeform — New Entry" trigger OR configure Typeform webhook:
+    In Typeform form → Connect → Webhooks → Add endpoint (Zapier Catch Hook URL or n8n Webhook URL)
+    Payload: form_id, token (response ID), submitted_at, hidden fields (ticket_id, email, agent, ticket_subject), all form field answers (CSAT question score, open feedback text, issue category selection)
+    Typeform field mapping — configure your Typeform form with these fields:
+    - Rating question (1-5): "How satisfied were you with the support you received?" → maps to csat_score
+    - Long text: "Is there anything else you'd like to share?" → maps to verbatim_feedback
+    - Multiple choice: "What was your main issue about?" → maps to issue_category
+    - Hidden fields: ticket_id, email, agent_name, ticket_subject (pre-filled via URL)
+
+  Version B — Delighted:
+    Configure Delighted webhook: In Delighted Dashboard → Settings → Integrations → Webhooks → Add endpoint
+    Subscribe to: "survey_response.created" events
+    Payload: person.email, person.name, score (0-10), comment (open text), properties (all custom fields: ticket_id, agent_name, etc.), created_at
+
+WORKFLOW 2 · STEP 1 — Detect source platform and normalise response:
+const is_typeform = typeform_token ? true : false;
+const is_delighted = delighted_score !== undefined;
+const platform = is_typeform ? "Typeform" : "Delighted";
+const survey_type = is_typeform ? "CSAT" : "NPS";
+const response_id = "RSP-" + (typeform_token || delighted_response_id || Date.now().toString().slice(-10));
+
+// Extract platform-specific fields
+const contact_email = (typeform_hidden_email || delighted_person_email || "").toLowerCase().trim();
+const contact_name = typeform_hidden_agent || delighted_person_name || "";
+const ticket_id = typeform_hidden_ticket_id || delighted_property_ticket_id || "";
+const agent_name = typeform_hidden_agent_name || delighted_property_agent_name || "";
+const agent_email = typeform_hidden_agent_email || delighted_property_agent_email || "";
+const raw_score = is_typeform ? parseInt(typeform_csat_answer || 0) : parseInt(delighted_score || 0);
+const verbatim = (typeform_feedback_answer || delighted_comment || "").trim();
+const issue_category = typeform_category_answer || "";
+const received_at = typeform_submitted_at || delighted_created_at || new Date().toISOString();
+
+return { platform, survey_type, response_id, contact_email, contact_name, ticket_id, agent_name, agent_email, raw_score, verbatim, issue_category, received_at };
+
+WORKFLOW 2 · STEP 2 — Look up ticket context and agent details from Survey Send Log:
+- Google Sheets "Lookup Row" in "Survey Send Log" where Ticket ID = ticket_id AND Survey Type = survey_type
+- If found: load agent_id, resolved_at, ticket_subject, account_tier from the send log row
+- Calculate time_to_respond: hours between Sent At and received_at
+const sent_at = new Date(send_log_sent_at || received_at);
+const response_time = new Date(received_at);
+const time_to_respond_hours = Math.round((response_time - sent_at) / 3600000 * 10) / 10;
+return { time_to_respond_hours };
+
+WORKFLOW 2 · STEP 3 — Write raw response to Feedback Master Log (initial record):
+- Google Sheets "Create Row" in "Feedback Master Log":
+  Response ID = response_id, Survey Type = survey_type, Platform = platform, Ticket ID = ticket_id, Ticket Subject = ticket_subject, Contact Email = contact_email, Contact Name = contact_name, Agent Name = agent_name, Agent Email = agent_email, Resolved At = resolved_at, Survey Sent At = send_log_sent_at, Response Received At = received_at, Time To Respond = time_to_respond_hours, CSAT Score = survey_type === "CSAT" ? raw_score : "", NPS Score = survey_type === "NPS" ? raw_score : "", Verbatim Feedback = verbatim, Category Tags = issue_category, Recovery Triggered = "N", Zendesk Updated = "N"
+
+- Update "Survey Send Log" row: Response Received = "Y", Response ID = response_id
+
+- Post to Slack #cx-ops: "📋 Response received: [survey_type] | [contact_name] | Score: [raw_score] | Ticket: [ticket_id] | Agent: [agent_name] | Classifying now..."
+
+===============================================================
+WORKFLOW 3 — SCORE CLASSIFICATION & AGENT ATTRIBUTION
+Trigger: Google Sheets "New Row" in "Feedback Master Log" where CSAT Score or NPS Score is newly populated
+===============================================================
+
+PURPOSE: Apply the full scoring and classification logic — CSAT label assignment, NPS bucket classification, sentiment analysis from verbatim text, category tag extraction — update the Feedback Master Log with enriched classifications, update the Agent Performance Tracker with the new response, update the NPS Trend Tracker, and write the CSAT score back to the Zendesk ticket as an internal note.
+
+WORKFLOW 3 · STEP 1 — Load response data and config:
+From trigger row: response_id, survey_type, raw_score (csat_score or nps_score), verbatim, contact_email, contact_name, ticket_id, agent_name, agent_email, agent_id, platform, received_at
+- Load CSAT Config: csat_low_threshold, nps_detractor_threshold, nps_promoter_threshold
+
+WORKFLOW 3 · STEP 2 — Apply classification logic (Code — JavaScript):
+const score = parseInt(raw_score || 0);
+const is_csat = survey_type === "CSAT";
+const is_nps = survey_type === "NPS";
+
+// CSAT classification (1-5 scale)
+let csat_label = "";
+let csat_sentiment = "";
+if (is_csat) {
+  const csat_labels = { 1:"Terrible", 2:"Bad", 3:"Neutral", 4:"Good", 5:"Excellent" };
+  csat_label = csat_labels[score] || "Unknown";
+  csat_sentiment = score <= 2 ? "Negative" : score === 3 ? "Neutral" : "Positive";
+}
+
+// NPS classification (0-10 scale)
+let nps_category = "";
+let nps_sentiment = "";
+if (is_nps) {
+  const nps_promoter_threshold = parseInt(cfg_nps_promoter || 9);
+  const nps_detractor_threshold = parseInt(cfg_nps_detractor || 6);
+  if (score >= nps_promoter_threshold) { nps_category = "Promoter"; nps_sentiment = "Positive"; }
+  else if (score <= nps_detractor_threshold) { nps_category = "Detractor"; nps_sentiment = "Negative"; }
+  else { nps_category = "Passive"; nps_sentiment = "Neutral"; }
+}
+
+// Sentiment from verbatim text (keyword-based)
+const text_lower = (verbatim || "").toLowerCase();
+const negative_words = ["frustrated","terrible","awful","horrible","worst","hate","disappointed","angry","unacceptable","useless","waste","never again"];
+const positive_words = ["excellent","amazing","love","great","fantastic","perfect","helpful","wonderful","outstanding","best","awesome"];
+const negative_count = negative_words.filter(w => text_lower.includes(w)).length;
+const positive_count = positive_words.filter(w => text_lower.includes(w)).length;
+const text_sentiment = negative_count > positive_count ? "Negative" : positive_count > negative_count ? "Positive" : "Neutral";
+
+// Final sentiment: use score-based primary, text as tiebreaker
+const final_sentiment = is_csat ? csat_sentiment : nps_sentiment;
+
+// Recovery trigger check
+const csat_low_threshold = parseInt(cfg_csat_low || 3);
+const nps_detractor_num = parseInt(cfg_nps_detractor || 6);
+const recovery_needed = (is_csat && score <= csat_low_threshold) || (is_nps && score <= nps_detractor_num);
+
+// Zendesk reopen check
+const zendesk_reopen_threshold = 2; // reopen for Terrible/Bad (1-2)
+const should_reopen_zendesk = is_csat && score <= zendesk_reopen_threshold && cfg_zendesk_reopen === "Y";
+
+return { csat_label, nps_category, final_sentiment, text_sentiment, recovery_needed, should_reopen_zendesk };
+
+WORKFLOW 3 · STEP 3 — Update Feedback Master Log with classifications:
+- Google Sheets "Update Row" (find by Response ID):
+  CSAT Label = csat_label, NPS Category = nps_category, Sentiment = final_sentiment
+
+WORKFLOW 3 · STEP 4 — Update Agent Performance Tracker:
+- Google Sheets "Lookup Row" in "Agent Performance Tracker" where Agent Email = agent_email AND Period = "daily" AND Period Label = today date
+- If row found: update existing row
+- If not found: create new daily row for this agent
+
+Code to calculate updated metrics:
+const existing_avg = parseFloat(existing_avg_csat || 0);
+const existing_count = parseInt(existing_responses || 0);
+const new_avg = existing_count > 0
+  ? ((existing_avg * existing_count) + score) / (existing_count + 1)
+  : score;
+const new_avg_rounded = Math.round(new_avg * 100) / 100;
+return { new_avg_csat: new_avg_rounded, new_response_count: existing_count + 1 };
+
+- Google Sheets "Update Row" in "Agent Performance Tracker":
+  Responses Received += 1, Avg CSAT Score = new_avg_csat (for CSAT), increment relevant tier count (CSAT Excellent/Good/Neutral/Bad/Terrible) or NPS bucket count
+
+WORKFLOW 3 · STEP 5 — Update NPS Trend Tracker (for NPS responses):
+- Zapier Filter / n8n IF: only run if survey_type = "NPS"
+- Google Sheets "Lookup Row" in "NPS Trend Tracker" where Date = today date
+- Load existing daily counts and recalculate:
+const new_promoters = nps_category === "Promoter" ? existing_promoters + 1 : existing_promoters;
+const new_passives = nps_category === "Passive" ? existing_passives + 1 : existing_passives;
+const new_detractors = nps_category === "Detractor" ? existing_detractors + 1 : existing_detractors;
+const new_total = new_promoters + new_passives + new_detractors;
+const new_nps_score = new_total > 0
+  ? Math.round(((new_promoters - new_detractors) / new_total) * 100)
+  : 0;
+- Google Sheets "Update Row" (or "Create Row" if not exists) in "NPS Trend Tracker":
+  Date = today, Total Responses = new_total, Promoters = new_promoters, Passives = new_passives, Detractors = new_detractors, NPS Score = new_nps_score
+
+WORKFLOW 3 · STEP 6 — Write CSAT score to Zendesk ticket as internal note:
+- Zendesk HTTP PUT to update ticket and add internal comment:
+  https://[subdomain].zendesk.com/api/v2/tickets/[ticket_id].json
+  Authorization: Basic [base64 "email/token:api_token"]
+  Content-Type: application/json
+  Body:
+  {
+    "ticket": {
+      "custom_fields": [
+        { "id": "[csat_score_custom_field_id — configure in Zendesk]", "value": "[raw_score]" },
+        { "id": "[csat_label_custom_field_id]", "value": "[csat_label || nps_category]" }
+      ],
+      "comment": {
+        "body": "Customer feedback received:\n\nSurvey type: [survey_type]\nScore: [raw_score][is_csat ? '/5 (' + csat_label + ')' : '/10 (' + nps_category + ')']\nSentiment: [final_sentiment]\n[verbatim ? 'Verbatim: ' + verbatim : 'No written feedback provided.']\n\nLogged by automated CSAT system.",
+        "public": false
+      }
+    }
+  }
+- Google Sheets "Update Row" in "Feedback Master Log": Zendesk Updated = "Y"
+
+===============================================================
+WORKFLOW 4 — RECOVERY ENGINE & REAL-TIME ALERTS
+Trigger: Google Sheets "Row Updated" in "Feedback Master Log" where Recovery Triggered = "N" AND (CSAT Score <= csat_low_threshold OR NPS Category = "Detractor")
+===============================================================
+
+PURPOSE: Fire immediately when a detractor or low-CSAT response arrives — send a tiered Slack alert to the assigned agent and support manager with the full response context, optionally reopen the Zendesk ticket for follow-up, send a personalised recovery email to the unhappy customer, and log every recovery action taken.
+
+WORKFLOW 4 · STEP 1 — Load full response context and config:
+From trigger row: response_id, survey_type, raw_score, csat_label, nps_category, verbatim, contact_email, contact_name, ticket_id, ticket_subject, agent_name, agent_email, agent_id, company, account_tier, recovery_needed
+- Load config: csat_low_threshold, zendesk_reopen_on_low_csat, recovery_auto_send, should_reopen_zendesk
+- Load agent Slack ID: Google Sheets "Lookup Row" in "Agent Performance Tracker" where Agent Email = agent_email → get agent_slack_id (add this column to the tracker)
+- Load support manager Slack ID (constant from config or Google Sheets config tab)
+
+WORKFLOW 4 · STEP 2 — Build alert content and determine severity (Code — JavaScript):
+const score = parseInt(raw_score || 0);
+const is_csat = survey_type === "CSAT";
+const severity = (is_csat && score <= 2) || (!is_csat && score <= 4) ? "Critical" : "Warning";
+const severity_emoji = severity === "Critical" ? "🚨" : "⚠️";
+
+const slack_alert = `${severity_emoji} *${severity} CSAT Alert — ${survey_type} Score: ${score}${is_csat ? '/5' : '/10'} (${csat_label || nps_category})*
+Customer: ${contact_name} (${contact_email})${company ? ' — ' + company : ''}
+Ticket: #${ticket_id} | ${ticket_subject}
+Agent: ${agent_name}
+${verbatim ? '*Verbatim:* "' + verbatim.substring(0, 300) + '"' : '_No written feedback provided_'}
+Sentiment: ${final_sentiment}`;
+
+const email_subject = "We want to make this right — " + (company || contact_name);
+const recovery_email_body = `Hi ${contact_name.split(" ")[0]},
+
+Thank you for taking the time to share your feedback on your recent support experience.
+
+I'm sorry to hear that we didn't meet your expectations. Your feedback means a great deal to us, and I'd personally like to make sure we get this right.
+
+${verbatim ? 'I noted that you mentioned: "' + verbatim.substring(0, 200) + '"' : 'I want to ensure your concern is fully resolved.'}
+
+Could we schedule a quick call or continue this conversation to resolve your issue? Please reply to this email or click below to let us know the best way to connect.
+
+Sincerely,
+${agent_name}
+${agent_email}
+[Your Company] Support Team`;
+
+return { severity, severity_emoji, slack_alert, email_subject, recovery_email_body };
+
+WORKFLOW 4 · STEP 3 — Send tiered Slack alerts (Zapier Paths / n8n Switch):
+
+Path A — severity = "Critical" (CSAT 1-2 or NPS 0-4):
+  - Slack post to #csat-alerts: slack_alert
+  - Slack DM to agent_slack_id: slack_alert + "\n\n⚠️ This customer needs immediate follow-up. A recovery email is being sent automatically."
+  - Slack DM to support_manager_slack_id (constant): slack_alert + "\n\n[Agent] has been notified. Recovery email sent. Consider a direct call to this customer."
+
+Path B — severity = "Warning" (CSAT 3 or NPS 5-6):
+  - Slack post to #csat-alerts: slack_alert
+  - Slack DM to agent_slack_id: slack_alert + "\n\n📋 Review this feedback and follow up if needed."
+
+WORKFLOW 4 · STEP 4 — Reopen Zendesk ticket (if should_reopen_zendesk = true):
+- Zapier Filter / n8n IF: only run if should_reopen_zendesk = true
+- Zendesk HTTP PUT to reopen ticket:
+  https://[subdomain].zendesk.com/api/v2/tickets/[ticket_id].json
+  Body:
+  {
+    "ticket": {
+      "status": "open",
+      "comment": {
+        "body": "Ticket reopened automatically — low CSAT score received ([raw_score]/[max_score]). Customer verbatim: \"[verbatim.substring(0,200)]\"\n\nPlease follow up with the customer to resolve their outstanding concern.",
+        "public": false
+      },
+      "assignee_email": "[agent_email]"
+    }
+  }
+- Log: zendesk_reopened = true
+
+WORKFLOW 4 · STEP 5 — Send recovery email to unhappy customer (if recovery_auto_send = "Y"):
+- Gmail "Send Email":
+  To: contact_email
+  From: agent_email (or support@yourcompany.com — use send-as if configured)
+  Reply-To: agent_email
+  Subject: email_subject
+  Body: recovery_email_body
+  Apply Gmail label: "CSAT Recovery / [severity]"
+
+WORKFLOW 4 · STEP 6 — Log recovery actions and update master log:
+- Generate: recovery_id = "RCV-" + Date.now().toString().slice(-8)
+- Google Sheets "Create Row" in "Recovery Actions Log":
+  Recovery ID = recovery_id, Response ID = response_id, Ticket ID = ticket_id, Contact Email = contact_email, Contact Name = contact_name, Agent Email = agent_email, Recovery Trigger = survey_type === "CSAT" ? "Low CSAT" : "NPS Detractor", Score = raw_score, Verbatim = verbatim, Recovery Email Sent = recovery_auto_send === "Y" ? "Y" : "N", Recovery Sent At = today ISO, Zendesk Reopened = zendesk_reopened ? "Y" : "N", Zendesk Note Added = "Y", Manager Notified = severity === "Critical" ? "Y" : "N", Resolved = "N"
+- Google Sheets "Update Row" in "Feedback Master Log" (find by Response ID):
+  Recovery Triggered = "Y", Recovery Action = "Email sent + Zendesk " + (zendesk_reopened ? "reopened" : "noted") + " + Slack alerts"
+
+===============================================================
+WORKFLOW 5 — DAILY & WEEKLY CX PERFORMANCE DIGEST
+Trigger: Schedule — every weekday at 8:30 AM (daily digest) + every Monday at 7:30 AM (weekly rollup)
+===============================================================
+
+PURPOSE: Aggregate all survey responses from the previous day (or previous week for Monday), calculate CSAT average, NPS score, response rate, detractor count, agent performance rankings, and top feedback categories — update the dashboard sheets — post a structured CX health briefing to Slack and send a Gmail digest to leadership.
+
+WORKFLOW 5 · STEP 1 — Determine digest type and load data:
+const today = new Date();
+const is_monday = today.getDay() === 1;
+const digest_type = is_monday ? "Weekly" : "Daily";
+const report_start = is_monday
+  ? new Date(today - 7 * 86400000).toISOString().split("T")[0]
+  : new Date(today - 86400000).toISOString().split("T")[0];
+const yesterday_str = new Date(today - 86400000).toLocaleDateString("en-US",{weekday:"long",month:"long",day:"numeric"});
+const week_label = "Week of " + new Date(today-7*86400000).toLocaleDateString("en-US",{month:"long",day:"numeric"});
+
+- Google Sheets "Get Many Rows" from "Feedback Master Log" where Response Received At >= report_start
+- Google Sheets "Get Many Rows" from "Survey Send Log" where Sent At >= report_start
+
+WORKFLOW 5 · STEP 2 — Calculate CX metrics (Code — JavaScript):
+const responses = JSON.parse(responses_json);
+const sends = JSON.parse(sends_json);
+
+const csat_responses = responses.filter(r => r.fields["Survey Type"] === "CSAT");
+const nps_responses = responses.filter(r => r.fields["Survey Type"] === "NPS");
+const total_responses = responses.length;
+const total_sends = sends.filter(s => s.fields["Suppressed"] !== "Y").length;
+const response_rate = total_sends > 0 ? Math.round((total_responses/total_sends)*100) : 0;
+
+// CSAT metrics
+const csat_scores = csat_responses.map(r=>parseInt(r.fields["CSAT Score"]||0)).filter(s=>s>0);
+const avg_csat = csat_scores.length > 0 ? (csat_scores.reduce((a,b)=>a+b,0)/csat_scores.length).toFixed(2) : 0;
+const csat_excellent = csat_responses.filter(r=>r.fields["CSAT Label"]==="Excellent").length;
+const csat_bad = csat_responses.filter(r=>["Bad","Terrible"].includes(r.fields["CSAT Label"]||"")).length;
+
+// NPS metrics
+const nps_scores = nps_responses.map(r=>parseInt(r.fields["NPS Score"]||0)).filter(s=>s>=0);
+const promoters = nps_responses.filter(r=>r.fields["NPS Category"]==="Promoter").length;
+const passives = nps_responses.filter(r=>r.fields["NPS Category"]==="Passive").length;
+const detractors = nps_responses.filter(r=>r.fields["NPS Category"]==="Detractor").length;
+const nps_total = promoters + passives + detractors;
+const nps_score = nps_total > 0 ? Math.round(((promoters-detractors)/nps_total)*100) : 0;
+
+// Recovery events
+const recoveries = responses.filter(r=>r.fields["Recovery Triggered"]==="Y").length;
+
+// Top category from verbatim tags
+const by_category = {};
+responses.forEach(r=>{
+  const cats = (r.fields["Category Tags"]||"").split(",").map(c=>c.trim()).filter(Boolean);
+  cats.forEach(c=>{by_category[c]=(by_category[c]||0)+1;});
+});
+const top_category = Object.entries(by_category).sort((a,b)=>b[1]-a[1])[0]?.[0] || "N/A";
+
+// Agent rankings (for weekly)
+const agent_scores = {};
+csat_responses.forEach(r=>{
+  const ag = r.fields["Agent Name"]||"Unknown";
+  if(!agent_scores[ag]) agent_scores[ag]={total:0,sum:0};
+  agent_scores[ag].total++;
+  agent_scores[ag].sum+=parseInt(r.fields["CSAT Score"]||0);
+});
+const agent_ranking = Object.entries(agent_scores)
+  .map(([ag,d])=>({agent:ag,avg:(d.sum/d.total).toFixed(2),count:d.total}))
+  .sort((a,b)=>parseFloat(b.avg)-parseFloat(a.avg));
+const top_agent = agent_ranking[0];
+const needs_support_agent = agent_ranking[agent_ranking.length-1];
+
+return {
+  digest_type, yesterday_str, week_label, report_start,
+  total_responses, total_sends, response_rate,
+  avg_csat, csat_excellent, csat_bad, csat_responses_count: csat_scores.length,
+  nps_score, promoters, passives, detractors, nps_total,
+  recoveries, top_category,
+  top_agent_name: top_agent?.agent, top_agent_avg: top_agent?.avg,
+  needs_support_name: needs_support_agent?.agent, needs_support_avg: needs_support_agent?.avg
+};
+
+WORKFLOW 5 · STEP 3 — Update Daily Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Daily Digest Summary": Date = yesterday, all metrics
+
+WORKFLOW 5 · STEP 4 — Post CX digest to Slack #cx-ops:
+- Slack post:
+  "*[digest_type] CX Performance Digest — [is_monday ? week_label : yesterday_str]*
+  ─────────────────────────────
+  Surveys sent: [total_sends] | Responses: [total_responses] | Response rate: [response_rate]%
+  ─────────────────────────────
+  *CSAT ([csat_responses_count] responses):*
+  Avg score: [avg_csat]/5 | ⭐ Excellent: [csat_excellent] | ⚠️ Poor: [csat_bad]
+  *NPS ([nps_total] responses):*
+  Score: [nps_score] | 🟢 Promoters: [promoters] | 🟡 Passives: [passives] | 🔴 Detractors: [detractors]
+  ─────────────────────────────
+  Recovery workflows triggered: [recoveries]
+  Top feedback category: [top_category]
+  [top_agent_name ? '🏆 Top agent: ' + top_agent_name + ' (' + top_agent_avg + '/5)' : '']
+  [needs_support_name && needs_support_avg < 3.5 ? '📋 Coach: ' + needs_support_name + ' (' + needs_support_avg + '/5 — needs review)' : '']
+  ─────────────────────────────
+  [nps_score >= 50 ? '✅ NPS target achieved' : nps_score >= 30 ? '📈 NPS on track' : '⚠️ NPS below target — review detractor feedback']"
+
+WORKFLOW 5 · STEP 5 — Send Gmail digest to CX and support leadership:
+- Gmail "Send Email" to cx_leadership_email (constant):
+  Subject: "[digest_type] CX Report — CSAT: [avg_csat]/5 | NPS: [nps_score] — [is_monday ? week_label : yesterday_str]"
+  Body: full digest with agent ranking table (for weekly), top verbatim quotes from detractors, recovery summary, and Google Sheets dashboard link
+
+WORKFLOW 5 · STEP 6 — Alert on open recovery cases not yet resolved:
+- Google Sheets "Get Many Rows" from "Recovery Actions Log" where Resolved = "N" AND Recovery Sent At <= 48 hours ago
+- If any: post to Slack #csat-alerts: "⚠️ [count] recovery case(s) unresolved after 48 hours: [list contact names and ticket IDs]. Agents: please update the Recovery Actions Log or close the loop with these customers."
+
+===============================================================
+n8n-SPECIFIC IMPLEMENTATION NOTES:
+===============================================================
+
+TRIGGERS:
+  — Zendesk ticket solved → n8n Zendesk Trigger node (poll for solved tickets) OR n8n Webhook node (configure Zendesk trigger webhook as described in Workflow 1)
+  — Typeform new response → n8n Typeform Trigger node (polls every minute) OR n8n Webhook node (configure Typeform webhook)
+  — Delighted new response → n8n Webhook node (configure in Delighted Dashboard → Settings → Webhooks)
+  — Schedule (Workflow 5): n8n Cron node: "30 8 * * 1-5" (8:30 AM weekdays), "30 7 * * 1" (7:30 AM Monday)
+
+TYPEFORM HIDDEN FIELDS in n8n:
+  When sending the Typeform survey URL, build it in an n8n Code node:
+  const encoded_subject = encodeURIComponent(ticket_subject);
+  const survey_url = `https://yourform.typeform.com/to/${form_id}#ticket_id=${ticket_id}&email=${contact_email}&agent=${assignee_name}&ticket_subject=${encoded_subject}`;
+  Then pass this URL to the Gmail node as the survey link in the email body.
+  In the Typeform form settings: add Hidden Fields named exactly: ticket_id, email, agent, ticket_subject (case-sensitive).
+
+DELIGHTED API in n8n:
+  Delighted People API uses HTTP Basic Auth where the API key is the username and password is empty:
+  In n8n HTTP Request node: Authentication = "Generic Credential Type" → HTTP Basic Auth
+  Username: [your Delighted API key]
+  Password: (leave empty)
+  This is equivalent to base64 encoding "api_key:" (with colon, empty password).
+
+SEND DELAY in n8n:
+  Replace Zapier's "Delay For" step with n8n's Wait node:
+  — Set to "Fixed interval": [csat_delay_minutes] minutes
+  — This pauses the workflow at that node for the configured duration before proceeding.
+  — For n8n Cloud: Wait node durations are reliable. For self-hosted n8n: ensure the n8n process stays running or use an external scheduler.
+
+GOOGLE SHEETS in n8n:
+  — n8n Google Sheets node: Append Row → for all "Create Row" operations
+  — n8n Google Sheets node: Update Row → requires a row number or matching criteria
+  — n8n Google Sheets node: Get Many Rows → for all "Get Many Rows" operations
+  — For "Lookup Row" (find by specific value): use Get Many Rows + n8n Filter node (or Code node) to find matching rows
+
+CODE STEPS: All JavaScript → n8n Code node
+  Access: const data = $input.first().json;
+  Return: return [{ json: result_object }];
+
+SLACK: n8n Slack node → Post Message, Send DM (direct message requires user ID, not email)
+GMAIL: n8n Gmail node → Send Email
+CONDITIONAL ROUTING: Zapier Paths → n8n Switch node | Zapier Filters → n8n IF node
+LOOPING: Zapier "Looping by Zapier" → n8n SplitInBatches node (batch size 1)
+
+IMPORTANT — Typeform webhook deduplication:
+  Typeform webhooks can fire twice for a single submission in rare cases. Add a dedup check at the start of Workflow 2 using the Typeform response token (unique per submission). Google Sheets "Lookup Row" in "Feedback Master Log" where Typeform Token = typeform_token — if found, stop processing.
+
+ERROR HANDLING IN n8n:
+  — Enable "Continue on Error" on non-critical nodes (Slack DMs, Gmail, Zendesk internal note)
+  — Create n8n Error Trigger workflow: on any workflow failure → log to Google Sheets "Errors" tab → Slack DM to CX ops owner
+
+===============================================================
+GLOBAL ERROR HANDLING (all five workflows):
+===============================================================
+- After every Zendesk HTTP call, check status code; if 401 → Slack alert "Zendesk API auth failed — CSAT scores not being written to tickets. Check credentials." if 404 → "Ticket [ticket_id] not found in Zendesk — may have been deleted"; do not stop the pipeline — CSAT logging can still succeed even if Zendesk write fails
+- After every Delighted HTTP POST, check for a person.id in the response; if missing or error 422 → "Invalid email or Delighted rejected send for [contact_email]"; log to Survey Send Log: Suppressed = "Y", Suppression Reason = "Delighted API error"; continue — a Delighted failure should not block the Typeform CSAT send
+- After every Typeform webhook receipt (Workflow 2), validate that the response token has not already been logged to prevent duplicates; Typeform webhooks can retry on failure, meaning the same response may arrive twice; the dedup check against Feedback Master Log is mandatory
+- Survey fatigue is the most critical UX safeguard: the suppression check in Workflow 1 Step 3 must run before ANY survey send. A customer surveyed immediately after every ticket interaction will opt out permanently. The 30-day suppression window is a minimum — adjust per your industry standards. Always confirm the suppression check ran and returned no active suppression before calling Delighted or generating the Typeform URL
+- Delighted deduplication: Delighted also has its own survey frequency controls configurable in the Delighted settings panel (minimum survey interval per person). Configure this in Delighted as a backup safeguard, separate from the Google Sheets suppression list
+- Recovery email tone: the recovery email in Workflow 4 Step 5 is sent in the agent's name. If the agent's Gmail send-as is not configured, use the support team inbox and ensure the Reply-To is the agent's email. Sending a generic support@ email for a personal recovery message significantly reduces effectiveness
+- NPS Trend Tracker concurrent update issue: if multiple NPS responses arrive simultaneously (burst of responses), two workflow instances may both read the same row and both increment from the same baseline, causing the final count to be off by one. For high-volume deployments, use Airtable or a real database for the NPS Trend Tracker instead of Google Sheets to avoid concurrent write conflicts
+- All five workflows must have error notification emails enabled (Zapier built-in) or n8n Error Trigger workflow active, directed to the CX ops owner's email address
+
+n8n Prompt
+< to be filled later >
+--------------

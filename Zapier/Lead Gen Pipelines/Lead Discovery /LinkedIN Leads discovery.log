@@ -1,0 +1,459 @@
+Build a linked lead discovery automation called "Linked Lead Discovery" that runs on a configurable daily schedule and on-demand, triggers Phantombuster LinkedIn scraping agents against a set of target ICP search URLs, extracts raw prospect profiles including name, title, company, LinkedIn URL, and connection degree, deduplicates every lead against an existing prospect master log and a CRM suppression list to prevent re-working known contacts, enriches each new prospect simultaneously through Hunter.io for verified email discovery and Apollo for firmographic data including company size, revenue, technology stack, and intent signals, applies a configurable weighted ICP scoring model that ranks prospects from 0 to 100 based on title seniority, company size, industry, technology fit, and intent signal strength, routes high-scoring prospects directly into a qualified pipeline Google Sheet tab with outreach-ready context, flags mid-tier prospects for manual review, archives low-score leads without cluttering the pipeline, fires Slack alerts for every A-tier prospect discovered, syncs all enriched data to a structured Google Sheets CRM layer, and delivers a daily pipeline fill digest showing leads discovered, verified, scored, and queued — filling the pipeline 24/7 without a single hour of manual research.
+
+ZAPIER APPS TO USE:
+- LinkedIn (prospect data is accessed indirectly via Phantombuster LinkedIn agents — LinkedIn has no direct Zapier integration for scraping; Phantombuster orchestrates all LinkedIn data extraction)
+- Hunter.io (email finder — via Hunter.io API v2 HTTP calls; domain search, email finder, email verifier endpoints)
+- Apollo (person enrichment, company enrichment, people search — via Apollo.io API v1 HTTP calls)
+- Phantombuster (launch agent, get agent output — via Phantombuster API v2 HTTP calls; agents used: LinkedIn Search Export, LinkedIn Profile Scraper, LinkedIn Sales Navigator Export)
+- Google Sheets (prospect master log, ICP config, target search URLs, suppression list, qualified pipeline, review queue, archive, daily digest summary, dedup tracker)
+- Slack (post to #sales-ops, post to #pipeline-alerts, DM to SDR/AE assigned to territory)
+- Gmail (send daily pipeline digest to sales leadership)
+
+BUILD AS FIVE SEPARATE ZAPS. Google Sheets is the orchestration layer, ICP scoring engine config, dedup store, and full pipeline warehouse. Phantombuster handles all LinkedIn extraction. Hunter.io and Apollo run in parallel for enrichment.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Lead Discovery Engine" with the following tabs:
+
+1. "Prospect Master Log" — one row per prospect, the full pipeline warehouse
+   Columns: Prospect ID | Full Name | First Name | Last Name | Title | Seniority Level (C-Suite/VP/Director/Manager/IC) | Company | Company Domain | Company Size | Company Revenue | Industry | Location | LinkedIn URL | Email | Email Verified (Y/N) | Email Confidence % | Phone | Technology Stack (comma-separated) | Intent Signals | ICP Score (0-100) | ICP Tier (A/B/C/D) | Source (LinkedIn Search/Sales Nav/Apollo/Manual) | Phantom Agent ID | Discovery Date | Enriched (Y/N) | Apollo Person ID | Apollo Company ID | Hunter Email ID | Status (New/Reviewed/Contacted/Replied/Meeting/Disqualified) | Assigned SDR | Assigned AE | Notes | Last Updated
+
+2. "ICP Config" — weighted scoring criteria for ideal customer profile matching
+   Columns: Factor ID | Category | Factor Name | Match Condition | Points | Max Points Per Category | Notes
+   Pre-populate:
+   "ICP-001 | Seniority | C-Suite (CEO/CTO/CFO/CMO/COO) | title contains ceo,cto,cfo,cmo,coo,chief | 30 | 30 | Top decision makers"
+   "ICP-002 | Seniority | VP Level | title contains vp,vice president | 22 | 30 | Senior influencer"
+   "ICP-003 | Seniority | Director Level | title contains director,head of | 15 | 30 | Strong influencer"
+   "ICP-004 | Seniority | Manager Level | title contains manager,lead | 8 | 30 | Mid-level buyer"
+   "ICP-005 | Company Size | Enterprise (500+ employees) | company_size >= 500 | 25 | 25 | Enterprise target"
+   "ICP-006 | Company Size | Mid-Market (50-499) | company_size >= 50 | 18 | 25 | Core market"
+   "ICP-007 | Company Size | SMB (10-49) | company_size >= 10 | 10 | 25 | SMB target"
+   "ICP-008 | Industry | Target Industries | industry in target_industries | 20 | 20 | ICP industries"
+   "ICP-009 | Technology | Uses Target Tech Stack | tech_stack contains target_tech | 15 | 15 | Tech fit"
+   "ICP-010 | Intent | Has Intent Signal | intent_signals populated | 10 | 10 | Buying intent"
+
+3. "Target Search URLs" — LinkedIn search and Sales Navigator URLs to run against
+   Columns: Search ID | Search Name | Search URL | Platform (LinkedIn/Sales Nav/Apollo) | Target Persona | Target Industry | Phantom Agent ID | Run Frequency (Daily/Weekly) | Last Run At | Active (Y/N) | Notes
+   Example rows:
+   "SRC-001 | SaaS CTOs USA | https://www.linkedin.com/search/results/people/?keywords=CTO+SaaS&... | LinkedIn | CTO | SaaS | pa_agent_12345 | Daily | | Y"
+   "SRC-002 | Marketing VPs Mid-Market | https://www.linkedin.com/sales/search/people?... | Sales Nav | VP Marketing | Any | pa_agent_23456 | Daily | | Y"
+   "SRC-003 | Apollo Fintech Directors | Apollo People Search | Apollo | Director | Fintech | | Daily | | Y"
+
+4. "Suppression List" — prevents re-working known contacts
+   Columns: Email | LinkedIn URL | Company Domain | Suppression Type (CRM Existing/Previously Contacted/Competitor/DNC/Bounced) | Added At | Notes
+
+5. "Qualified Pipeline (A-Tier)" — outreach-ready, high-scoring prospects
+   Columns: Prospect ID | Full Name | Title | Company | Email | LinkedIn URL | ICP Score | Company Size | Industry | Tech Stack | Intent Signals | Assigned SDR | Queued At | Outreach Status | Notes
+
+6. "Review Queue (B-Tier)" — mid-scoring prospects for manual review
+   Columns: Same as Qualified Pipeline + Reviewer Notes | Review Status (Pending/Approved/Rejected)
+
+7. "Dedup Tracker" — hash-based deduplication store
+   Columns: Dedup Hash | Prospect ID | LinkedIn URL | Email | Company | Full Name | First Seen | Status | Notes
+
+8. "Daily Digest Summary"
+   Columns: Date | Searches Run | Raw Prospects Extracted | Duplicates Suppressed | Enriched | A-Tier | B-Tier | C-Tier | D-Tier (Archived) | Emails Verified | Avg ICP Score | New Pipeline Prospects | Notes
+
+===============================================================
+ZAP 1 — SEARCH TRIGGER & PHANTOMBUSTER AGENT LAUNCH
+Trigger: Schedule — every weekday at 6:00 AM AND Google Sheets "New Row" in "Target Search URLs" where Active = "Y" (on-demand trigger when a new search is added)
+===============================================================
+
+PURPOSE: Load all active search configurations from the Target Search URLs tab, determine which searches are due to run today based on their frequency setting, launch the configured Phantombuster agent for each due search via the Phantombuster API, store the agent container ID for output polling, and notify the sales ops team that discovery is running.
+
+ZAP 1 · STEP 1 — Load active search configs (Google Sheets):
+- Google Sheets "Get Many Rows" from "Target Search URLs" where Active = "Y"
+- Code step to determine which searches are due:
+const today = new Date();
+const today_iso = today.toISOString().split("T")[0];
+const searches = JSON.parse(search_config_json);
+const due = searches.filter(s => {
+  const freq = s.fields["Run Frequency"] || "Daily";
+  const last_run = s.fields["Last Run At"] || "";
+  if (freq === "Daily") {
+    // Due if not run today
+    return !last_run.startsWith(today_iso);
+  } else if (freq === "Weekly") {
+    // Due if last run was 7+ days ago
+    const days_since = last_run ? Math.floor((today - new Date(last_run)) / 86400000) : 999;
+    return days_since >= 7;
+  }
+  return false;
+});
+const run_batch_id = "BATCH-" + today_iso.replace(/-/g,"") + "-" + Math.random().toString(36).slice(2,5).toUpperCase();
+return { due_json: JSON.stringify(due), due_count: due.length, run_batch_id, today_iso };
+- Zapier Filter: if due_count = 0 → stop gracefully
+
+ZAP 1 · STEP 2 — Launch Phantombuster agent for each due search (Zapier Looping):
+For each search in due (Zapier Looping):
+  - Determine the agent type based on Platform field:
+    If Platform = "LinkedIn" or "Sales Nav": use the LinkedIn Search Export or Sales Navigator Export phantom
+    If Platform = "Apollo": skip Phantombuster — Apollo handled directly in Zap 3
+  - Phantombuster HTTP POST to launch agent:
+    https://api.phantombuster.com/api/v2/agents/launch
+    X-Phantombuster-Key: [your Phantombuster API key]
+    Content-Type: application/json
+    Body:
+    {
+      "id": "[phantom_agent_id — from search config]",
+      "argument": {
+        "sessionCookie": "[li_at session cookie — store securely as Zapier stored value]",
+        "searches": "[search_url]",
+        "numberOfProfiles": 25,
+        "csvName": "[run_batch_id]-[search_id]"
+      },
+      "saveArgument": false
+    }
+    Note: The LinkedIn session cookie (li_at) must be refreshed periodically (every 2-4 weeks) to maintain Phantombuster agent functionality. Store in Zapier's stored credentials and update when it expires.
+  - Extract from response: containerId (agent_container_id), status
+  - Google Sheets "Update Row" in "Target Search URLs" (find by Search ID):
+    Last Run At = today ISO, Phantom Agent ID = phantom_agent_id (confirm stored)
+  - Post to Slack #sales-ops: "🔍 Discovery launched: [search_name] | Agent: [phantom_agent_id] | Container: [agent_container_id] | Batch: [run_batch_id]"
+
+ZAP 1 · STEP 3 — Wait for agent completion and retrieve output:
+- Zapier "Delay For" 5 minutes (LinkedIn scraping typically takes 2-8 minutes for 25 profiles)
+- Phantombuster HTTP GET to check agent status and retrieve output:
+  https://api.phantombuster.com/api/v2/agents/fetch-output?id=[phantom_agent_id]
+  X-Phantombuster-Key: [your Phantombuster API key]
+  Extract: data (JSON array of scraped profiles), status
+  Note: If status is not "finished", implement a retry: wait another 3 minutes and poll again. Phantombuster agents for 25 profiles typically complete within 5-8 minutes.
+- Parse output: the LinkedIn Search Export returns a JSON array where each object contains:
+  { firstName, lastName, fullName, title, company, companyUrl, location, linkedInUrl, connectionDegree, profilePicUrl, summary }
+
+ZAP 1 · STEP 4 — Write raw extraction results to a staging tab and trigger Zap 2:
+- Google Sheets "Create Row" in a "Raw Extraction Staging" tab for each profile in the output (Zapier Looping):
+  Batch ID = run_batch_id, Search ID = search_id, Profile JSON = JSON.stringify(profile), Extracted At = today ISO, Status = "Raw"
+- Post to Slack #sales-ops: "✅ Extraction complete: [search_name] | [profiles_extracted] profiles raw | Batch: [run_batch_id] | Dedup + enrichment starting..."
+
+===============================================================
+ZAP 2 — DEDUPLICATION & NORMALISATION
+Trigger: Google Sheets "New Row" in "Raw Extraction Staging" where Status = "Raw"
+===============================================================
+
+PURPOSE: For each raw extracted profile, normalise all fields into a clean unified schema, generate a deduplication hash from the LinkedIn URL and email, check against the Dedup Tracker, Prospect Master Log, and Suppression List to identify true-new prospects, discard any duplicates or suppressed contacts, and write valid new prospects to the Prospect Master Log with Status = "New" to trigger Zap 3.
+
+ZAP 2 · STEP 1 — Parse and normalise raw profile (Code — JavaScript):
+const profile = JSON.parse(profile_json_raw);
+const first_name = (profile.firstName || profile.first_name || "").trim();
+const last_name = (profile.lastName || profile.last_name || "").trim();
+const full_name = profile.fullName || profile.full_name || (first_name + " " + last_name).trim();
+const title = (profile.title || profile.occupation || "").trim();
+const company = (profile.company || profile.companyName || "").trim();
+const company_url = (profile.companyUrl || profile.company_url || "").trim();
+// Extract domain from company URL
+const company_domain_match = company_url.match(/linkedin\.com\/company\/([^/]+)/);
+const company_linkedin_slug = company_domain_match?.[1] || "";
+const linkedin_url = (profile.linkedInUrl || profile.profileUrl || "").split("?")[0]; // remove tracking params
+const location = profile.location || "";
+const connection_degree = profile.connectionDegree || profile.degree || "";
+
+// Normalise title for seniority detection
+const title_lower = title.toLowerCase();
+
+// Generate dedup hash from LinkedIn URL (primary) + full name + company
+const hash_input = (linkedin_url || full_name + "|" + company).toLowerCase().replace(/\s+/g,"");
+let hash = 0;
+for (let i = 0; i < hash_input.length; i++) {
+  hash = ((hash << 5) - hash + hash_input.charCodeAt(i)) & 0xFFFFFFFF;
+}
+const dedup_hash = "H" + Math.abs(hash).toString(16).toUpperCase().padStart(8,"0");
+const prospect_id = "PRO-" + Date.now().toString().slice(-10);
+
+return { first_name, last_name, full_name, title, title_lower, company, company_domain: company_linkedin_slug, linkedin_url, location, connection_degree, dedup_hash, prospect_id };
+
+ZAP 2 · STEP 2 — Three-layer deduplication check:
+Check 1 — Dedup Tracker (fastest check):
+  - Google Sheets "Lookup Row" in "Dedup Tracker" where Dedup Hash = dedup_hash
+  - If found → stop (already processed this exact profile)
+
+Check 2 — Prospect Master Log (by LinkedIn URL):
+  - Google Sheets "Lookup Row" in "Prospect Master Log" where LinkedIn URL = linkedin_url
+  - If found AND Status != "Disqualified" → stop (active prospect already in log)
+
+Check 3 — Suppression List (by email domain or LinkedIn URL):
+  - Google Sheets "Lookup Row" in "Suppression List" where LinkedIn URL = linkedin_url OR Company Domain = company_domain
+  - If found → stop (suppressed contact or company)
+
+- Zapier Filter / n8n IF: if any dedup check matched → update Raw Extraction Staging: Status = "Duplicate/Suppressed" → stop Zap for this record
+
+ZAP 2 · STEP 3 — Write new prospect to Prospect Master Log and Dedup Tracker:
+- Google Sheets "Create Row" in "Prospect Master Log":
+  Prospect ID = prospect_id, Full Name = full_name, First Name = first_name, Last Name = last_name, Title = title, Company = company, LinkedIn URL = linkedin_url, Location = location, Source = source_platform, Phantom Agent ID = phantom_agent_id, Discovery Date = today ISO, Enriched = "N", Status = "New", Last Updated = today ISO
+- Google Sheets "Create Row" in "Dedup Tracker":
+  Dedup Hash = dedup_hash, Prospect ID = prospect_id, LinkedIn URL = linkedin_url, Company = company, Full Name = full_name, First Seen = today ISO, Status = "Processing"
+- Update Raw Extraction Staging: Status = "Queued for Enrichment"
+
+===============================================================
+ZAP 3 — PARALLEL ENRICHMENT (HUNTER.IO + APOLLO)
+Trigger: Google Sheets "New Row" in "Prospect Master Log" where Enriched = "N" AND Status = "New"
+===============================================================
+
+PURPOSE: For each new de-duplicated prospect, simultaneously call Hunter.io to find and verify the work email using the company domain and full name, call Apollo to retrieve full firmographic data including company size, revenue range, industry, technology stack, and any available intent signals — merge all enrichment data, and update the master log — handing off to Zap 4 for ICP scoring.
+
+ZAP 3 · STEP 1 — Load prospect data from trigger row:
+From trigger row: prospect_id, full_name, first_name, last_name, title, company, company_domain, linkedin_url, location, source
+
+ZAP 3 · STEP 2 — Derive company domain if not already extracted (Code + HTTP):
+- If company_domain is empty or is just a LinkedIn slug (not a real domain):
+  - Attempt to resolve the real domain from the company name using Hunter.io Domain Search:
+    HTTP GET: https://api.hunter.io/v2/domain-search?company=[url_encoded_company_name]&api_key=[hunter_api_key]
+    Extract: domain (the company's email domain), organization (company name confirmation)
+  - If Hunter.io returns no result: try Apollo Company Search to get the domain:
+    HTTP POST: https://api.apollo.io/v1/organizations/enrich?name=[url_encoded_company_name]
+    X-Api-Key: [apollo_api_key]
+    Extract: organization.primary_domain
+- Store: resolved_domain
+
+ZAP 3 · STEP 3 — Hunter.io Email Finder (HTTP GET):
+- HTTP GET to Hunter.io:
+  https://api.hunter.io/v2/email-finder?domain=[resolved_domain]&first_name=[first_name]&last_name=[last_name]&api_key=[hunter_api_key]
+- Extract from response:
+  email = data.email, score (Hunter confidence score 0-100), sources (array of sources found), first_name_used, last_name_used
+- If email found AND score >= 70: email_verified = "Y", email_confidence = score
+- If email not found OR score < 70: try Hunter.io email verification on a guessed pattern:
+
+ZAP 3 · STEP 4 — Hunter.io Email Verifier for fallback patterns (Code + HTTP):
+If email not found from Step 3, attempt common email patterns:
+const patterns = [
+  first_name.toLowerCase() + "." + last_name.toLowerCase() + "@" + resolved_domain,
+  first_name.toLowerCase()[0] + last_name.toLowerCase() + "@" + resolved_domain,
+  first_name.toLowerCase() + "@" + resolved_domain
+];
+// Try verifying the first pattern via Hunter.io verifier:
+HTTP GET: https://api.hunter.io/v2/email-verifier?email=[pattern_email]&api_key=[hunter_api_key]
+Extract: result (deliverable/risky/undeliverable), score
+If result = "deliverable": use this email, set email_confidence = score, email_verified = "Y"
+Store: found_email, email_confidence_pct, email_verified
+
+ZAP 3 · STEP 5 — Apollo Person & Company Enrichment (HTTP POST):
+- Apollo Person Enrich:
+  HTTP POST: https://api.apollo.io/v1/people/match
+  X-Api-Key: [apollo_api_key]
+  Content-Type: application/json
+  Body: { "first_name": "[first_name]", "last_name": "[last_name]", "organization_name": "[company]", "domain": "[resolved_domain]", "linkedin_url": "[linkedin_url]" }
+  Extract from response: id (apollo_person_id), employment_history[0].title (confirm title), email (if Apollo found one), phone_numbers[0].sanitized_number, linkedin_url (confirm)
+
+- Apollo Organization Enrich:
+  HTTP POST: https://api.apollo.io/v1/organizations/enrich
+  Body: { "domain": "[resolved_domain]" }
+  Extract from response:
+  id (apollo_company_id), name (company_name_confirmed), estimated_num_employees (company_size), annual_revenue_printed, industry, technologies (array — extract names), keywords, short_description, country, city, alexa_ranking
+  intent_data: Apollo provides intent topics under organization_intent_topics if subscribed to Intent data plan
+
+ZAP 3 · STEP 6 — Merge and normalise enrichment data (Code — JavaScript):
+const company_size = parseInt(apollo_num_employees || 0);
+const revenue = apollo_annual_revenue || "";
+const industry = apollo_industry || "";
+const tech_stack = (apollo_technologies || []).map(t=>t.name||t).join(",");
+const intent_signals = (apollo_intent_topics || []).join(",");
+const phone = apollo_phone || "";
+const apollo_email = apollo_person_email || "";
+
+// Use Hunter email if found, fall back to Apollo email, fall back to empty
+const best_email = found_email || apollo_email || "";
+const final_email_verified = found_email ? email_verified : (apollo_email ? "Unverified" : "N");
+const final_confidence = found_email ? email_confidence_pct : (apollo_email ? 50 : 0);
+
+return {
+  email: best_email, email_verified: final_email_verified, email_confidence: final_confidence,
+  phone, company_size, revenue, industry, tech_stack, intent_signals,
+  apollo_person_id, apollo_company_id, resolved_domain
+};
+
+ZAP 3 · STEP 7 — Update Prospect Master Log with all enrichment data:
+- Google Sheets "Update Row" (find by Prospect ID):
+  Email = best_email, Email Verified = final_email_verified, Email Confidence % = final_confidence, Phone = phone, Company Domain = resolved_domain, Company Size = company_size, Company Revenue = revenue, Industry = industry, Technology Stack = tech_stack, Intent Signals = intent_signals, Apollo Person ID = apollo_person_id, Apollo Company ID = apollo_company_id, Hunter Email ID = hunter_email_id, Enriched = "Y", Status = "Enriched", Last Updated = today ISO
+- Post to Slack #sales-ops: "🔍 Enriched: [full_name] | [title] @ [company] | Email: [best_email ? best_email + ' (' + final_confidence + '% conf)' : 'Not found'] | Tech: [tech_stack.substring(0,60)] | Intent: [intent_signals || 'None']"
+
+===============================================================
+ZAP 4 — ICP SCORING, ROUTING & PIPELINE POPULATION
+Trigger: Google Sheets "Row Updated" in "Prospect Master Log" where Status = "Enriched"
+===============================================================
+
+PURPOSE: Apply the full weighted ICP scoring model from the ICP Config tab to every enriched prospect, calculate a 0-100 composite score, classify into A/B/C/D tiers, route A-tier prospects directly into the Qualified Pipeline with an assigned SDR, send B-tier to the Review Queue, archive C/D-tier leads, fire Slack alerts for every A-tier discovery, and update the master log.
+
+ZAP 4 · STEP 1 — Load enriched prospect and ICP config:
+From trigger row: prospect_id, full_name, first_name, title, company, company_size, industry, tech_stack, intent_signals, email, email_verified, linkedin_url, location, source
+- Google Sheets "Get Many Rows" from "ICP Config"
+
+ZAP 4 · STEP 2 — Calculate ICP score (Code — JavaScript):
+const icp_factors = JSON.parse(icp_config_json);
+const title_lower = (title || "").toLowerCase();
+const size = parseInt(company_size || 0);
+const industry_lower = (industry || "").toLowerCase();
+const tech_lower = (tech_stack || "").toLowerCase();
+const has_intent = (intent_signals || "").trim().length > 0;
+
+// Define your ICP target criteria (configure these as constants or load from a separate Config tab)
+const target_industries = ["saas","software","technology","fintech","ecommerce","marketing","professional services","healthcare","finance"];
+const target_tech = ["salesforce","hubspot","marketo","zendesk","intercom","slack","segment","amplitude"]; // replace with your ICP's tech stack
+
+let total_score = 0;
+const score_breakdown = [];
+
+icp_factors.forEach(factor => {
+  const condition = (factor.fields["Match Condition"] || "").toLowerCase();
+  const points = parseInt(factor.fields["Points"] || 0);
+  let passes = false;
+
+  if (condition.includes("ceo,cto,cfo")) passes = ["ceo","cto","cfo","cmo","coo","chief"].some(t=>title_lower.includes(t));
+  else if (condition.includes("vp,vice president")) passes = ["vp","vice president"].some(t=>title_lower.includes(t));
+  else if (condition.includes("director,head of")) passes = ["director","head of"].some(t=>title_lower.includes(t));
+  else if (condition.includes("manager,lead")) passes = ["manager","lead"].some(t=>title_lower.includes(t));
+  else if (condition.includes("company_size >= 500")) passes = size >= 500;
+  else if (condition.includes("company_size >= 50")) passes = size >= 50 && size < 500;
+  else if (condition.includes("company_size >= 10")) passes = size >= 10 && size < 50;
+  else if (condition.includes("target_industries")) passes = target_industries.some(ind=>industry_lower.includes(ind));
+  else if (condition.includes("target_tech")) passes = target_tech.some(tech=>tech_lower.includes(tech));
+  else if (condition.includes("intent_signals populated")) passes = has_intent;
+
+  if (passes) {
+    total_score += points;
+    score_breakdown.push(factor.fields["Factor Name"] + " +" + points);
+  }
+});
+
+// Add bonus: verified email found
+if (email_verified === "Y") { total_score += 5; score_breakdown.push("Email verified +5"); }
+
+total_score = Math.min(100, Math.max(0, total_score));
+
+// Tier classification
+let icp_tier = "D";
+if (total_score >= 75) icp_tier = "A";
+else if (total_score >= 50) icp_tier = "B";
+else if (total_score >= 30) icp_tier = "C";
+
+// SDR assignment (simple round-robin from a config tab — extend as needed)
+const sdr_list = ["sdr1@co.com","sdr2@co.com","sdr3@co.com"]; // load from SDR Config tab
+const assigned_sdr = sdr_list[parseInt(prospect_id.slice(-2), 16) % sdr_list.length];
+
+return { total_score, icp_tier, score_breakdown: score_breakdown.join(" | "), assigned_sdr };
+
+ZAP 4 · STEP 3 — Update Prospect Master Log with score and tier:
+- Google Sheets "Update Row" (find by Prospect ID):
+  ICP Score = total_score, ICP Tier = icp_tier, Assigned SDR = assigned_sdr, Status = "Scored", Last Updated = today ISO, Notes = score_breakdown
+
+ZAP 4 · STEP 4 — Route by ICP tier (Zapier Paths / n8n Switch):
+
+Path A — ICP Tier = "A" (Score 75-100):
+  - Google Sheets "Create Row" in "Qualified Pipeline (A-Tier)":
+    Prospect ID, Full Name = full_name, Title = title, Company = company, Email = email, LinkedIn URL = linkedin_url, ICP Score = total_score, Company Size = company_size, Industry = industry, Tech Stack = tech_stack, Intent Signals = intent_signals, Assigned SDR = assigned_sdr, Queued At = today ISO, Outreach Status = "Queued"
+  - Slack post to #pipeline-alerts:
+    "🔥 *A-TIER PROSPECT DISCOVERED*
+    [full_name] — [title] @ [company]
+    Score: [total_score]/100 | [company_size] employees | [industry]
+    Email: [email || 'Not found'] | [email_verified === 'Y' ? '✅ Verified' : '⚠️ Unverified']
+    Tech: [tech_stack.substring(0,80)]
+    [intent_signals ? '📊 Intent: ' + intent_signals.substring(0,80) : '']
+    LinkedIn: [linkedin_url]
+    Assigned to: [assigned_sdr]"
+  - Slack DM to assigned SDR (lookup SDR Slack ID from an SDR Directory tab): same alert + "This A-tier prospect has been added to your qualified pipeline. Review and initiate outreach today."
+
+Path B — ICP Tier = "B" (Score 50-74):
+  - Google Sheets "Create Row" in "Review Queue (B-Tier)":
+    All same fields + Review Status = "Pending"
+  - Slack post to #sales-ops: "📋 B-Tier prospect queued for review: *[full_name]* | [title] @ [company] | Score: [total_score]/100 | [email || 'No email'] | Assigned: [assigned_sdr]"
+
+Path C — ICP Tier = "C" or "D" (Score < 50):
+  - No new tab row created — these stay only in the Prospect Master Log
+  - Update Prospect Master Log: Status = "Archived"
+  - No Slack notification (avoid noise for low-tier leads)
+
+ZAP 4 · STEP 5 — Update Dedup Tracker final status:
+- Google Sheets "Update Row" in "Dedup Tracker" (find by Prospect ID):
+  Status = "Processed — " + icp_tier
+
+===============================================================
+ZAP 5 — DAILY PIPELINE FILL DIGEST
+Trigger: Schedule — every weekday at 7:30 AM
+===============================================================
+
+PURPOSE: Aggregate all discovery activity from the previous day, calculate pipeline fill metrics including raw prospects extracted, deduplication rate, enrichment success rate, email verification rate, tier distribution, and SDR workload — update the Daily Digest Summary — and post a structured pipeline health briefing to the sales team and leadership.
+
+ZAP 5 · STEP 1 — Load yesterday's activity from all sheets:
+- Google Sheets "Get Many Rows" from "Prospect Master Log" where Discovery Date >= yesterday
+- Google Sheets "Get Many Rows" from "Survey Send Log" (equivalent: "Dedup Tracker" where First Seen >= yesterday)
+- Google Sheets "Get Many Rows" from "Qualified Pipeline (A-Tier)" where Queued At >= yesterday
+
+ZAP 5 · STEP 2 — Calculate pipeline fill metrics (Code — JavaScript):
+const prospects = JSON.parse(prospects_json);
+const qualified = JSON.parse(qualified_json);
+const today = new Date();
+const yesterday_str = new Date(today-86400000).toLocaleDateString("en-US",{weekday:"long",month:"long",day:"numeric"});
+
+const total_extracted = prospects.length;
+const enriched = prospects.filter(p=>p.fields["Enriched"]==="Y").length;
+const with_email = prospects.filter(p=>p.fields["Email"] && p.fields["Email"].includes("@")).length;
+const verified_email = prospects.filter(p=>p.fields["Email Verified"]==="Y").length;
+const a_tier = prospects.filter(p=>p.fields["ICP Tier"]==="A").length;
+const b_tier = prospects.filter(p=>p.fields["ICP Tier"]==="B").length;
+const c_tier = prospects.filter(p=>p.fields["ICP Tier"]==="C").length;
+const d_tier = prospects.filter(p=>p.fields["ICP Tier"]==="D").length;
+
+// Avg ICP score for A+B tier
+const scored = prospects.filter(p=>p.fields["ICP Score"]);
+const avg_score = scored.length > 0
+  ? Math.round(scored.reduce((s,p)=>s+parseInt(p.fields["ICP Score"]||0),0)/scored.length)
+  : 0;
+
+// Email find rate
+const email_rate = total_extracted > 0 ? Math.round((with_email/total_extracted)*100) : 0;
+const verify_rate = with_email > 0 ? Math.round((verified_email/with_email)*100) : 0;
+
+// By SDR
+const by_sdr = {};
+prospects.filter(p=>["A","B"].includes(p.fields["ICP Tier"]||"")).forEach(p=>{
+  const sdr = p.fields["Assigned SDR"]||"Unassigned";
+  by_sdr[sdr]=(by_sdr[sdr]||0)+1;
+});
+const sdr_breakdown = Object.entries(by_sdr).map(([k,v])=>k.split("@")[0]+": "+v).join(" | ");
+
+// Top industries discovered
+const by_industry = {};
+prospects.forEach(p=>{const ind=p.fields["Industry"]||"Unknown";by_industry[ind]=(by_industry[ind]||0)+1;});
+const top_industries = Object.entries(by_industry).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([k,v])=>k+": "+v).join(", ");
+
+return { yesterday_str, total_extracted, enriched, with_email, verified_email, a_tier, b_tier, c_tier, d_tier, avg_score, email_rate, verify_rate, sdr_breakdown, top_industries };
+
+ZAP 5 · STEP 3 — Update Daily Digest Summary Google Sheet:
+- Google Sheets "Create Row" in "Daily Digest Summary": all calculated metrics
+
+ZAP 5 · STEP 4 — Post digest to Slack #sales-ops:
+- Slack post:
+  "*Daily Pipeline Fill Report — [yesterday_str]*
+  ─────────────────────────────
+  Prospects discovered: [total_extracted] | Enriched: [enriched]
+  Emails found: [with_email] ([email_rate]%) | Verified: [verified_email] ([verify_rate]%)
+  ─────────────────────────────
+  *ICP Tier Breakdown:*
+  🔥 A-Tier (Pipeline): [a_tier] | 📋 B-Tier (Review): [b_tier]
+  📁 C-Tier: [c_tier] | 🗄 D-Tier (Archived): [d_tier]
+  Avg ICP Score: [avg_score]/100
+  ─────────────────────────────
+  SDR Queue: [sdr_breakdown]
+  Top industries: [top_industries]
+  [a_tier === 0 ? '⚠️ No A-tier prospects today — review ICP config or search URLs.' : '✅ ' + a_tier + ' A-tier prospect(s) added to qualified pipeline.']"
+
+ZAP 5 · STEP 5 — Send Gmail digest to sales leadership:
+- Gmail "Send Email" to sales_leadership_email (constant):
+  Subject: "Daily Pipeline Report — [a_tier] A-tier prospects — [yesterday_str]"
+  Body: full digest + links to Qualified Pipeline and Prospect Master Log in Google Sheets
+
+ZAP 5 · STEP 6 — Refresh suppression list for bounced emails:
+- Google Sheets "Get Many Rows" from "Prospect Master Log" where Email Verified = "N" AND Email is populated AND Status = "Contacted" (assumes outreach tracking is added externally)
+- For any hard bounces: add to Suppression List with Type = "Bounced"
+- This step keeps the suppression list current so future discovery runs don't re-enrich known bad emails
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every Phantombuster API call, check HTTP status and response status field; if agent launch returns status = "error" → Slack alert to #sales-ops: "Phantombuster agent [phantom_agent_id] failed to launch — [error message]. Check session cookie validity and agent configuration."; if output polling returns empty data array → log "No profiles returned for [search_name]" and stop gracefully without error — empty results are normal for some searches
+- LinkedIn session cookie expiry is the most common failure mode for Phantombuster agents. The li_at cookie typically lasts 2-6 weeks. When a Phantombuster agent returns a "Session expired" error, the workflow must: (1) Slack DM to the operations owner with instructions to refresh the cookie, (2) pause all scheduled LinkedIn-based searches by setting Active = "N" in Target Search URLs, (3) resume after the cookie is updated. Never attempt to programmatically refresh LinkedIn session cookies — this violates LinkedIn's ToS and can result in account suspension
+- After every Hunter.io API call, check for errors.code in the response; if 429 (rate limit: varies by plan — typically 50/min) → Zapier Delay 60 seconds and retry once; if 422 → "Invalid domain or email format — skipping Hunter enrichment for [full_name]"; if 0 credits remaining → Slack alert "Hunter.io credit limit reached — email enrichment paused. Add credits to resume."
+- After every Apollo API call, check for error field in response; if 401 → "Apollo API key invalid — check credentials"; if 422 → "Apollo could not match this profile — continuing without firmographic data"; if 429 → wait 10 seconds and retry once (Apollo rate limit: 50 req/min on standard plans)
+- Deduplication hash collision: the djb2-style hash used in Zap 2 Step 1 can theoretically produce the same hash for two different LinkedIn URLs (hash collision), though extremely rare. As a secondary dedup check, always compare the full LinkedIn URL directly in Check 2 of Zap 2 Step 2, independent of the hash. The hash is a fast first-pass filter; the URL comparison is the authoritative check
+- ICP scoring drift: the ICP Config tab controls the entire scoring model. If the target_industries or target_tech arrays in Zap 4 Step 2 are hardcoded in the Code step rather than loaded from Google Sheets, they become stale as the ICP evolves. Move these arrays to a dedicated "ICP Target Values" Google Sheets tab and load them dynamically in Zap 4 Step 1 to keep scoring current without editing Zap code
+- Phantombuster LinkedIn scraping operates in a grey area of LinkedIn's Terms of Service. Never scrape more than 25-50 profiles per agent run to stay within LinkedIn's typical rate tolerance. Space runs across the day if scraping multiple search URLs. For Sales Navigator scraping, ensure the LinkedIn account used has a valid Sales Navigator subscription — attempting Sales Nav scrapes on a basic account will immediately trigger LinkedIn security alerts
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the sales ops owner's email address

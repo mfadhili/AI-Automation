@@ -1,0 +1,1701 @@
+
+---------------------------------------
+Automation Name
+CRM Updates
+
+Zapier Prompt
+Build a CRM activity logging automation called "CRM Updates" that automatically captures every sales touchpoint — inbound and outbound emails via Gmail, booked and completed meetings via Calendly, and phone calls via webhook — and logs them as structured activity records in HubSpot, Salesforce, and Pipedrive simultaneously, without any manual data entry from sales reps.
+
+ZAPIER APPS TO USE:
+- Gmail (email sent/received trigger — both inbound and outbound)
+- Calendly (meeting booked + meeting completed triggers)
+- HubSpot (log email activity, log meeting, log call, update contact, update deal stage, create task)
+- Salesforce (log task, update Lead/Contact/Opportunity, create event)
+- Pipedrive (log activity, update person, update deal stage, create follow-up activity)
+- Google Sheets (master activity audit log shared across all three Zaps)
+
+BUILD THIS AS THREE SEPARATE ZAPS — one per activity type — each writing to the same Google Sheet master log and to all three CRMs simultaneously:
+
+===============================================================
+ZAP 1 — EMAIL ACTIVITY LOGGER (Gmail trigger)
+===============================================================
+
+TRIGGER — Gmail: "New Email Matching Search"
+Configure two versions of this Zap:
+  Version A (Outbound): search filter = "from:me -in:drafts -in:spam" — fires when the rep sends an email
+  Version B (Inbound): search filter = "to:me -in:spam is:unread" — fires when a prospect replies
+
+From the Gmail trigger extract and store:
+  email_from, email_to, email_cc, email_subject, email_body_plain (first 2000 characters only — strip HTML tags), email_date, email_thread_id, email_message_id, email_labels (array), gmail_rep_address (the connected Gmail account address)
+
+---
+
+ZAP 1 · STEP 1 — Classify and filter (Zapier Formatter + Filter):
+- Use a Zapier Formatter "Text" step to extract the recipient domain from email_to: split on "@", take segment 2, strip any trailing ">" character
+- Store as prospect_domain
+- Use a Zapier Filter: stop the Zap if prospect_domain matches any internal domain (your own company domain, e.g. "yourcompany.com") — this prevents logging internal emails
+- Use a second Zapier Filter: stop if email_from contains "noreply", "no-reply", "donotreply", "notifications", "automated", "bounce" — prevents logging system emails
+- Use a Zapier Formatter "Text" step to classify email intent from email_subject using keyword detection; store as email_type:
+  - Subject contains "proposal", "quote", "pricing", "contract", "agreement" → email_type = "Proposal Sent"
+  - Subject contains "follow up", "following up", "checking in", "touching base" → email_type = "Follow-Up"
+  - Subject contains "intro", "introduction", "meet", "connect", "reach out" → email_type = "Outreach"
+  - Subject contains "re:", "fwd:" → email_type = "Reply Thread"
+  - Default → email_type = "General Email"
+
+---
+
+ZAP 1 · STEP 2 — CRM contact lookup (run all three in parallel using separate action steps):
+- HubSpot "Find Contact" by email: search using email_to (for outbound) or email_from (for inbound)
+  - If found: store hs_contact_id, hs_associated_deal_id, hs_owner_id
+  - If not found: use HubSpot "Create Contact" with email, extracted first/last name from email display name, and domain; store new hs_contact_id
+- Salesforce "Find Record" (object: Contact or Lead) by email field
+  - If found: store sf_record_id, sf_record_type (Contact or Lead), sf_opportunity_id, sf_owner_id
+  - If not found: create new Salesforce Lead with available data; store sf_record_id
+- Pipedrive "Find Person" by email
+  - If found: store pd_person_id, pd_deal_id, pd_owner_id
+  - If not found: use Pipedrive "Create Person" with email and name; store pd_person_id
+- Use a Zapier Filter after each lookup: if all three CRM lookups return an error simultaneously → write to "CRM Lookup Errors" Google Sheet tab and stop Zap
+
+---
+
+ZAP 1 · STEP 3 — Log email activity to all three CRMs:
+- HubSpot "Create Email Activity":
+  - Associate with: hs_contact_id and hs_associated_deal_id
+  - From: gmail_rep_address
+  - To: email_to
+  - Subject: email_subject
+  - Body: email_body_plain (truncated to 2000 chars)
+  - Activity Type: "Email"
+  - Email Direction: "OUTBOUND" or "INBOUND" based on Zap version
+  - Timestamp: email_date
+- Salesforce "Create Task":
+  - WhoId: sf_record_id
+  - WhatId: sf_opportunity_id (if available)
+  - Subject: "Email: [email_subject]"
+  - Description: email_body_plain
+  - ActivityDate: email_date
+  - Status: "Completed"
+  - Type: "Email"
+  - OwnerId: sf_owner_id
+- Pipedrive "Create Activity":
+  - Person ID: pd_person_id
+  - Deal ID: pd_deal_id (if available)
+  - Type: "email"
+  - Subject: "Email: [email_subject]"
+  - Note: email_body_plain
+  - Due Date: email_date
+  - Done: true
+
+---
+
+ZAP 1 · STEP 4 — Deal stage advancement (conditional):
+- Use a Zapier Filter: only proceed if email_type = "Proposal Sent"
+- HubSpot: Update Deal stage to "Proposal Sent" for hs_associated_deal_id (if deal exists)
+- Salesforce: Update Opportunity Stage to "Proposal/Price Quote" for sf_opportunity_id
+- Pipedrive: Update Deal stage to "Proposal Sent" for pd_deal_id
+- Create a follow-up task in HubSpot: "Follow up on proposal sent to [email_to]", due in 3 business days, assigned to hs_owner_id
+
+---
+
+ZAP 1 · STEP 5 — Append to master activity log (Google Sheets):
+Append a row to a Google Sheet named "CRM Activity Master Log" tab "Emails" with columns:
+  Timestamp | Activity Type | Email Type | Direction | Rep Email | Prospect Email | Prospect Domain | Subject | Body Preview (200 chars) | Thread ID | HubSpot Contact ID | HubSpot Deal ID | Salesforce Record ID | Salesforce Opportunity ID | Pipedrive Person ID | Pipedrive Deal ID | CRM Action Taken | Notes
+
+===============================================================
+ZAP 2 — MEETING LOGGER (Calendly trigger)
+===============================================================
+
+BUILD TWO VERSIONS:
+  Version A: trigger on "Invitee Created" (meeting booked) — log as upcoming meeting
+  Version B: trigger on "Invitee Canceled" — update existing CRM records to cancelled status
+
+From the Calendly trigger extract:
+  invitee_name, invitee_email, invitee_timezone, event_type_name, event_start_time, event_end_time, event_duration_minutes, event_location (Zoom link / phone / in-person), cancellation_reason (if applicable), calendly_event_uuid, rep_email (from the Calendly user connected to this Zap), questions_and_answers (array of form field responses from the Calendly scheduling form)
+
+---
+
+ZAP 2 · STEP 1 — Parse and classify meeting (Zapier Formatter):
+- Use Zapier Formatter "Date/Time" to convert event_start_time to ISO 8601 format and also extract a human-readable version: "Monday, March 24 at 2:00 PM EST"
+- Calculate event_duration_minutes using a Formatter Numbers step if not directly provided
+- Classify meeting_type from event_type_name using keyword matching:
+  - Contains "discovery", "intro", "first call" → meeting_type = "Discovery Call"
+  - Contains "demo", "walkthrough", "product" → meeting_type = "Product Demo"
+  - Contains "follow up", "check-in", "debrief" → meeting_type = "Follow-Up Call"
+  - Contains "proposal", "pricing", "commercial" → meeting_type = "Proposal Review"
+  - Contains "onboarding", "kickoff", "implementation" → meeting_type = "Onboarding"
+  - Default → meeting_type = "General Meeting"
+- Parse questions_and_answers array to extract any answers the prospect gave during scheduling (e.g. company name, number of employees, current tools used) and store as qa_summary string
+
+---
+
+ZAP 2 · STEP 2 — CRM contact lookup (same pattern as Zap 1 Step 2):
+- Search all three CRMs by invitee_email
+- HubSpot: Find or Create Contact; store hs_contact_id, hs_deal_id, hs_owner_id
+- Salesforce: Find or Create Lead/Contact; store sf_record_id, sf_opportunity_id
+- Pipedrive: Find or Create Person; store pd_person_id, pd_deal_id
+
+---
+
+ZAP 2 · STEP 3 — Log meeting to all three CRMs:
+- HubSpot "Create Meeting Activity":
+  - Associate with: hs_contact_id, hs_deal_id
+  - Title: "[meeting_type] with [invitee_name] — [event_type_name]"
+  - Description: "Booked via Calendly. Duration: [event_duration_minutes] mins. Location: [event_location]. Scheduling notes: [qa_summary]"
+  - Start Time: event_start_time (ISO 8601)
+  - End Time: event_end_time
+  - Internal Notes: qa_summary
+  - Owner: hs_owner_id
+- Salesforce "Create Event":
+  - WhoId: sf_record_id
+  - WhatId: sf_opportunity_id
+  - Subject: "[meeting_type]: [invitee_name] — [event_type_name]"
+  - Description: qa_summary + " | Location: " + event_location
+  - StartDateTime: event_start_time
+  - EndDateTime: event_end_time
+  - OwnerId: sf_owner_id
+- Pipedrive "Create Activity":
+  - Type: "meeting"
+  - Person ID: pd_person_id
+  - Deal ID: pd_deal_id
+  - Subject: "[meeting_type] — [invitee_name]"
+  - Note: qa_summary
+  - Due Date: event_start_time (date portion)
+  - Due Time: event_start_time (time portion)
+  - Duration: event_duration_minutes in HH:MM format
+  - Done: false (meeting is upcoming)
+
+---
+
+ZAP 2 · STEP 4 — Deal stage advancement based on meeting type (Zapier Paths):
+Path A — meeting_type = "Discovery Call":
+  - HubSpot: Update Deal stage to "Meeting Scheduled"
+  - Salesforce: Update Opportunity stage to "Needs Analysis"
+  - Pipedrive: Update Deal stage to "Discovery Scheduled"
+
+Path B — meeting_type = "Product Demo":
+  - HubSpot: Update Deal stage to "Demo Scheduled"
+  - Salesforce: Update Opportunity stage to "Value Proposition"
+  - Pipedrive: Update Deal stage to "Demo Scheduled"
+
+Path C — meeting_type = "Proposal Review":
+  - HubSpot: Update Deal stage to "Decision Maker Bought-In"
+  - Salesforce: Update Opportunity stage to "Proposal/Price Quote"
+  - Pipedrive: Update Deal stage to "Proposal Made"
+
+Path D — all other types:
+  - No deal stage change; log meeting only
+
+---
+
+ZAP 2 · STEP 5 — Pre-meeting prep task for rep:
+- HubSpot: Create Task assigned to hs_owner_id:
+  - Title: "Prep for [meeting_type] with [invitee_name] at [Company]"
+  - Due Date: 2 hours before event_start_time
+  - Priority: High
+  - Notes: "Review contact history, last email thread, and deal notes before the call. Scheduling answers: [qa_summary]"
+- Salesforce: Create Task with same content, assigned to sf_owner_id, due 2 hours before event
+- Send Slack DM to rep (use a Google Sheets lookup to map rep_email to rep_slack_id from a "Rep Directory" sheet):
+  "[meeting_type] confirmed with [invitee_name] ([invitee_email]) on [human_readable_time]. Duration: [event_duration_minutes] mins. Location: [event_location]. Their answers: [qa_summary]. CRM updated automatically."
+
+---
+
+ZAP 2 · STEP 6 — Handle cancellations (Version B only):
+- Use a Zapier Filter: only run if trigger is "Invitee Canceled"
+- HubSpot: Update the previously created Meeting Activity — add note "CANCELLED: [cancellation_reason]"; change internal status to cancelled
+- Salesforce: Update the Event — set Description to prepend "CANCELLED: [cancellation_reason]"; set Status to "Not Started"
+- Pipedrive: Update the Activity — set Done = false, add note "Cancelled: [cancellation_reason]"
+- HubSpot: Create a follow-up Task: "Re-engage [invitee_name] — cancelled [meeting_type]", due in 1 business day
+- Send Slack DM to rep: "Meeting with [invitee_name] was cancelled. Reason: [cancellation_reason]. A follow-up task has been created in HubSpot."
+
+---
+
+ZAP 2 · STEP 7 — Append to master log (Google Sheets):
+Append to "CRM Activity Master Log" tab "Meetings":
+  Timestamp | Activity Type | Meeting Type | Rep Email | Invitee Name | Invitee Email | Event Name | Start Time | End Time | Duration (mins) | Location | QA Summary | Cancelled (Y/N) | Cancellation Reason | HubSpot Contact ID | HubSpot Deal ID | Deal Stage Updated To | Salesforce Record ID | Salesforce Event ID | Pipedrive Person ID | Pipedrive Activity ID | Slack Notified | Notes
+
+===============================================================
+ZAP 3 — CALL LOGGER (Webhook / Dialer trigger)
+===============================================================
+
+TRIGGER — Webhook (Catch Hook):
+Any calling tool (Aircall, Dialpad, JustCall, RingCentral, Close, or a custom dialer) sends a POST request to the Zapier webhook URL after a call ends. Build the Zap to accept the following fields:
+  caller_name, caller_email (rep), prospect_name, prospect_phone, prospect_email (if available), call_direction ("inbound" or "outbound"), call_duration_seconds, call_outcome ("connected" / "voicemail" / "no_answer" / "busy" / "wrong_number"), call_recording_url (if available), call_notes (rep's post-call notes if the dialer supports them), call_timestamp, call_id (unique ID from the dialer)
+
+---
+
+ZAP 3 · STEP 1 — Normalize and classify (Zapier Formatter + Code):
+- Use Formatter to convert call_duration_seconds to a readable format: e.g. "4 mins 32 secs"
+- Use a Zapier Code step (JavaScript) to assign a call_quality_flag:
+  const secs = parseInt(call_duration_seconds) || 0;
+  const outcome = (call_outcome || "").toLowerCase();
+  let quality = "";
+  if (outcome === "connected" && secs >= 180) quality = "Meaningful Conversation";
+  else if (outcome === "connected" && secs >= 30 && secs < 180) quality = "Brief Contact";
+  else if (outcome === "connected" && secs < 30) quality = "Accidental / Hung Up";
+  else if (outcome === "voicemail") quality = "Voicemail Left";
+  else if (outcome === "no_answer") quality = "No Answer";
+  else quality = "Other";
+  return { call_quality_flag: quality };
+- Use a Zapier Filter: if call_outcome is "wrong_number" → log to Google Sheet only, skip all CRM updates, stop Zap
+
+---
+
+ZAP 3 · STEP 2 — CRM contact lookup by phone or email:
+- HubSpot "Find Contact": search by prospect_email first; if not found, search by prospect_phone
+  - If found: store hs_contact_id, hs_deal_id, hs_owner_id
+  - If not found: create contact with prospect_name, prospect_email, prospect_phone; store hs_contact_id
+- Salesforce "Find Record" (Contact or Lead): search by Email, then by Phone if email unavailable
+  - If found: store sf_record_id, sf_opportunity_id
+  - If not found: create Lead; store sf_record_id
+- Pipedrive "Find Person" by email or phone
+  - If found: store pd_person_id, pd_deal_id
+  - If not found: create Person; store pd_person_id
+
+---
+
+ZAP 3 · STEP 3 — Log call to all three CRMs:
+- HubSpot "Create Call Activity":
+  - Associate with: hs_contact_id, hs_deal_id
+  - Call Direction: call_direction (INBOUND / OUTBOUND)
+  - Call Duration: call_duration_seconds
+  - Call Body / Notes: "Outcome: [call_outcome]. Quality: [call_quality_flag]. Duration: [duration_readable]. Notes: [call_notes]. Recording: [call_recording_url]"
+  - Call Status: "COMPLETED"
+  - Timestamp: call_timestamp
+- Salesforce "Create Task":
+  - WhoId: sf_record_id
+  - WhatId: sf_opportunity_id
+  - Subject: "Call: [call_direction] — [call_outcome] — [prospect_name]"
+  - Description: "Quality: [call_quality_flag]. Duration: [duration_readable]. Notes: [call_notes]. Recording URL: [call_recording_url]"
+  - Status: "Completed"
+  - Type: "Call"
+  - ActivityDate: call_timestamp (date only)
+- Pipedrive "Create Activity":
+  - Type: "call"
+  - Person ID: pd_person_id
+  - Deal ID: pd_deal_id
+  - Subject: "[call_direction] Call — [call_outcome] — [prospect_name]"
+  - Note: "Quality: [call_quality_flag]. Duration: [duration_readable]. Rep notes: [call_notes]."
+  - Due Date: call_timestamp (date portion)
+  - Done: true
+
+---
+
+ZAP 3 · STEP 4 — Post-call follow-up task (conditional on call quality):
+Use a Zapier Paths step:
+
+Path A — call_quality_flag = "Meaningful Conversation":
+  - HubSpot: Create Task "Follow up with [prospect_name] after call", due in 1 business day, Priority = High, assigned to hs_owner_id
+  - Salesforce: Create Task with same content
+  - Pipedrive: Create Activity type "task", subject "Post-call follow-up — [prospect_name]", due tomorrow
+  - Send Slack DM to rep (via Google Sheets rep directory lookup): "Connected call logged for [prospect_name]. Duration: [duration_readable]. Quality: Meaningful Conversation. A follow-up task is due tomorrow in all CRMs. Recording: [call_recording_url]"
+
+Path B — call_quality_flag = "Voicemail Left":
+  - HubSpot: Create Task "Re-attempt call or send email to [prospect_name]", due in 2 business days, Priority = Medium
+  - Salesforce and Pipedrive: same task creation
+  - No Slack DM — log to sheet only
+
+Path C — call_quality_flag = "No Answer" or "Brief Contact":
+  - HubSpot: Create Task "Call [prospect_name] again", due in 1 business day, Priority = Low
+  - No Slack DM — log to sheet only
+
+Path D — all other outcomes:
+  - No task created
+  - Log to sheet only
+
+---
+
+ZAP 3 · STEP 5 — Append to master log (Google Sheets):
+Append to "CRM Activity Master Log" tab "Calls":
+  Timestamp | Call ID | Direction | Rep Name | Rep Email | Prospect Name | Prospect Email | Prospect Phone | Duration (secs) | Duration (readable) | Outcome | Quality Flag | Call Notes | Recording URL | HubSpot Contact ID | HubSpot Deal ID | Salesforce Record ID | Pipedrive Person ID | Pipedrive Deal ID | Follow-Up Task Created | Slack Notified | Notes
+
+===============================================================
+SHARED MASTER LOG — GOOGLE SHEETS STRUCTURE
+===============================================================
+Create a Google Sheet named "CRM Activity Master Log" with four tabs:
+  1. "Emails" — populated by Zap 1
+  2. "Meetings" — populated by Zap 2
+  3. "Calls" — populated by Zap 3
+  4. "Errors" — populated by all three Zaps on failure
+
+Also create a fifth tab named "Rep Activity Summary" with these columns:
+  Rep Email | Total Emails Logged (7d) | Total Meetings Logged (7d) | Total Calls Logged (7d) | Total Activities (7d) | Avg Call Duration | Meeting Show Rate | Last Activity Timestamp
+This tab is updated by a separate scheduled Zap (see below).
+
+===============================================================
+ZAP 4 — WEEKLY REP ACTIVITY DIGEST (Scheduled trigger)
+===============================================================
+TRIGGER: Schedule — every Monday at 7:30 AM
+
+- Read all three tabs of "CRM Activity Master Log" filtered to the past 7 days
+- Use a Zapier Code step (JavaScript) to aggregate per-rep metrics:
+  - Total emails sent/received per rep
+  - Total meetings booked per rep
+  - Total calls made per rep + breakdown by outcome (connected / voicemail / no answer)
+  - Average call duration per rep (meaningful conversations only)
+  - Total activities per rep
+  - Most active day of the week per rep
+- Update the "Rep Activity Summary" tab with the calculated values
+- Send a formatted Gmail digest to sales leadership with:
+  - Team total activities (emails + meetings + calls)
+  - Per-rep activity breakdown table
+  - Top performer by total activity volume
+  - Lowest activity rep flagged for manager review
+  - Any reps with zero activity in the past 7 days highlighted
+- Post a condensed team summary to Slack channel #sales-activity
+
+===============================================================
+GLOBAL ERROR HANDLING (apply to all Zaps):
+===============================================================
+- After every CRM action step (HubSpot, Salesforce, Pipedrive), add a Zapier Filter to verify the action returned a valid record ID; if empty or error → write to the "Errors" tab of the master log with: Timestamp, Zap Name, Step That Failed, Error Message, Raw Input Data, and Prospect Email
+- If HubSpot action fails but Salesforce and Pipedrive succeed → log partial success in Notes column; do not stop Zap
+- If all three CRM actions fail for a single record → send immediate Slack alert to #ops-alerts channel: "CRM update failed for [prospect_name / prospect_email]. Zap: [Zap Name]. Step: [Step Name]. Check the Errors tab in CRM Activity Master Log."
+- Add a Zapier Delay "Wait" step of 30 seconds before retrying any failed CRM action once; if retry also fails → log and alert without further retries
+- All Zaps should have Zapier's built-in error notifications enabled, set to alert the automation owner by email on any Zap error
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Follow-ups
+
+Zapier Prompt
+Build a behaviour-triggered follow-up automation called "Follow-ups" that monitors prospect engagement signals across HubSpot, Mailchimp, Gmail, and Pipedrive — and automatically fires personalised follow-up sequences via Gmail and Mailchimp, creates CRM tasks, advances deal stages, and alerts reps via Slack — so no deal ever goes cold due to a missed touchpoint.
+
+ZAPIER APPS TO USE:
+- HubSpot (contact lookup, property updates, task creation, deal stage updates, sequence enrolment, email activity trigger)
+- Mailchimp (email open trigger, link click trigger, campaign activity, subscriber tag updates, add to audience)
+- Gmail (send personalised email, thread reply, label application)
+- Pipedrive (deal lookup, activity creation, deal stage update, person update)
+- Slack (direct message to rep, channel post to #sales-followups)
+- Google Sheets (master follow-up log, suppression list, rep directory)
+
+BUILD AS FIVE SEPARATE ZAPS — each triggered by a distinct prospect behaviour signal. All five write to the same Google Sheet master log and update all connected CRMs.
+
+SUPPRESSION RULES (apply to ALL five Zaps before any follow-up is sent):
+Before executing any follow-up action, every Zap must first run these three suppression checks using Zapier Lookup steps against a Google Sheet named "Follow-up Suppression List" with columns: Email, Suppression Reason, Date Added:
+  1. Check if the prospect's email is on the suppression list — if found → stop Zap immediately, log "Suppressed" in master log
+  2. Check HubSpot contact property "Unsubscribed" = true — if true → stop Zap, log "Unsubscribed"
+  3. Check HubSpot contact property "Active Sequence" — if a sequence name is already populated → stop Zap, log "Already in sequence" to prevent double-enrolment
+Only proceed past suppression checks if all three return clear.
+
+PERSONALISATION VARIABLES (resolve these for every Zap before sending any email or Slack message):
+Use HubSpot "Get Contact" action to retrieve: first_name, last_name, company_name, job_title, hs_deal_name, hs_deal_stage, hs_last_activity_date, hs_lead_score, hs_owner_name, hs_owner_email, hs_lifecycle_stage
+Use Pipedrive "Get Deal" action to retrieve: pd_deal_title, pd_deal_stage, pd_deal_value, pd_expected_close_date, pd_last_activity_note
+Use a Zapier Formatter step to calculate days_since_last_activity: subtract hs_last_activity_date from today's date, output as integer
+These variables must be available to every email template and Slack message in the Zap.
+
+===============================================================
+ZAP 1 — EMAIL OPENED FOLLOW-UP
+Trigger: prospect opens a tracked email but does not reply within 24 hours
+===============================================================
+
+TRIGGER — Mailchimp "New Campaign Subscriber Activity" (activity type: open)
+OR HubSpot "Contact Property Change" where property = "Recent Open Date" changes to today's date
+Extract: subscriber_email, campaign_name, campaign_id, open_timestamp, open_count (total times opened), email_client (if available)
+
+ZAP 1 · STEP 1 — Qualify the open signal (Zapier Filter + Code):
+- Use a Zapier Filter: only proceed if open_count >= 2 OR if this is the first open on a campaign tagged "High Priority" — single opens on low-priority campaigns do not trigger follow-up
+- Use a Zapier Code step (JavaScript) to assess signal strength:
+  const opens = parseInt(open_count) || 1;
+  const campaignName = (campaign_name || "").toLowerCase();
+  let signal = "";
+  if (opens >= 3) signal = "Hot Signal";
+  else if (opens === 2) signal = "Warm Signal";
+  else if (campaignName.includes("proposal") || campaignName.includes("demo") || campaignName.includes("pricing")) signal = "Warm Signal";
+  else signal = "Mild Signal";
+  return { open_signal: signal };
+- Use a Zapier Filter: if open_signal = "Mild Signal" → stop Zap (do not follow up on casual single opens)
+
+ZAP 1 · STEP 2 — Add Zapier Delay "Wait" step: delay 24 hours from open_timestamp before proceeding
+This ensures the follow-up only fires if the prospect has NOT replied within 24 hours of opening.
+
+ZAP 1 · STEP 3 — Check for reply in HubSpot (suppression):
+- HubSpot "Get Contact" — check property "Recent Reply Date" or last email activity timestamp
+- Use a Zapier Filter: if a reply was received after open_timestamp → stop Zap (prospect already replied, no follow-up needed)
+- Also run all three suppression checks from the global suppression rules above
+
+ZAP 1 · STEP 4 — Send personalised follow-up email via Gmail:
+- Use Gmail "Send Email" action
+- To: subscriber_email
+- From: hs_owner_email (the assigned rep's Gmail, connected via their account)
+- Subject line logic using Zapier Formatter:
+  - If open_signal = "Hot Signal": "Quick question, [first_name]"
+  - If open_signal = "Warm Signal": "Saw you had a look, [first_name] — happy to help"
+- Body (plain text, personalised):
+  "Hi [first_name],
+
+  I noticed you had a chance to look at what I sent over about [hs_deal_name or campaign_name]. Wanted to check in and see if you had any questions or if now's still a good time to connect.
+
+  Happy to jump on a quick 15-minute call this week — just let me know what works.
+
+  [hs_owner_name]"
+- Apply Gmail label "Follow-up Sent — Open Trigger" to the sent email
+- Set Reply-To: hs_owner_email
+
+ZAP 1 · STEP 5 — CRM updates:
+- HubSpot: Create Task "Follow up sent — open signal [open_signal]" on the contact, due in 2 business days, assigned to hs_owner_id, Priority = Medium
+- HubSpot: Update contact property "Last Follow-up Date" = today, "Last Follow-up Trigger" = "Email Open"
+- HubSpot: Update contact property "Active Sequence" = "Open Signal Follow-up"
+- Mailchimp: Add tag "Follow-up Sent — Open" to the subscriber
+- Pipedrive: Create Activity type "email", subject "Follow-up sent — email open signal", person = pd_person_id, deal = pd_deal_id, done = true
+- Slack DM to rep (look up rep_slack_id from "Rep Directory" Google Sheet using hs_owner_email as key):
+  "Follow-up sent to [first_name] [last_name] at [company_name] — they opened your email [open_count] time(s). Signal: [open_signal]. Email just sent automatically. Deal: [hs_deal_name]. Stage: [hs_deal_stage]."
+
+ZAP 1 · STEP 6 — Append to master log (Google Sheets "Follow-up Master Log", tab "Opens"):
+  Timestamp | Trigger | Prospect Email | Prospect Name | Company | Deal Name | Deal Stage | Open Count | Open Signal | Follow-up Sent (Y/N) | Email Subject Used | Rep Name | Suppressed (Y/N) | Suppression Reason | HubSpot Contact ID | Pipedrive Deal ID | Slack Notified | Notes
+
+===============================================================
+ZAP 2 — LINK CLICKED FOLLOW-UP
+Trigger: prospect clicks a tracked link in an email (pricing page, case study, proposal, demo booking link)
+===============================================================
+
+TRIGGER — Mailchimp "New Subscriber Activity" (activity type: click)
+OR HubSpot "Contact Property Change" where property = "Recent Click Date" changes to today
+Extract: subscriber_email, clicked_url, campaign_name, click_timestamp
+
+ZAP 2 · STEP 1 — Classify the clicked link (Zapier Code — JavaScript):
+const url = (clicked_url || "").toLowerCase();
+let click_intent = "";
+let urgency = "";
+if (url.includes("pricing") || url.includes("plans") || url.includes("quote")) {
+  click_intent = "Pricing Page"; urgency = "High";
+} else if (url.includes("demo") || url.includes("book") || url.includes("schedule") || url.includes("calendly")) {
+  click_intent = "Demo / Booking Link"; urgency = "High";
+} else if (url.includes("case-study") || url.includes("customer") || url.includes("success-story")) {
+  click_intent = "Case Study"; urgency = "Medium";
+} else if (url.includes("proposal") || url.includes("contract") || url.includes("agreement")) {
+  click_intent = "Proposal Document"; urgency = "High";
+} else if (url.includes("features") || url.includes("product") || url.includes("how-it-works")) {
+  click_intent = "Product Research"; urgency = "Medium";
+} else {
+  click_intent = "General Link"; urgency = "Low";
+}
+return { click_intent, urgency };
+- Use a Zapier Filter: if urgency = "Low" → stop Zap (do not follow up on low-intent link clicks)
+- Run all three suppression checks
+
+ZAP 2 · STEP 2 — Zapier Delay "Wait" step: 1 hour delay if urgency = "High"; 4 hour delay if urgency = "Medium"
+This gives the prospect time to take action themselves (e.g. book a demo) before the automated follow-up fires.
+
+ZAP 2 · STEP 3 — Check if prospect self-converted during the delay:
+- HubSpot "Get Contact" — check if a meeting was booked (property "Number of Meetings Booked" increased) or a form was submitted after click_timestamp
+- Pipedrive: check if deal stage advanced after click_timestamp
+- Use a Zapier Filter: if either check shows a conversion action → stop Zap (prospect already acted, no follow-up needed)
+
+ZAP 2 · STEP 4 — Send hyper-personalised follow-up email via Gmail based on click_intent:
+
+If click_intent = "Pricing Page":
+  Subject: "Pricing questions, [first_name]?"
+  Body: "Hi [first_name], I noticed you were checking out our pricing — happy to walk you through which plan makes most sense for a team like [company_name]. Takes 15 minutes. Want to find a time this week? [hs_owner_name]"
+
+If click_intent = "Demo / Booking Link":
+  Subject: "Let's get that demo on the calendar, [first_name]"
+  Body: "Hi [first_name], I saw you were looking at booking a demo — I'd love to show you how [company_name] could use this. Here's my direct link: [calendly_link]. [hs_owner_name]"
+  (Store rep's Calendly link in the "Rep Directory" Google Sheet and retrieve it via Zapier Lookup)
+
+If click_intent = "Case Study":
+  Subject: "Thought this might be relevant, [first_name]"
+  Body: "Hi [first_name], glad the case study resonated. The results [Company in case study] saw are pretty typical for teams at [company_name]'s stage. Happy to share more context — worth a quick call? [hs_owner_name]"
+
+If click_intent = "Proposal Document":
+  Subject: "Wanted to check in on the proposal, [first_name]"
+  Body: "Hi [first_name], just checking in to see if you had a chance to look through the proposal and if there's anything you'd like to clarify or discuss. Happy to jump on a call. [hs_owner_name]"
+
+If click_intent = "Product Research":
+  Subject: "Any questions on how it works, [first_name]?"
+  Body: "Hi [first_name], noticed you were exploring the product — happy to answer any questions or set up a quick walk-through tailored to [company_name]. [hs_owner_name]"
+
+ZAP 2 · STEP 5 — CRM + Slack updates:
+- HubSpot: Update deal stage based on click_intent:
+  - "Pricing Page" or "Proposal Document" → advance to "Decision Maker Bought-In" if current stage is lower
+  - "Demo / Booking Link" → advance to "Demo Scheduled"
+  - "Case Study" or "Product Research" → no stage change; add note to contact record
+- HubSpot: Create Task "Review link click follow-up response from [first_name]", due 2 business days, Priority = High for urgency "High"; Medium for "Medium"
+- HubSpot: Set contact property "Last Follow-up Trigger" = "Link Click — [click_intent]"
+- Pipedrive: Create Activity type "email", mark done = true, add note with click_intent and clicked_url
+- Mailchimp: Add tag "Follow-up Sent — Link Click — [click_intent]"
+- Slack DM to rep: "HOT SIGNAL: [first_name] [last_name] at [company_name] clicked [click_intent]. Follow-up email sent automatically. Deal: [hs_deal_name] | Stage: [hs_deal_stage] | Urgency: [urgency]. Clicked URL: [clicked_url]."
+- If urgency = "High": also post to Slack channel #sales-followups: "[first_name] at [company_name] clicked [click_intent] — rep [hs_owner_name] notified."
+
+ZAP 2 · STEP 6 — Append to master log (tab "Clicks"):
+  Timestamp | Trigger | Prospect Email | Prospect Name | Company | Deal Name | Deal Stage | Clicked URL | Click Intent | Urgency | Delay Applied | Self-Converted During Delay | Follow-up Sent | Subject Used | Rep Name | Deal Stage Updated To | HubSpot Contact ID | Pipedrive Deal ID | Slack Notified | Notes
+
+===============================================================
+ZAP 3 — NO REPLY FOLLOW-UP
+Trigger: rep sent an email but prospect has not replied after 3 business days
+===============================================================
+
+TRIGGER — Schedule: runs every weekday at 8:00 AM
+This Zap scans all open HubSpot contacts where an outbound email was sent 3+ business days ago with no reply.
+
+ZAP 3 · STEP 1 — Identify stale contacts (HubSpot + Zapier Code):
+- HubSpot "Search Contacts" with filters:
+  - "Last Outbound Email Date" is known AND is more than 3 days ago
+  - "Last Reply Date" is unknown OR is before "Last Outbound Email Date"
+  - "Active Sequence" property is empty (not already in a sequence)
+  - "Lifecycle Stage" = "Lead" or "Marketing Qualified Lead" or "Sales Qualified Lead"
+  - "Unsubscribed" = false
+- Use a Zapier Formatter "Date/Time" step to calculate exact days_since_last_email for each result
+- Use a Zapier Code step to cap the batch at 50 contacts per run to avoid Zap timeouts; store as contacts_batch array
+
+ZAP 3 · STEP 2 — Loop through each stale contact (Zapier Looping by Zapier):
+For each contact in contacts_batch, run the following steps:
+  a. Run all three suppression checks against the suppression list and HubSpot properties
+  b. Retrieve all personalisation variables via HubSpot "Get Contact"
+  c. Retrieve Pipedrive deal data via Pipedrive "Find Deal" by contact email
+  d. Use a Zapier Code step to select the correct follow-up template based on days_since_last_email:
+     - 3 days: send "Touch 2 — Gentle Check-in"
+     - 6 days: send "Touch 3 — Value Add"
+     - 10 days: send "Touch 4 — Break-up Email"
+     - 14+ days: add to suppression list with reason "Max touches reached — move to long-term nurture"; stop loop for this contact
+
+ZAP 3 · STEP 3 — Send follow-up email via Gmail based on touch number:
+
+Touch 2 — Gentle Check-in (day 3):
+  Subject: "Still on your radar, [first_name]?"
+  Body: "Hi [first_name], just circling back in case my last message got buried. Still happy to explore whether this makes sense for [company_name] — no pressure. Worth a quick reply? [hs_owner_name]"
+
+Touch 3 — Value Add (day 6):
+  Subject: "Something that might be useful, [first_name]"
+  Body: "Hi [first_name], I'll keep this short — I thought this [relevant resource / case study / insight relevant to their industry] might be worth a look for a team like [company_name]. If the timing's off, just say the word and I'll check back in a few months. [hs_owner_name]"
+  Attach or link a relevant resource stored in a "Resource Library" Google Sheet, looked up by the contact's industry tag from HubSpot.
+
+Touch 4 — Break-up Email (day 10):
+  Subject: "Should I close the loop, [first_name]?"
+  Body: "Hi [first_name], I've reached out a few times and haven't heard back — I completely understand if the timing isn't right or the fit isn't there. I'll go ahead and close this out unless I hear from you. Either way, wishing you and the team at [company_name] all the best. [hs_owner_name]"
+
+ZAP 3 · STEP 4 — CRM updates per contact per loop:
+- HubSpot: Log outbound email activity on the contact with subject, body preview, touch number, and timestamp
+- HubSpot: Update property "Follow-up Touch Number" = current touch number (2, 3, or 4)
+- HubSpot: Update property "Last Follow-up Date" = today
+- HubSpot: If touch number = 4 → update Lifecycle Stage to "Other" and add contact to a HubSpot static list "Break-up Email Sent — Pending Re-engagement"
+- Pipedrive: Create Activity type "email", subject = "Automated follow-up Touch [touch_number]", done = true
+- Pipedrive: If touch number = 4 → update Deal Stage to "Unresponsive — Needs Manual Review"
+- Mailchimp: Add tag "No Reply Follow-up — Touch [touch_number]"
+- Slack: If touch number = 4 → send DM to rep: "Break-up email sent to [first_name] at [company_name]. If you want to keep pursuing this deal manually, now's the time to step in. Deal: [hs_deal_name]."
+- Slack: Post a daily batch summary at end of run to #sales-followups: "No-reply follow-up run complete. [N] contacts touched today. Breakdown: Touch 2: [n], Touch 3: [n], Touch 4: [n]. Break-up emails sent: [n]."
+
+ZAP 3 · STEP 5 — Append each contact to master log (tab "No Reply"):
+  Timestamp | Prospect Email | Prospect Name | Company | Deal Name | Days Since Last Email | Touch Number | Template Sent | Suppressed | Suppression Reason | Gmail Subject | HubSpot Contact ID | Pipedrive Deal ID | Lifecycle Stage Updated | Slack Notified | Notes
+
+===============================================================
+ZAP 4 — DEAL STALL FOLLOW-UP
+Trigger: a Pipedrive deal has not advanced stages in 7+ days
+===============================================================
+
+TRIGGER — Schedule: runs every weekday at 9:00 AM
+
+ZAP 4 · STEP 1 — Find stalled deals in Pipedrive:
+- Pipedrive "Search Deals" filtered by:
+  - Status = "open"
+  - Stage "Last Changed" is more than 7 days ago
+  - Expected close date is in the future (deal is not already past due)
+- For each stalled deal, extract: pd_deal_id, pd_deal_title, pd_deal_stage, pd_deal_value, pd_person_id, pd_person_email, pd_owner_id, pd_last_activity_date, pd_expected_close_date
+- Use a Zapier Code step to calculate days_stalled = today minus pd_last_activity_date (integer, days)
+
+ZAP 4 · STEP 2 — Retrieve personalisation variables:
+- Pipedrive "Get Person" using pd_person_id → extract first_name, last_name, company_name, job_title
+- HubSpot "Find Contact" by pd_person_email → extract hs_contact_id, hs_owner_name, hs_owner_email, hs_lead_score, hs_deal_stage
+- Run all three suppression checks
+
+ZAP 4 · STEP 3 — Classify stall severity (Zapier Code — JavaScript):
+const days = parseInt(days_stalled) || 0;
+const value = parseFloat(pd_deal_value) || 0;
+let stall_level = "";
+let action = "";
+if (days >= 21) { stall_level = "Critical Stall"; action = "Escalate to manager + send re-engagement email"; }
+else if (days >= 14) { stall_level = "Serious Stall"; action = "Send re-engagement email + Slack DM rep"; }
+else if (days >= 7) { stall_level = "Moderate Stall"; action = "Slack DM rep only"; }
+else { stall_level = "On Track"; action = "No action"; }
+// Boost severity for high-value deals
+if (value >= 10000 && days >= 7) stall_level = "Serious Stall";
+if (value >= 50000 && days >= 5) stall_level = "Critical Stall";
+return { stall_level, stall_action: action };
+- Use a Zapier Filter: if stall_level = "On Track" → stop loop for this deal
+
+ZAP 4 · STEP 4 — Execute action based on stall_level (Zapier Paths):
+
+Path A — "Moderate Stall" (7–13 days):
+  - Slack DM to rep: "Deal alert: [pd_deal_title] with [first_name] at [company_name] has been stuck in '[pd_deal_stage]' for [days_stalled] days. Deal value: $[pd_deal_value]. Expected close: [pd_expected_close_date]. Time to nudge — no automated email sent yet."
+  - HubSpot: Create Task "Check in on stalled deal — [pd_deal_title]", due today, Priority = Medium
+  - Pipedrive: Create Activity type "task", subject "Deal stall check-in — [days_stalled] days in [pd_deal_stage]", due today, assigned to pd_owner_id
+
+Path B — "Serious Stall" (14–20 days):
+  - Send re-engagement email via Gmail:
+    Subject: "Still moving forward, [first_name]?"
+    Body: "Hi [first_name], I wanted to check in on [pd_deal_title] — we've been quiet for a bit and I want to make sure we haven't lost momentum. Is there anything on your end causing a delay, or is there something I can do to help move this forward? Happy to jump on a quick call. [hs_owner_name]"
+  - HubSpot: Create Task "URGENT: Re-engage stalled deal [pd_deal_title]", due today, Priority = High
+  - Pipedrive: Update deal "Last Activity" with note "Re-engagement email sent automatically — [days_stalled] day stall"
+  - Slack DM to rep with full context: deal name, value, stage, days stalled, email sent confirmation
+
+Path C — "Critical Stall" (21+ days or high-value override):
+  - Send re-engagement email via Gmail (same template as Serious Stall but with more urgency)
+  - HubSpot: Create Task for rep AND create a separate Task assigned to rep's manager (look up manager email from "Rep Directory" Google Sheet, manager HubSpot user ID from same sheet)
+  - Pipedrive: Flag deal with label "At Risk"
+  - Slack DM to rep + separate Slack DM to rep's manager: "CRITICAL: Deal [pd_deal_title] ($[pd_deal_value]) has stalled for [days_stalled] days in stage '[pd_deal_stage]'. Prospect: [first_name] at [company_name]. Re-engagement email sent. Manager review recommended."
+  - Post to Slack channel #sales-followups: "At-risk deal flagged: [pd_deal_title] — [days_stalled] days stalled. Owner: [hs_owner_name]. Action required."
+
+ZAP 4 · STEP 5 — Append to master log (tab "Deal Stalls"):
+  Timestamp | Deal Title | Deal Value | Deal Stage | Days Stalled | Stall Level | Action Taken | Prospect Name | Prospect Email | Company | Expected Close Date | Email Sent (Y/N) | HubSpot Task Created | Pipedrive Activity Created | Manager Notified | Slack Notified | Notes
+
+===============================================================
+ZAP 5 — MEETING NO-SHOW FOLLOW-UP
+Trigger: a Calendly meeting occurs but the prospect does not join
+===============================================================
+
+TRIGGER — Calendly "Invitee No Show" event webhook (if supported by Calendly plan)
+OR Schedule trigger: runs 30 minutes after a meeting end time and checks HubSpot "Meeting Outcome" property = "No Show"
+Extract: invitee_name, invitee_email, event_type_name, event_start_time, event_end_time, rep_email, calendly_event_uuid
+
+ZAP 5 · STEP 1 — Confirm no-show and suppress if attended:
+- HubSpot "Get Contact" by invitee_email: check meeting activity logged after event_start_time
+- Use a Zapier Filter: if meeting outcome = "Completed" or call duration > 0 logged after event_start_time → prospect attended; stop Zap
+- Run all three suppression checks
+
+ZAP 5 · STEP 2 — Delay and immediate outreach (Zapier Delay 15 minutes):
+Wait 15 minutes after the meeting end time before sending — this accounts for prospects who join late.
+After delay, re-check HubSpot meeting outcome. If still "No Show" → proceed.
+
+ZAP 5 · STEP 3 — Send no-show follow-up email via Gmail:
+Subject: "Sorry we missed each other, [first_name]"
+Body: "Hi [first_name],
+
+It looks like we missed each other for our [event_type_name] today. No worries at all — things come up.
+
+I'd love to find another time that works better for you. Here's my booking link: [rep_calendly_link] — feel free to grab any slot that suits.
+
+[hs_owner_name]"
+
+- Use Gmail "Send Email" — from rep's connected Gmail account (rep_email)
+- Apply label "No-Show Follow-up Sent"
+- CC no one; keep it personal and low friction
+
+ZAP 5 · STEP 4 — Second no-show follow-up (Zapier Delay 48 hours — runs after Step 3):
+If no reply received within 48 hours of Step 3 email (check HubSpot "Recent Reply Date"):
+- Send second email via Gmail:
+  Subject: "One more try, [first_name]"
+  Body: "Hi [first_name], I wanted to try one more time — I know schedules get hectic. If the timing or fit has changed, no worries at all, just let me know. Otherwise, here's my link to rebook: [rep_calendly_link]. [hs_owner_name]"
+
+ZAP 5 · STEP 5 — CRM updates:
+- HubSpot: Update Meeting Activity — set outcome to "No Show"; add note "No-show follow-up email sent automatically [N] minutes after scheduled end time"
+- HubSpot: Create Task "Re-engage no-show — [first_name] at [company_name]", due today, Priority = High, assigned to hs_owner_id
+- HubSpot: Update contact property "Last Follow-up Trigger" = "No Show"
+- Pipedrive: Create Activity type "call", subject "No-show — rescheduling needed", note = "Prospect did not attend [event_type_name] at [event_start_time]. Follow-up email sent automatically.", done = true
+- Pipedrive: Update deal note with no-show record
+- Slack DM to rep immediately (before delay): "[first_name] [last_name] at [company_name] did not join the [event_type_name] scheduled for [event_start_time]. Follow-up email will be sent in 15 minutes automatically. A task has been created to reschedule."
+
+ZAP 5 · STEP 6 — Append to master log (tab "No Shows"):
+  Timestamp | Invitee Name | Invitee Email | Company | Event Type | Scheduled Time | No-Show Confirmed | Follow-up Email 1 Sent | Follow-up Email 2 Sent | Reply Received | HubSpot Task Created | Pipedrive Activity Updated | Rep Email | Rep Slack Notified | Calendly Event UUID | Notes
+
+===============================================================
+SHARED MASTER LOG — GOOGLE SHEETS STRUCTURE
+===============================================================
+Create a Google Sheet named "Follow-up Master Log" with six tabs:
+  1. "Opens" — Zap 1 output
+  2. "Clicks" — Zap 2 output
+  3. "No Reply" — Zap 3 output
+  4. "Deal Stalls" — Zap 4 output
+  5. "No Shows" — Zap 5 output
+  6. "Suppressed" — all contacts stopped by suppression checks, with reason
+
+Create a seventh tab "Weekly Summary" updated by a scheduled digest Zap (ZAP 6):
+
+ZAP 6 — WEEKLY FOLLOW-UP PERFORMANCE DIGEST (Scheduled)
+TRIGGER: Schedule — every Monday at 7:00 AM
+- Read all five active tabs from "Follow-up Master Log" filtered to last 7 days
+- Use a Zapier Code step to calculate:
+  - Total follow-up emails sent by trigger type
+  - Total suppressed contacts (and top suppression reasons)
+  - Reply rate per trigger type (requires checking HubSpot "Recent Reply Date" against follow-up sent timestamps)
+  - Deal stage advancement events triggered by follow-ups (count deals where stage changed within 48 hours of a follow-up send)
+  - No-show reschedule rate (count of no-shows that resulted in a new Calendly booking)
+  - Break-up emails sent vs deals manually recovered afterward
+  - Top performing follow-up template by reply rate
+- Send formatted Gmail digest to sales leadership
+- Post condensed summary to Slack #sales-followups channel
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- Add a Zapier Filter after every Gmail "Send Email" action confirming the email was accepted (non-empty Message ID returned); if empty → log to "Errors" tab, alert rep via Slack DM
+- Add a Zapier Filter after every HubSpot write action confirming a Contact or Task ID was returned; if empty → log error without stopping Zap; continue with remaining CRM writes
+- If Pipedrive action fails → log to Errors tab with deal ID and step name; do not stop Zap
+- If Mailchimp tag action fails → log to Errors tab; do not stop Zap
+- If Slack DM fails (invalid user ID) → fall back to posting to #sales-followups channel instead
+- All five Zaps must have Zapier's built-in error notification emails enabled, directed to the automation owner
+- Add a Zapier Filter at the start of every Zap confirming at least one of (hs_contact_id OR pd_person_id) is non-empty before proceeding to any CRM write or email send
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Deal Tracking
+
+Zapier Prompt
+Build a deal tracking automation called "Deal Tracking" that continuously monitors the sales pipeline across Salesforce, HubSpot, and Pipedrive — detecting stalled deals, close date slippage, stage regressions, and health deterioration — then automatically alerts reps via Slack with specific next-best-action prompts, creates CRM tasks, escalates to managers where needed, and maintains a unified Google Sheets pipeline log for leadership reporting.
+
+ZAPIER APPS TO USE:
+- Salesforce (search opportunities, get opportunity, update opportunity, create task, update stage)
+- HubSpot (search deals, get deal, update deal properties, create task, update deal stage, get contact)
+- Pipedrive (search deals, get deal, update deal, create activity, update stage)
+- Slack (direct message to rep, direct message to manager, post to #sales-pipeline, post to #sales-alerts)
+- Google Sheets (master pipeline log, rep directory, stage velocity benchmarks, NBA prompt library, deal history log)
+
+BUILD AS SIX SEPARATE ZAPS. All six write to the same Google Sheet master log and cross-update all three CRMs where a deal record exists.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create the following Google Sheets tabs inside a workbook named "Deal Tracking Master":
+
+1. "Pipeline Log" — one row per deal state change event, all Zaps write here
+   Columns: Timestamp | Zap Name | Deal ID (SF) | Deal ID (HS) | Deal ID (PD) | Deal Name | Rep Name | Rep Email | Company | Deal Value | Currency | Current Stage | Previous Stage | Days in Stage | Days Until Close | Health Score | Slippage Flag | NBA Prompt Issued | Action Taken | Manager Notified | Notes
+
+2. "Stage Velocity Benchmarks" — defines expected days per stage; used by Zap 1 and Zap 5
+   Columns: Stage Name | CRM | Expected Days Min | Expected Days Max | Stall Threshold Days | Weight in Health Score
+   Pre-populate with your actual stages and thresholds. Example:
+   "Qualified Lead | HubSpot | 1 | 5 | 7 | 10"
+   "Demo Scheduled | HubSpot | 3 | 10 | 14 | 15"
+   "Proposal Sent | HubSpot | 5 | 14 | 21 | 20"
+   "Negotiation | HubSpot | 7 | 21 | 30 | 25"
+   "Closed Won | HubSpot | — | — | — | —"
+
+3. "NBA Prompt Library" — next-best-action prompts by stage and stall severity
+   Columns: Stage | Stall Severity | CRM | NBA Prompt Text | Suggested Action Type
+   Example: "Proposal Sent | Serious | HubSpot | Ask the prospect if they need help presenting the proposal internally. Offer a stakeholder call. | Call"
+   Populate with 3–5 prompts per stage per severity level.
+
+4. "Rep Directory" — maps rep email to Slack ID, manager email, manager Slack ID, Calendly link, CRM owner IDs
+   Columns: Rep Email | Rep Name | Slack User ID | Manager Name | Manager Email | Manager Slack ID | HubSpot Owner ID | Salesforce User ID | Pipedrive User ID | Calendly Link | Daily Deal Cap
+
+5. "Deal History Log" — append-only record of every deal state captured by all Zaps
+   Columns: Timestamp | Deal ID | CRM | Stage | Deal Value | Health Score | Close Date | Days in Stage | Rep Email | Event Type | Notes
+
+6. "Win Loss Log" — populated exclusively by Zap 4
+   Columns: Timestamp | Deal Name | Deal ID | CRM | Rep Email | Company | Deal Value | Stage at Close | Outcome (Won/Lost) | Loss Reason | Competitor Named | Deal Age (days) | Cycle Length | Notes
+
+===============================================================
+ZAP 1 — DAILY STALL DETECTION SCAN
+Trigger: Schedule — runs every weekday at 8:00 AM
+===============================================================
+
+PURPOSE: Scan all open deals across all three CRMs, identify those that have not advanced stages within the stall threshold for their current stage, score severity, and issue next-best-action alerts.
+
+ZAP 1 · STEP 1 — Pull open deals from all three CRMs:
+- Salesforce "Find Records" (object: Opportunity): filter StageName != "Closed Won" AND StageName != "Closed Lost" AND IsClosed = false. Extract for each: Id, Name, StageName, Amount, CloseDate, OwnerId, AccountName, LastStageChangeDate, LastActivityDate, NextStep, ForecastCategory
+- HubSpot "Search Deals": filter dealstage not in (closedwon, closedlost), properties to retrieve: dealname, dealstage, amount, closedate, hubspot_owner_id, hs_lastmodifieddate, hs_deal_stage_probability, num_associated_contacts, hs_projected_amount, pipeline
+- Pipedrive "Search Deals": filter status = "open". Retrieve: id, title, stage_id, stage_name, value, currency, expected_close_date, owner_id, last_activity_date, update_time, person_id, organization_id
+- Use a Zapier Code step (JavaScript) to merge all three result sets into a unified array of deal objects, deduplicating by matching company name + deal name where the same deal may exist in multiple CRMs. Tag each deal object with its source CRM(s).
+
+ZAP 1 · STEP 2 — Load stage velocity benchmarks:
+- Google Sheets "Lookup Row" on the "Stage Velocity Benchmarks" tab to retrieve stall_threshold_days for every stage across all CRMs
+- Store as a JavaScript object keyed by "CRM|Stage Name" for fast lookup in Step 3
+
+ZAP 1 · STEP 3 — Calculate days in stage and stall severity (Zapier Code — JavaScript):
+For each deal in the unified array:
+  const today = new Date();
+  const lastChange = new Date(deal.lastStageChangeDate || deal.update_time || deal.hs_lastmodifieddate);
+  const daysInStage = Math.floor((today - lastChange) / (1000 * 60 * 60 * 24));
+  const benchmark = stageBenchmarks[deal.crm + "|" + deal.stage] || { stall_threshold: 14 };
+  const threshold = benchmark.stall_threshold;
+  let severity = "";
+  if (daysInStage >= threshold * 2) severity = "Critical";
+  else if (daysInStage >= threshold * 1.5) severity = "Serious";
+  else if (daysInStage >= threshold) severity = "Moderate";
+  else severity = "On Track";
+  deal.daysInStage = daysInStage;
+  deal.stallSeverity = severity;
+  deal.stallThreshold = threshold;
+
+Filter out all deals where severity = "On Track" — only stalled deals proceed.
+Cap the batch at 30 deals per run ordered by severity (Critical first) to prevent timeouts.
+
+ZAP 1 · STEP 4 — Load next-best-action prompt (Google Sheets Lookup per deal):
+For each stalled deal:
+- Google Sheets "Lookup Row" on "NBA Prompt Library" matching Stage + Stall Severity + CRM
+- Extract: nba_prompt_text, suggested_action_type
+- If no exact match found → use a fallback generic prompt: "Review the deal history, identify the last action taken, and schedule a direct outreach call or personalised email to the prospect within 24 hours."
+
+ZAP 1 · STEP 5 — Load rep contact details (Google Sheets Lookup per deal):
+- Lookup rep in "Rep Directory" by matching HubSpot Owner ID, Salesforce User ID, or Pipedrive User ID
+- Extract: rep_name, rep_email, rep_slack_id, manager_name, manager_email, manager_slack_id
+
+ZAP 1 · STEP 6 — Issue Slack alerts with NBA prompts (Zapier Paths by severity):
+
+Path A — Critical stalls:
+- Slack DM to rep_slack_id:
+  "CRITICAL DEAL STALL — Action required today
+  Deal: [deal_name] | Company: [company_name]
+  Value: $[deal_value] | Stage: [current_stage]
+  Days in stage: [days_in_stage] (threshold: [stall_threshold] days)
+  Close date: [close_date]
+  Next best action: [nba_prompt_text]
+  Suggested action type: [suggested_action_type]
+  Update the CRM after your outreach so this alert doesn't fire again tomorrow."
+- Slack DM to manager_slack_id:
+  "Manager alert: [rep_name]'s deal [deal_name] ($[deal_value]) has been in [current_stage] for [days_in_stage] days — [stall_threshold * 2]+ days beyond benchmark. Recommend reviewing in your next 1:1."
+- Post to Slack channel #sales-alerts: "Critical stall: [deal_name] | [rep_name] | $[deal_value] | [days_in_stage] days in [current_stage]"
+
+Path B — Serious stalls:
+- Slack DM to rep_slack_id with full NBA prompt (same format as Critical but without manager copy)
+- Post summary line to #sales-pipeline channel
+
+Path C — Moderate stalls:
+- Slack DM to rep_slack_id with abbreviated NBA prompt: deal name, days in stage, and one-line action suggestion only
+
+ZAP 1 · STEP 7 — Create CRM tasks (for Critical and Serious only):
+For each Critical or Serious stalled deal:
+- Salesforce "Create Task" (if deal exists in SF): Subject = "STALL ALERT: [deal_name] — [days_in_stage] days in [current_stage]", Due Date = today, Priority = High, Description = nba_prompt_text, Owner = sf_owner_id
+- HubSpot "Create Task" (if deal exists in HS): Title = same as above, Due Date = today, Priority = HIGH, Notes = nba_prompt_text, Assign to = hs_owner_id, Associate with deal = hs_deal_id
+- Pipedrive "Create Activity": Type = [suggested_action_type], Subject = "Stall alert — [deal_name]", Note = nba_prompt_text, Due Date = today, Deal = pd_deal_id, Owner = pd_owner_id, Done = false
+
+ZAP 1 · STEP 8 — Append to Pipeline Log and Deal History Log (Google Sheets):
+For each processed deal append one row to "Pipeline Log" and one row to "Deal History Log" with all fields populated including severity, NBA prompt issued, and action taken.
+
+===============================================================
+ZAP 2 — CLOSE DATE SLIPPAGE DETECTOR
+Trigger: Schedule — runs every weekday at 8:30 AM
+===============================================================
+
+PURPOSE: Identify deals where the expected close date has passed or is within 7 days with insufficient pipeline activity, flag slippage risk, and alert reps and managers.
+
+ZAP 2 · STEP 1 — Pull at-risk deals by close date from all three CRMs:
+- Salesforce: search Opportunities where CloseDate <= TODAY() + 7 AND IsClosed = false. Retrieve all standard fields plus LastActivityDate, StageName, Amount, ForecastCategory
+- HubSpot: search Deals where closedate is before or equal to 7 days from now AND dealstage not in (closedwon, closedlost). Retrieve closedate, dealstage, amount, hs_deal_stage_probability, hubspot_owner_id
+- Pipedrive: search Deals where expected_close_date <= today + 7 AND status = "open". Retrieve all fields.
+
+ZAP 2 · STEP 2 — Calculate slippage risk score (Zapier Code — JavaScript):
+For each deal:
+  const today = new Date();
+  const closeDate = new Date(deal.closeDate);
+  const daysUntilClose = Math.floor((closeDate - today) / (1000 * 60 * 60 * 24));
+  const lastActivity = new Date(deal.lastActivityDate || deal.update_time);
+  const daysSinceActivity = Math.floor((today - lastActivity) / (1000 * 60 * 60 * 24));
+  const probability = parseFloat(deal.probability || deal.hs_deal_stage_probability || 0);
+
+  let slippage_risk = "";
+  let slippage_score = 0;
+  if (daysUntilClose < 0) slippage_score += 40; // already past due
+  else if (daysUntilClose <= 3) slippage_score += 30;
+  else if (daysUntilClose <= 7) slippage_score += 20;
+  if (daysSinceActivity > 7) slippage_score += 25;
+  else if (daysSinceActivity > 3) slippage_score += 10;
+  if (probability < 30) slippage_score += 20;
+  else if (probability < 60) slippage_score += 10;
+  if (slippage_score >= 55) slippage_risk = "High Risk";
+  else if (slippage_score >= 30) slippage_risk = "Medium Risk";
+  else slippage_risk = "Low Risk";
+  deal.daysUntilClose = daysUntilClose;
+  deal.daysSinceActivity = daysSinceActivity;
+  deal.slippage_score = slippage_score;
+  deal.slippage_risk = slippage_risk;
+
+Filter: keep only High Risk and Medium Risk deals. Skip Low Risk.
+
+ZAP 2 · STEP 3 — Load rep directory and NBA prompts (same lookup pattern as Zap 1).
+NBA prompt lookup key for this Zap: Stage + "Close Slippage" + CRM.
+Example NBA prompt: "Close date is [daysUntilClose] days away with no recent activity. Call the prospect today to confirm timeline, surface any blockers, and either get a verbal commitment or negotiate a realistic new close date. Update the CRM immediately after."
+
+ZAP 2 · STEP 4 — Slack alerts by slippage risk (Zapier Paths):
+
+Path A — High Risk (close date passed OR score >= 55):
+- Slack DM to rep:
+  "CLOSE DATE ALERT — Deal at risk of slipping
+  Deal: [deal_name] | Company: [company_name]
+  Value: $[deal_value] | Stage: [current_stage]
+  Close date: [close_date] ([daysUntilClose] days — PAST DUE if negative)
+  Last activity: [daysSinceActivity] days ago
+  Slippage score: [slippage_score]/100
+  Next best action: [nba_prompt_text]
+  Update the close date in [CRM] after your call or this deal will be flagged for pipeline review."
+- Slack DM to manager:
+  "Pipeline review needed: [deal_name] ($[deal_value]) owned by [rep_name] is [abs(daysUntilClose)] days past close date with [daysSinceActivity] days of inactivity. Stage: [current_stage]. Slippage score: [slippage_score]/100."
+- Post to #sales-alerts: "Past-due deal: [deal_name] | [rep_name] | $[deal_value] | [abs(daysUntilClose)] days overdue"
+
+Path B — Medium Risk (score 30–54):
+- Slack DM to rep only with abbreviated alert and NBA prompt
+- No manager notification
+
+ZAP 2 · STEP 5 — Update CRM slippage flag:
+- Salesforce: Update Opportunity custom field "Slippage_Risk__c" = slippage_risk value; update ForecastCategory = "Pipeline" if it was "Commit" and slippage_score >= 55
+- HubSpot: Update deal property "hs_forecast_category" to "pipeline" for High Risk; update custom property "Slippage Risk" = slippage_risk
+- Pipedrive: Add label "At Risk" to deal if slippage_risk = "High Risk"; update deal note with slippage score and date
+
+ZAP 2 · STEP 6 — Create CRM tasks (High Risk only, same three-CRM pattern as Zap 1 Step 7).
+
+ZAP 2 · STEP 7 — Append to Pipeline Log and Deal History Log.
+
+===============================================================
+ZAP 3 — DEAL STAGE CHANGE TRACKER
+Trigger: real-time — fires on every deal stage change across all three CRMs
+===============================================================
+
+BUILD THREE VERSIONS of this Zap (one per CRM) that all write to the same log:
+  Version A: HubSpot trigger "Deal Property Updated" — property = "dealstage"
+  Version B: Salesforce trigger "Updated Record" on Opportunity — field = "StageName"
+  Version C: Pipedrive trigger "Deal Stage Changed"
+
+From each trigger extract: deal_id, deal_name, deal_value, new_stage, previous_stage (from trigger payload or retrieved via Get Deal), close_date, owner_id, company_name, change_timestamp
+
+ZAP 3 · STEP 1 — Classify stage change direction (Zapier Code — JavaScript):
+Define your stage order array for each CRM as a constant:
+  const stageOrder = ["Lead", "Qualified", "Meeting Scheduled", "Demo Completed", "Proposal Sent", "Negotiation", "Closed Won", "Closed Lost"];
+  const prevIdx = stageOrder.indexOf(previous_stage);
+  const newIdx = stageOrder.indexOf(new_stage);
+  let direction = "";
+  if (newIdx > prevIdx) direction = "Advancement";
+  else if (newIdx < prevIdx) direction = "Regression";
+  else direction = "No Change";
+  // Calculate velocity: days taken to complete this stage
+  // Requires comparing change_timestamp to when the deal entered previous_stage
+  // Retrieve entry timestamp of previous stage from Deal History Log via Google Sheets lookup
+  return { direction, stage_velocity_days: velocity };
+
+ZAP 3 · STEP 2 — Benchmark velocity comparison (Google Sheets Lookup):
+- Lookup "Stage Velocity Benchmarks" for the previous_stage + CRM
+- Compare stage_velocity_days against expected_days_min and expected_days_max
+- Classify: "Faster than benchmark" / "Within benchmark" / "Slower than benchmark" / "Stalled exit"
+
+ZAP 3 · STEP 3 — Handle stage regressions (Zapier Filter + Paths):
+- Use a Zapier Filter: if direction = "Regression" → proceed to regression path; if "Advancement" → proceed to advancement path
+
+Regression Path:
+- Slack DM to rep: "Stage regression detected on [deal_name]: moved from [new_stage] back to [previous_stage]. Value: $[deal_value]. This deal needs immediate attention — what changed? Update the CRM with a note explaining the regression."
+- Slack DM to manager: "Stage regression: [rep_name]'s deal [deal_name] ($[deal_value]) moved backward from [new_stage] to [previous_stage]. Review recommended."
+- HubSpot: Add note to deal: "Stage regression detected [change_timestamp]: [previous_stage] → [new_stage]. Flagged by automation."
+- Salesforce: Update Opportunity field "Stage_Regression_Flag__c" = true; add Activity with description of regression
+- Pipedrive: Add label "Regression" to deal; create note on deal
+- Post to #sales-alerts channel: "Regression: [deal_name] | [rep_name] | $[deal_value] | [previous_stage] → [new_stage]"
+
+Advancement Path:
+- Post to #sales-pipeline channel: "[deal_name] advanced: [previous_stage] → [new_stage] | [rep_name] | $[deal_value] | Velocity: [stage_velocity_days] days ([benchmark_comparison])"
+- If new_stage = "Closed Won" → stop here; Zap 4 handles win/loss
+- If stage_velocity_days > benchmark expected_days_max → post additional note: "Note: this stage took [stage_velocity_days] days vs. benchmark [expected_days_max] days."
+- Create congratulatory Slack DM to rep if new_stage = "Negotiation" or later: "Deal advancing: [deal_name] just moved to [new_stage]. Keep the momentum — here's your NBA: [nba_prompt_text for new stage at On Track severity]."
+
+ZAP 3 · STEP 4 — Update all CRMs with stage change metadata:
+- HubSpot: Update custom deal properties "Last Stage Change Date" = change_timestamp, "Stage Velocity Days" = stage_velocity_days, "Stage Direction" = direction
+- Salesforce: Update custom fields Stage_Change_Date__c, Stage_Velocity_Days__c, Stage_Direction__c
+- Pipedrive: Add note to deal with direction, velocity, and benchmark comparison
+
+ZAP 3 · STEP 5 — Append to Pipeline Log and Deal History Log (with event_type = "Stage Change", include direction and velocity).
+
+===============================================================
+ZAP 4 — WIN / LOSS CAPTURE AND ANALYSIS
+Trigger: real-time — fires when a deal is marked Closed Won or Closed Lost
+===============================================================
+
+BUILD THREE VERSIONS (one per CRM):
+  Version A: HubSpot "Deal Property Updated" — dealstage changes to "closedwon" or "closedlost"
+  Version B: Salesforce "Updated Record" on Opportunity — StageName = "Closed Won" or "Closed Lost"
+  Version C: Pipedrive "Deal Won" or "Deal Lost" trigger
+
+From each trigger extract: deal_id, deal_name, deal_value, outcome (won/lost), close_date, stage_at_close, owner_id, company_name, loss_reason (if available from CRM field), close_timestamp
+
+ZAP 4 · STEP 1 — Retrieve full deal context:
+- Pull complete deal record from the triggering CRM using Get Deal / Get Opportunity
+- Retrieve associated contact via Get Contact (HubSpot) or Get Related Contact (Salesforce/Pipedrive)
+- Extract: contact_name, contact_email, contact_title, deal_created_date
+- Use a Zapier Code step to calculate:
+  const deal_age_days = Math.floor((new Date(close_timestamp) - new Date(deal_created_date)) / (1000 * 60 * 60 * 24));
+  const cycle_length = deal_age_days;
+  return { deal_age_days, cycle_length };
+
+ZAP 4 · STEP 2 — Extract loss reason (if Closed Lost):
+- Use a Zapier Paths step: if outcome = "Closed Lost" → proceed to loss reason extraction
+- Salesforce: retrieve Loss_Reason__c custom field value
+- HubSpot: retrieve custom property "Closed Lost Reason"
+- Pipedrive: retrieve loss_reason from deal close event
+- Use a Zapier Formatter step to classify loss reason into standard categories:
+  - Contains "price", "budget", "cost", "expensive" → category = "Price / Budget"
+  - Contains "competitor", "chose", "went with", "selected another" → category = "Lost to Competitor"; also extract competitor name if present in the reason text
+  - Contains "timing", "not now", "delay", "later" → category = "Timing"
+  - Contains "no decision", "status quo", "did nothing" → category = "No Decision"
+  - Contains "fit", "features", "missing", "doesn't do" → category = "Product Fit"
+  - Default → category = "Unknown / Not Captured"
+
+ZAP 4 · STEP 3 — Slack notifications by outcome (Zapier Paths):
+
+Path A — Closed Won:
+- Slack DM to rep: "DEAL WON! [deal_name] at [company_name] — $[deal_value] closed. Cycle length: [cycle_length] days. Congrats [rep_name] — update the CRM with any onboarding notes."
+- Post to #sales-pipeline: "CLOSED WON: [deal_name] | [rep_name] | $[deal_value] | [cycle_length] day cycle"
+- HubSpot: Update deal property "Win Notification Sent" = true
+- Pipedrive / Salesforce: Add won note with cycle length and contact name
+
+Path B — Closed Lost:
+- Slack DM to rep: "Deal lost: [deal_name] ($[deal_value]). Loss reason: [loss_reason_category]. Competitor: [competitor_named if applicable]. Cycle: [cycle_length] days. Please add a note in [CRM] with any additional context so we can improve."
+- Slack DM to manager: "Lost deal: [deal_name] ($[deal_value]) | Rep: [rep_name] | Reason: [loss_reason_category] | [competitor_named]. Cycle: [cycle_length] days."
+- Post to #sales-pipeline: "Closed Lost: [deal_name] | [rep_name] | $[deal_value] | Reason: [loss_reason_category]"
+
+ZAP 4 · STEP 4 — Write to Win Loss Log (Google Sheets):
+Append full row to "Win Loss Log" tab with all fields including deal_age_days, cycle_length, loss_reason_category, competitor_named.
+
+ZAP 4 · STEP 5 — Cross-update the other two CRMs (if deal exists in both):
+- If won in HubSpot → find matching deal in Salesforce and Pipedrive by company name + deal name; update status to Closed Won / Won
+- If lost in Salesforce → find in HubSpot and Pipedrive; update accordingly
+- This ensures all three CRMs stay in sync on deal outcome without manual rep effort
+
+ZAP 4 · STEP 6 — Append to Pipeline Log and Deal History Log (event_type = "Closed Won" or "Closed Lost").
+
+===============================================================
+ZAP 5 — DEAL HEALTH SCORE CALCULATOR
+Trigger: Schedule — runs every weekday at 9:00 AM (after Zap 1 completes)
+===============================================================
+
+PURPOSE: Calculate a composite health score (0–100) for every open deal across all CRMs, update the score in each CRM, and flag deals whose health score has dropped 15+ points since the previous day.
+
+ZAP 5 · STEP 1 — Pull all open deals (same pattern as Zap 1 Step 1).
+
+ZAP 5 · STEP 2 — Calculate health score per deal (Zapier Code — JavaScript):
+For each deal:
+  let health = 100;
+  const today = new Date();
+
+  // Factor 1: Days in stage vs benchmark (max penalty -25)
+  const stall_ratio = daysInStage / stall_threshold;
+  if (stall_ratio >= 2) health -= 25;
+  else if (stall_ratio >= 1.5) health -= 18;
+  else if (stall_ratio >= 1) health -= 10;
+
+  // Factor 2: Days since last activity (max penalty -20)
+  const daysSinceActivity = Math.floor((today - new Date(lastActivityDate)) / 86400000);
+  if (daysSinceActivity > 14) health -= 20;
+  else if (daysSinceActivity > 7) health -= 12;
+  else if (daysSinceActivity > 3) health -= 5;
+
+  // Factor 3: Close date proximity with low probability (max penalty -20)
+  const daysUntilClose = Math.floor((new Date(closeDate) - today) / 86400000);
+  const probability = parseFloat(deal_probability || 0);
+  if (daysUntilClose < 0) health -= 20;
+  else if (daysUntilClose <= 7 && probability < 50) health -= 15;
+  else if (daysUntilClose <= 14 && probability < 30) health -= 10;
+
+  // Factor 4: Stage regression history (max penalty -15)
+  // Lookup Deal History Log in Google Sheets for this deal ID; count rows where event_type = "Stage Change" and direction = "Regression"
+  const regressionCount = parseInt(regressions_from_history || 0);
+  health -= Math.min(regressionCount * 7, 15);
+
+  // Factor 5: Number of associated contacts (max bonus +10)
+  const contacts = parseInt(num_contacts || 0);
+  if (contacts >= 3) health += 10;
+  else if (contacts >= 2) health += 5;
+  // No bonus for single-threaded deals
+
+  // Factor 6: Deal value vs average deal size (max penalty -10)
+  // If deal value is significantly below average (fetch average from Pipeline Log), flag as potential mis-qualification
+  // Stored as a constant from a one-time Google Sheets read at Zap start: avg_deal_value
+  if (deal_value < avg_deal_value * 0.3) health -= 10;
+
+  health = Math.max(0, Math.min(100, Math.round(health)));
+
+  let health_band = "";
+  if (health >= 80) health_band = "Healthy";
+  else if (health >= 60) health_band = "Watch";
+  else if (health >= 40) health_band = "At Risk";
+  else health_band = "Critical";
+
+  return { health_score: health, health_band };
+
+ZAP 5 · STEP 3 — Detect health score drops (Google Sheets Lookup):
+- Lookup yesterday's health score for each deal from "Deal History Log" by deal_id and most recent timestamp
+- Calculate score_drop = yesterday_health - today_health
+- Use a Zapier Filter: only continue if score_drop >= 15 OR health_band = "Critical"
+
+ZAP 5 · STEP 4 — Update health score in all CRMs:
+- Salesforce: Update Opportunity custom field "Deal_Health_Score__c" = health_score; "Deal_Health_Band__c" = health_band
+- HubSpot: Update deal custom properties "Deal Health Score" = health_score, "Deal Health Band" = health_band
+- Pipedrive: Update deal custom field "Health Score"; add label matching health_band if "At Risk" or "Critical"
+
+ZAP 5 · STEP 5 — Alert on significant health drops (Zapier Paths):
+
+Path A — score_drop >= 15 AND health_band = "Critical":
+- Slack DM to rep: "Health score alert: [deal_name] dropped [score_drop] points overnight. New score: [health_score]/100 ([health_band]). Top contributing factors: [list top 2 penalties from score calculation]. Immediate action required."
+- Slack DM to manager with same content
+- Post to #sales-alerts
+
+Path B — score_drop >= 15 AND health_band = "At Risk":
+- Slack DM to rep only with abbreviated alert
+
+Path C — health_band newly = "Critical" (was not Critical yesterday):
+- Post to #sales-alerts: "Deal entered Critical health: [deal_name] | [rep_name] | $[deal_value] | Score: [health_score]/100"
+
+ZAP 5 · STEP 6 — Append health score snapshot to Deal History Log (one row per deal per day with event_type = "Health Score Update").
+
+===============================================================
+ZAP 6 — WEEKLY PIPELINE PERFORMANCE DIGEST
+Trigger: Schedule — every Monday at 7:00 AM
+===============================================================
+
+ZAP 6 · STEP 1 — Read Pipeline Log for the past 7 days (Google Sheets):
+Filter rows where Timestamp >= 7 days ago. Load into a Zapier Code step.
+
+ZAP 6 · STEP 2 — Calculate pipeline metrics (Zapier Code — JavaScript):
+  // Deal counts
+  const total_deals = open_deals.length;
+  const won_this_week = win_loss_log.filter(d => d.outcome === "Won" && withinLast7Days(d.timestamp)).length;
+  const lost_this_week = win_loss_log.filter(d => d.outcome === "Lost" && withinLast7Days(d.timestamp)).length;
+  const win_rate = won_this_week / (won_this_week + lost_this_week) * 100;
+
+  // Pipeline value
+  const total_pipeline_value = open_deals.reduce((sum, d) => sum + parseFloat(d.deal_value || 0), 0);
+  const weighted_pipeline = open_deals.reduce((sum, d) => sum + parseFloat(d.deal_value || 0) * parseFloat(d.probability || 0) / 100, 0);
+
+  // Stall metrics
+  const critical_stalls = pipeline_log_rows.filter(r => r.health_score < 40).length;
+  const at_risk_deals = pipeline_log_rows.filter(r => r.health_score >= 40 && r.health_score < 60).length;
+  const past_close_date = open_deals.filter(d => new Date(d.close_date) < new Date()).length;
+
+  // Velocity
+  const avg_cycle_length = win_loss_log.filter(d => d.outcome === "Won" && withinLast30Days(d.timestamp))
+    .reduce((sum, d, _, arr) => sum + d.cycle_length / arr.length, 0);
+
+  // Stage regressions this week
+  const regressions_this_week = pipeline_log_rows.filter(r => r.notes && r.notes.includes("Regression") && withinLast7Days(r.timestamp)).length;
+
+  // Rep leaderboard: deals advanced this week per rep
+  const rep_advances = {}; // group pipeline_log advancements by rep email
+
+  return { total_deals, won_this_week, lost_this_week, win_rate, total_pipeline_value, weighted_pipeline, critical_stalls, at_risk_deals, past_close_date, avg_cycle_length, regressions_this_week, rep_advances };
+
+ZAP 6 · STEP 3 — Generate loss reason breakdown (Zapier Code):
+Read "Win Loss Log" filtered to last 30 days. Count by loss_reason_category and competitor_named. Return top 3 loss reasons and top 3 named competitors.
+
+ZAP 6 · STEP 4 — Post weekly digest to Slack #sales-pipeline:
+Post a structured message using Slack Block Kit formatting:
+  WEEKLY PIPELINE REPORT — [Week of date]
+  ─────────────────────────────
+  Pipeline value: $[total_pipeline_value] | Weighted: $[weighted_pipeline]
+  Open deals: [total_deals] | Won this week: [won_this_week] | Lost: [lost_this_week] | Win rate: [win_rate]%
+  ─────────────────────────────
+  Deals needing attention:
+    Critical health: [critical_stalls] deals
+    At risk: [at_risk_deals] deals
+    Past close date: [past_close_date] deals
+    Stage regressions this week: [regressions_this_week]
+  ─────────────────────────────
+  Avg sales cycle (last 30d): [avg_cycle_length] days
+  Top loss reasons: [top_3_reasons]
+  Competitors named in losses: [top_3_competitors]
+  ─────────────────────────────
+  Rep activity leaderboard: [top 3 reps by deals advanced this week]
+
+ZAP 6 · STEP 5 — Send formatted Gmail digest to sales leadership with same metrics plus full rep-level breakdown table.
+
+ZAP 6 · STEP 6 — Update "Pipeline Log" tab "Weekly Summary" row with all calculated metrics for trend tracking over time.
+
+===============================================================
+GLOBAL ERROR HANDLING (all six Zaps):
+===============================================================
+- After every Salesforce, HubSpot, and Pipedrive API call, add a Zapier Filter step confirming a valid record ID was returned before proceeding; if empty or error → log to "Pipeline Log" Notes column and continue to the next CRM without stopping the Zap
+- If all three CRM calls fail for a single deal → write to a "Errors" tab in Deal Tracking Master (columns: Timestamp, Zap Name, Deal Identifier, Step Failed, Error Message, Raw Input) and send Slack alert to #ops-alerts
+- If Google Sheets lookup returns no match for a rep in the Rep Directory → assign to a default catch-all rep row labelled "UNASSIGNED" and flag in the Pipeline Log Notes column
+- If Slack DM fails (invalid user ID) → fall back to posting to #sales-alerts channel with @mention of rep name
+- All six Zaps must have Zapier's built-in error notification emails enabled, directed to the automation owner's email address
+- Add a Zapier Delay "Wait" of 30 seconds before retrying any failed CRM write once; if the retry also fails → log and move on without stopping
+- For all scheduled Zaps (1, 2, 5, 6): add a Zapier Filter at the very start checking that the Google Sheets "Stage Velocity Benchmarks" tab has at least 3 rows; if empty → send Slack alert to #ops-alerts "Benchmarks sheet is empty — deal tracking Zaps may produce inaccurate results" and stop all scheduled Zaps for that run
+
+n8n Prompt
+< to be filled later >
+-------------------------------------
+
+---------------------------------------
+Automation Name
+Quote & Proposal Generation
+
+Zapier Prompt
+Build a proposal and quote generation automation called "Quote & Proposal Generation" that triggers the moment a prospect qualifies in HubSpot or Salesforce, automatically selects the correct branded proposal template, populates it with live CRM deal data and dynamic pricing, routes it through an internal approval gate for high-value deals, sends it for eSignature via PandaDoc or DocuSign, tracks prospect engagement on the document, and writes every status change back to both CRMs — cutting quote turnaround from days to minutes.
+
+ZAPIER APPS TO USE:
+- PandaDoc (create document from template, send document, get document status, list document recipients, get document activity)
+- DocuSign (create envelope from template, send envelope, get envelope status, get signing URL)
+- HubSpot (get deal, update deal properties, create task, update deal stage, log email activity, get contact, get company)
+- Salesforce (get opportunity, update opportunity, create task, update stage, create content version / attachment)
+- Google Docs (create document from template, replace text in document, share document, get document as PDF)
+- Google Sheets (proposal log, pricing table, template routing rules, approval threshold rules, rep directory)
+- Slack (DM to rep, DM to approver, post to #sales-proposals)
+- Gmail (send proposal cover email to prospect)
+
+BUILD AS FIVE SEQUENTIAL ZAPS that hand off state to each other via CRM property updates. Each Zap is triggered by a CRM property change written by the previous Zap.
+
+---
+SHARED SETUP — GOOGLE SHEETS REQUIRED BEFORE BUILDING ANY ZAP:
+---
+Create a Google Sheets workbook named "Proposal Engine" with the following tabs:
+
+1. "Proposal Log" — master record of every proposal generated
+   Columns: Timestamp | Proposal ID | Zap Trigger | Deal Name | Company | Contact Name | Contact Email | Deal Value | Currency | Template Used | Document Tool (PandaDoc/DocuSign/Google Docs) | Approval Required (Y/N) | Approver Name | Approval Status | Date Sent to Prospect | Date Opened | Times Opened | Date Signed | Outcome (Signed/Declined/Expired/Pending) | HubSpot Deal ID | Salesforce Opportunity ID | PandaDoc Document ID | DocuSign Envelope ID | Google Doc URL | Rep Name | Rep Email | Notes
+
+2. "Template Routing Rules" — maps deal attributes to the correct proposal template
+   Columns: Rule ID | Deal Value Min | Deal Value Max | Industry | Company Tier | Product Line | Template Name | PandaDoc Template ID | DocuSign Template ID | Google Doc Template ID | Document Tool to Use | Approval Required | Approval Threshold Value | Notes
+   Pre-populate with your actual templates. Example:
+   "1 | 0 | 4999 | Any | SMB | Any | SMB Standard Proposal | pd_template_smb | ds_template_smb | gdoc_id_smb | PandaDoc | No | 0 | Auto-send, no approval needed"
+   "2 | 5000 | 24999 | Any | Mid-Market | Any | Mid-Market Proposal | pd_template_mm | ds_template_mm | gdoc_id_mm | PandaDoc | No | 0 | Auto-send"
+   "3 | 25000 | 99999 | Any | Commercial | Any | Commercial Proposal | pd_template_commercial | ds_template_commercial | gdoc_id_commercial | DocuSign | Yes | 25000 | Requires manager approval"
+   "4 | 100000 | 999999 | Any | Enterprise | Any | Enterprise Proposal | pd_template_enterprise | ds_template_enterprise | gdoc_id_enterprise | DocuSign | Yes | 100000 | Requires VP approval"
+
+3. "Pricing Table" — line item pricing used to populate proposal tables dynamically
+   Columns: Product/Service Name | SKU | Unit Price | Currency | Min Qty | Max Qty | Discount Tier 1 % (5–9 units) | Discount Tier 2 % (10–24 units) | Discount Tier 3 % (25+ units) | Description | Category | Available For (SMB/MM/Commercial/Enterprise/All)
+
+4. "Approval Rules" — defines approval chains by deal value and region
+   Columns: Value Threshold Min | Value Threshold Max | Approver Level | Approver Name | Approver Email | Approver Slack ID | Backup Approver Email | Backup Approver Slack ID | SLA Hours | Escalation After Hours
+
+5. "Rep Directory" — maps rep email to Slack ID, manager, and CRM owner IDs
+   Columns: Rep Email | Rep Name | Slack User ID | Manager Name | Manager Email | Manager Slack ID | HubSpot Owner ID | Salesforce User ID | Default Calendly Link
+
+6. "Expiry Tracking" — populated by Zap 2, monitored by a separate scheduled Zap
+   Columns: Proposal ID | Contact Email | Deal Name | Sent Date | Expiry Date | Status | Rep Email | Days Until Expiry | Reminder Sent (Y/N)
+
+===============================================================
+ZAP 1 — QUALIFICATION TRIGGER & DATA ASSEMBLY
+Trigger: deal reaches the "Proposal Requested" stage in HubSpot or Salesforce
+===============================================================
+
+PURPOSE: Detect when a deal is qualified for a proposal, assemble all required data fields from both CRMs, validate completeness, select the correct template, build the dynamic pricing block, and hand off to Zap 2 by writing a "Proposal Ready" status to the CRM.
+
+TRIGGER OPTIONS (build as two versions of Zap 1, one per CRM):
+  Version A — HubSpot: "Deal Property Updated" where dealstage changes to "Proposal Requested" (or your equivalent stage name)
+  Version B — Salesforce: "Updated Record" on Opportunity where StageName = "Proposal/Price Quote"
+Both versions follow identical steps after the trigger.
+
+ZAP 1 · STEP 1 — Retrieve full deal record:
+- HubSpot "Get Deal" using the deal ID from trigger; retrieve all standard + custom properties:
+  dealname, amount, currency, closedate, dealstage, pipeline, hs_deal_stage_probability, hubspot_owner_id, hs_num_associated_contacts, associated_company_id, createdate
+- HubSpot "Get Associated Contact" (first/primary contact): firstname, lastname, email, phone, jobtitle, hs_lead_status, lifecyclestage
+- HubSpot "Get Associated Company": name, domain, industry, annualrevenue, numberofemployees, hs_annual_revenue_currency, city, country, hs_lead_status
+- Salesforce "Get Opportunity" (if triggered from SF): Name, Amount, CurrencyIsoCode, CloseDate, StageName, OwnerId, AccountId, ContactId, Probability, Type, LeadSource, NextStep, Description
+- Salesforce "Get Account" linked to opportunity: Name, Industry, AnnualRevenue, NumberOfEmployees, BillingCity, BillingCountry
+- Salesforce "Get Contact" linked to opportunity: FirstName, LastName, Email, Phone, Title
+
+Store all retrieved fields as named variables prefixed by source:
+  hs_* for HubSpot fields, sf_* for Salesforce fields
+  Resolve conflicts (e.g. two different Amount values) by preferring the CRM that triggered the Zap; use the other as a cross-check.
+
+ZAP 1 · STEP 2 — Validate data completeness (Zapier Code — JavaScript):
+const required = [
+  { field: "contact_email", value: contact_email },
+  { field: "contact_first_name", value: contact_first_name },
+  { field: "company_name", value: company_name },
+  { field: "deal_value", value: deal_value },
+  { field: "close_date", value: close_date },
+  { field: "rep_email", value: rep_email }
+];
+const missing = required.filter(f => !f.value || f.value.toString().trim() === "");
+const is_complete = missing.length === 0;
+const missing_fields = missing.map(f => f.field).join(", ");
+return { is_complete, missing_fields };
+- Use a Zapier Filter: if is_complete = false → send Slack DM to rep (look up rep_slack_id from Rep Directory): "Proposal cannot be generated for [deal_name] — missing required fields: [missing_fields]. Please update the CRM and re-qualify the deal to re-trigger." → stop Zap and log to Proposal Log with Outcome = "Blocked — Missing Data"
+
+ZAP 1 · STEP 3 — Classify deal for template routing (Zapier Code — JavaScript):
+const value = parseFloat(deal_value) || 0;
+const employees = parseInt(company_employees) || 0;
+let company_tier = "";
+if (employees >= 1001) company_tier = "Enterprise";
+else if (employees >= 201) company_tier = "Commercial";
+else if (employees >= 51) company_tier = "Mid-Market";
+else company_tier = "SMB";
+
+// Map industry to normalised category
+const industry_map = {
+  "software": "SaaS", "technology": "SaaS", "saas": "SaaS",
+  "financial": "Finance", "banking": "Finance", "insurance": "Finance",
+  "healthcare": "Healthcare", "medical": "Healthcare",
+  "retail": "Retail", "e-commerce": "Retail",
+  "manufacturing": "Manufacturing", "logistics": "Manufacturing"
+};
+const industry_raw = (company_industry || "").toLowerCase();
+const industry_normalised = Object.entries(industry_map).find(([k]) => industry_raw.includes(k))?.[1] || "Other";
+
+return { company_tier, industry_normalised, deal_value_numeric: value };
+
+ZAP 1 · STEP 4 — Look up template routing rules (Google Sheets "Template Routing Rules"):
+- Google Sheets "Lookup Row" filtering where:
+  deal_value_numeric >= Deal Value Min AND deal_value_numeric <= Deal Value Max
+  AND (Industry = industry_normalised OR Industry = "Any")
+  AND (Company Tier = company_tier OR Company Tier = "Any")
+- Extract: template_name, pandadoc_template_id, docusign_template_id, gdoc_template_id, document_tool, approval_required, approval_threshold_value
+- If no matching row found → use a default fallback rule: document_tool = "PandaDoc", pandadoc_template_id = [your default template ID], approval_required = "Yes" (flag for manual review)
+
+ZAP 1 · STEP 5 — Build dynamic pricing block (Zapier Code — JavaScript):
+// Load the Pricing Table from Google Sheets first (via a Google Sheets "Get Many Rows" step filtered by Available For = company_tier OR "All")
+// Then in the Code step, build the line items array:
+const line_items = pricing_rows
+  .filter(row => row.available_for === company_tier || row.available_for === "All")
+  .map(row => {
+    const qty = parseInt(requested_qty[row.sku] || 1);
+    let discount = 0;
+    if (qty >= 25) discount = parseFloat(row.discount_tier3) || 0;
+    else if (qty >= 10) discount = parseFloat(row.discount_tier2) || 0;
+    else if (qty >= 5) discount = parseFloat(row.discount_tier1) || 0;
+    const unit_price = parseFloat(row.unit_price) || 0;
+    const line_total = unit_price * qty * (1 - discount / 100);
+    return {
+      name: row.product_name,
+      sku: row.sku,
+      description: row.description,
+      qty,
+      unit_price: unit_price.toFixed(2),
+      discount_pct: discount,
+      line_total: line_total.toFixed(2)
+    };
+  });
+const subtotal = line_items.reduce((s, i) => s + parseFloat(i.line_total), 0);
+const tax_rate = 0; // adjust per region
+const tax_amount = subtotal * tax_rate;
+const total = subtotal + tax_amount;
+return {
+  line_items_json: JSON.stringify(line_items),
+  subtotal: subtotal.toFixed(2),
+  tax_amount: tax_amount.toFixed(2),
+  grand_total: total.toFixed(2),
+  line_item_count: line_items.length
+};
+
+Note: requested_qty is a JSON object mapping SKU to quantity, stored as a custom CRM property on the deal (e.g. HubSpot custom property "Requested Products JSON" or Salesforce custom field "Requested_Products__c"). If this field is empty, default all quantities to 1.
+
+ZAP 1 · STEP 6 — Build full token map for document population (Zapier Formatter):
+Assemble all merge tokens into named variables that will be used to populate the proposal template. These must exactly match the token names defined in your PandaDoc, DocuSign, and Google Docs templates:
+  {{client_name}} = contact_first_name + " " + contact_last_name
+  {{client_email}} = contact_email
+  {{client_title}} = contact_job_title
+  {{company_name}} = company_name
+  {{company_industry}} = industry_normalised
+  {{company_size}} = company_tier
+  {{deal_name}} = deal_name
+  {{deal_value}} = grand_total (formatted with currency symbol)
+  {{currency}} = deal_currency
+  {{proposal_date}} = today's date formatted as "March 21, 2026"
+  {{valid_until}} = today + 30 days formatted as "April 20, 2026"
+  {{rep_name}} = rep_name (looked up from Rep Directory by rep_email)
+  {{rep_email}} = rep_email
+  {{rep_phone}} = rep_phone (from Rep Directory)
+  {{rep_title}} = rep_title (from Rep Directory)
+  {{rep_calendly}} = rep_calendly_link (from Rep Directory)
+  {{subtotal}} = subtotal
+  {{tax_amount}} = tax_amount
+  {{grand_total}} = grand_total
+  {{line_items}} = line_items_json (PandaDoc and DocuSign handle arrays natively; for Google Docs use a formatted text block)
+  {{close_date}} = close_date formatted
+  {{company_address}} = company_billing_address assembled from city + country
+  {{proposal_id}} = generate a unique proposal ID: "PROP-" + deal_id + "-" + YYYYMMDD
+
+ZAP 1 · STEP 7 — Write Proposal Ready status to both CRMs and hand off to Zap 2:
+- HubSpot: Update deal properties:
+  "Proposal Status" = "Generating"
+  "Proposal ID" = proposal_id
+  "Template Used" = template_name
+  "Document Tool" = document_tool
+  "Proposal Requested Date" = today
+  "Approval Required" = approval_required
+- Salesforce: Update Opportunity custom fields:
+  "Proposal_Status__c" = "Generating"
+  "Proposal_ID__c" = proposal_id
+  "Template_Used__c" = template_name
+  "Approval_Required__c" = approval_required
+- Append initial row to "Proposal Log" Google Sheet with all assembled data and Outcome = "Generating"
+- Slack DM to rep: "Proposal generation started for [deal_name] ($[grand_total]). Template: [template_name]. Tool: [document_tool]. [approval_required = 'Yes' ? 'This deal requires approval before sending.' : 'No approval needed — will send automatically.'] You'll be notified when it's ready."
+
+===============================================================
+ZAP 2 — DOCUMENT GENERATION
+Trigger: HubSpot "Deal Property Updated" where "Proposal Status" changes to "Generating"
+OR Salesforce "Updated Record" where Proposal_Status__c = "Generating"
+===============================================================
+
+PURPOSE: Create the actual proposal document in PandaDoc or DocuSign using the template and token map assembled in Zap 1, attach it to both CRMs, generate a preview link for internal review, and hand off to Zap 3 (if approval needed) or directly to Zap 4 (if auto-send).
+
+ZAP 2 · STEP 1 — Re-retrieve all token variables from CRM (Zapier HubSpot/Salesforce Get Deal):
+- Pull all proposal-related custom properties set by Zap 1: proposal_id, template_name, pandadoc_template_id, docusign_template_id, gdoc_template_id, document_tool, approval_required, grand_total, line_items_json, and all {{token}} variables
+- Also retrieve: contact_email, contact_first_name, contact_last_name, company_name, deal_value, rep_email, rep_name, valid_until, proposal_date
+
+ZAP 2 · STEP 2 — Generate document (Zapier Paths by document_tool):
+
+Path A — PandaDoc:
+- PandaDoc "Create Document from Template":
+  - Template ID: pandadoc_template_id
+  - Document Name: "[company_name] — [deal_name] — [proposal_date]"
+  - Recipients: add one recipient with role "Client" — name = client_name, email = contact_email, signing_order = 1
+  - Also add recipient with role "Sales Rep" — name = rep_name, email = rep_email (for internal copy, not signing)
+  - Tokens: map all {{token}} variables listed in Zap 1 Step 6 to their PandaDoc token counterparts using the "Tokens" array in the PandaDoc action. Pass line_items_json as the pricing table token.
+  - Pricing Tables: if PandaDoc template uses a pricing table section, populate using the line_items array — map each item's name, description, qty, unit_price, discount_pct, and line_total to the PandaDoc pricing table columns.
+  - Tags: ["auto-generated", company_tier, document_tool, proposal_id]
+  - Folder: set to your PandaDoc "Proposals" folder ID
+- Extract from PandaDoc response: pd_document_id, pd_document_status, pd_document_url (view link)
+- Use a Zapier Filter: if pd_document_id is empty → log error to Proposal Log, Slack alert to rep and #ops-alerts, stop Zap
+
+Path B — DocuSign:
+- DocuSign "Create Envelope from Template":
+  - Template ID: docusign_template_id
+  - Envelope Subject: "Proposal: [deal_name] — [company_name]"
+  - Envelope Email Body: "Please review and sign the attached proposal."
+  - Status: "created" (draft — do NOT send yet; Zap 4 handles sending)
+  - Template Roles: add role "Client" with name = client_name, email = contact_email, routing_order = 1
+  - Tab values (merge fields): map all token variables to DocuSign text tab labels matching your template tab names exactly. Pass grand_total, proposal_date, valid_until, company_name, rep_name, and all other tokens.
+- Extract: ds_envelope_id, ds_envelope_status, ds_envelope_uri
+- Use a Zapier Filter: if ds_envelope_id is empty → log error, Slack alert, stop Zap
+
+Path C — Google Docs (fallback or secondary copy):
+- Google Docs "Create Document from Template":
+  - Template Document ID: gdoc_template_id
+  - New Document Name: "[proposal_id] — [company_name] — [deal_name]"
+  - Folder: your Google Drive "Proposals" folder ID
+- Google Docs "Replace Text in Document": replace each {{token}} placeholder with the corresponding variable. Run one Replace Text action per token (or batch using a Zapier Code step that calls the Google Docs API with a batchUpdate request containing all replacements at once to reduce the number of Zap steps).
+- After replacement, use a Google Drive "Get File as PDF" step to convert the Google Doc to PDF and store the PDF URL.
+- Share the document: Google Drive "Share File" — set to "Anyone with the link can view" (do not make publicly indexable).
+- Extract: gdoc_url, gdoc_pdf_url
+
+ZAP 2 · STEP 3 — Attach document to both CRMs:
+- HubSpot: Use HubSpot "Create Engagement — Note" on the deal, associating the PandaDoc/DocuSign document URL: "Proposal generated automatically: [pd_document_url OR ds_envelope_uri OR gdoc_url]. Proposal ID: [proposal_id]. Template: [template_name]. Valid until: [valid_until]."
+- HubSpot: Update deal properties: "PandaDoc Document ID" = pd_document_id, "DocuSign Envelope ID" = ds_envelope_id, "Proposal URL" = document_url, "Proposal Valid Until" = valid_until
+- Salesforce: Create ContentVersion (file attachment) linked to the Opportunity using the PDF URL if Google Docs was used. If PandaDoc or DocuSign, update Opportunity custom fields: "PandaDoc_Document_ID__c" = pd_document_id, "DocuSign_Envelope_ID__c" = ds_envelope_id, "Proposal_URL__c" = document_url
+
+ZAP 2 · STEP 4 — Set proposal expiry tracking (Google Sheets "Expiry Tracking" tab):
+Append row: Proposal ID, Contact Email, Deal Name, Sent Date = today, Expiry Date = valid_until, Status = "Generating", Rep Email, Days Until Expiry = 30, Reminder Sent = "No"
+
+ZAP 2 · STEP 5 — Route to approval or direct send (Zapier Paths by approval_required):
+
+Path A — approval_required = "Yes":
+- HubSpot: Update deal property "Proposal Status" = "Pending Approval"
+- Salesforce: Update Proposal_Status__c = "Pending Approval"
+- Update "Proposal Log" row: Outcome = "Pending Approval"
+- (Zap 3 picks up from here)
+
+Path B — approval_required = "No":
+- HubSpot: Update deal property "Proposal Status" = "Approved — Ready to Send"
+- Salesforce: Update Proposal_Status__c = "Approved — Ready to Send"
+- Update "Proposal Log" row: Outcome = "Approved — Auto"
+- (Zap 4 picks up from here)
+
+ZAP 2 · STEP 6 — Notify rep of document creation:
+- Slack DM to rep: "Proposal created for [deal_name]. [approval_required = 'Yes' ? 'Sent to [approver_name] for approval — you'll be notified once approved.' : 'No approval needed — sending to prospect now.'] Document: [pd_document_url OR ds_signing_url OR gdoc_url]. Valid until: [valid_until]. Proposal ID: [proposal_id]."
+
+===============================================================
+ZAP 3 — INTERNAL APPROVAL GATE
+Trigger: HubSpot "Deal Property Updated" where "Proposal Status" changes to "Pending Approval"
+OR Salesforce "Updated Record" where Proposal_Status__c = "Pending Approval"
+===============================================================
+
+PURPOSE: Route the proposal to the correct internal approver based on deal value and region, enforce an SLA on approval, escalate if the approver does not respond in time, and write the approval decision back to both CRMs to trigger Zap 4.
+
+ZAP 3 · STEP 1 — Load approval rules (Google Sheets "Approval Rules" lookup):
+- Google Sheets "Lookup Row" where deal_value_numeric >= Value Threshold Min AND deal_value_numeric <= Value Threshold Max
+- Extract: approver_name, approver_email, approver_slack_id, backup_approver_email, backup_approver_slack_id, sla_hours, escalation_after_hours
+
+ZAP 3 · STEP 2 — Send approval request to approver via Slack:
+- Slack DM to approver_slack_id:
+  "APPROVAL REQUIRED — Proposal ready for review
+  Deal: [deal_name] | Company: [company_name]
+  Value: $[grand_total] | Template: [template_name]
+  Rep: [rep_name] ([rep_email])
+  Close date: [close_date] | Valid until: [valid_until]
+  Document link: [pd_document_url OR gdoc_url]
+  Proposal ID: [proposal_id]
+
+  Reply with one of the following in this thread to action:
+  APPROVE [proposal_id] — to approve and send to prospect
+  REJECT [proposal_id] — to reject and notify rep
+  REVISE [proposal_id] [your notes] — to request changes
+
+  SLA: Please respond within [sla_hours] hours."
+- Also send approval request email via Gmail to approver_email with the same content plus the document link.
+
+ZAP 3 · STEP 3 — Create approval task in both CRMs:
+- HubSpot: Create Task — Title = "APPROVE PROPOSAL: [deal_name] ($[grand_total])", Due Date = now + sla_hours, Priority = HIGH, Owner = approver's HubSpot User ID (looked up from Rep Directory by approver_email), Notes = "Proposal ID: [proposal_id]. Review link: [document_url]."
+- Salesforce: Create Task — Subject = "APPROVE PROPOSAL: [deal_name]", ActivityDate = today + sla_hours, Priority = "High", OwnerId = approver's Salesforce User ID, Description = same as HubSpot
+
+ZAP 3 · STEP 4 — Set SLA escalation (Zapier Delay + secondary action):
+- Zapier Delay "Wait" step: wait [sla_hours] hours (use the sla_hours value from the Approval Rules lookup — typically 4 for standard, 2 for enterprise)
+- After the delay, check HubSpot deal property "Proposal Status":
+  - If still "Pending Approval" (approver has not responded) → escalate:
+    - Slack DM to backup_approver_slack_id: "ESCALATION: Proposal [proposal_id] for [deal_name] ($[grand_total]) has not been approved within [sla_hours] hours. Original approver: [approver_name]. Please approve or reject immediately. Document: [document_url]."
+    - Slack DM to approver_slack_id: "Reminder: Proposal [proposal_id] for [deal_name] is still awaiting your approval. SLA exceeded. Please action now."
+    - HubSpot: Update deal property "Approval SLA Breached" = true
+    - Salesforce: Update custom field "Approval_SLA_Breached__c" = true
+    - Post to Slack #sales-proposals: "SLA breach: Approval for [deal_name] ($[grand_total]) overdue by [sla_hours] hours. Escalated to [backup_approver_name]."
+  - If "Approved — Ready to Send" → escalation not needed; stop this branch
+
+ZAP 3 · STEP 5 — Handle approval decision (webhook or Slack app response):
+Note: Because Zapier cannot natively parse Slack thread replies as triggers, implement approval via one of two methods — choose the method that fits your stack:
+  Method A (Recommended): Build a separate approval form using a Typeform or Google Form with fields: Proposal ID, Decision (Approve / Reject / Revise), Notes. Share the form link in the Slack DM (Step 2). A new Zap (Zap 3b) triggers on Typeform/Google Form submission and reads the decision.
+  Method B: Use a Zapier Webhook URL embedded as a button link in the Gmail approval email. The approver clicks "Approve" or "Reject" which fires a GET request to the Zapier webhook. Zap 3b catches this webhook and processes the decision.
+
+ZAP 3b (sub-Zap) — processes the approval decision:
+  - Read: proposal_id, decision ("Approve" / "Reject" / "Revise"), approver_notes
+  - Lookup the deal in HubSpot and Salesforce by proposal_id (stored as a custom property)
+  - If decision = "Approve":
+    - HubSpot: Update "Proposal Status" = "Approved — Ready to Send", "Approver Name" = approver_name, "Approval Date" = today
+    - Salesforce: Update Proposal_Status__c = "Approved — Ready to Send"
+    - Slack DM to rep: "Proposal for [deal_name] has been APPROVED by [approver_name]. Sending to [contact_name] now automatically."
+    - (Zap 4 triggers from this status change)
+  - If decision = "Reject":
+    - HubSpot: Update "Proposal Status" = "Rejected — Needs Revision", add deal note with approver_notes
+    - Salesforce: Update Proposal_Status__c = "Rejected"
+    - Slack DM to rep: "Proposal for [deal_name] was REJECTED by [approver_name]. Reason: [approver_notes]. Please revise and re-qualify the deal to regenerate."
+    - Update Proposal Log: Outcome = "Rejected"
+    - Stop — rep must manually revise and re-trigger
+  - If decision = "Revise":
+    - HubSpot: Update "Proposal Status" = "Revision Requested", add note with approver_notes
+    - Slack DM to rep with specific revision instructions from approver_notes
+    - Update Proposal Log: Outcome = "Revision Requested"
+
+===============================================================
+ZAP 4 — ESIGNATURE ROUTING & PROSPECT DELIVERY
+Trigger: HubSpot "Deal Property Updated" where "Proposal Status" changes to "Approved — Ready to Send"
+OR Salesforce "Updated Record" where Proposal_Status__c = "Approved — Ready to Send"
+===============================================================
+
+PURPOSE: Send the finalised proposal to the prospect for eSignature via PandaDoc or DocuSign, send a personalised cover email via Gmail, update deal stage in both CRMs, and set up engagement monitoring.
+
+ZAP 4 · STEP 1 — Re-retrieve document IDs and prospect data from CRM:
+- HubSpot "Get Deal": retrieve pd_document_id, ds_envelope_id, document_tool, contact_email, contact_first_name, company_name, deal_name, grand_total, valid_until, rep_name, rep_calendly_link, proposal_id
+- Salesforce "Get Opportunity": retrieve same fields from custom properties
+
+ZAP 4 · STEP 2 — Send document for signature (Zapier Paths by document_tool):
+
+Path A — PandaDoc:
+- PandaDoc "Send Document" action using pd_document_id
+  - This action changes the PandaDoc document status from "draft" to "sent" and triggers the PandaDoc email notification to the recipient (contact_email)
+  - Set message: "Hi [contact_first_name], please find your proposal attached. It's valid until [valid_until]. Let me know if you have any questions — happy to jump on a call."
+  - Set subject: "Your proposal from [rep_company_name]: [deal_name]"
+- PandaDoc "Get Document" to retrieve: pd_signing_url, pd_document_status (should now be "sent"), pd_expiration_date
+
+Path B — DocuSign:
+- DocuSign "Send Envelope" action using ds_envelope_id (changes status from "created" to "sent")
+- DocuSign "Get Signing URL" using ds_envelope_id and contact_email to generate a direct embedded signing link: ds_signing_url
+- This triggers DocuSign's native email notification to the signer
+
+ZAP 4 · STEP 3 — Send personalised cover email via Gmail (for both paths):
+- Gmail "Send Email":
+  - To: contact_email
+  - From: rep_email (rep's connected Gmail account)
+  - Subject: "Your proposal is ready, [contact_first_name] — [deal_name]"
+  - Body (plain text):
+    "Hi [contact_first_name],
+
+    I'm excited to share your personalised proposal for [company_name]. I've put together a solution that addresses exactly what we discussed — you can review and sign it directly using the link below.
+
+    [document_tool = "PandaDoc" ? "Review & sign: [pd_signing_url]" : "Review & sign: [ds_signing_url]"]
+
+    The proposal is valid until [valid_until]. Once signed, we'll get everything set up on our end right away.
+
+    Happy to walk through it together — here's a link to book a quick call if useful: [rep_calendly_link]
+
+    [rep_name]
+    [rep_title]
+    [rep_email]"
+  - Apply Gmail label "Proposal Sent — [proposal_id]"
+  - Log the sent email as an activity in HubSpot using HubSpot "Create Email Activity" associated with the deal and contact
+
+ZAP 4 · STEP 4 — Update both CRMs on send:
+- HubSpot: Update deal properties:
+  "Proposal Status" = "Sent to Prospect"
+  "Proposal Sent Date" = today
+  "Proposal Signing URL" = pd_signing_url OR ds_signing_url
+  dealstage → advance to "Proposal Sent" stage
+- Salesforce: Update Opportunity:
+  Proposal_Status__c = "Sent to Prospect"
+  Proposal_Sent_Date__c = today
+  StageName → advance to "Proposal/Price Quote" or "Proposal Sent" (whichever is your equivalent)
+- Pipedrive (if connected): update deal stage to "Proposal Sent"; add note with signing URL and cover email confirmation
+- Update "Proposal Log" Google Sheet: Date Sent to Prospect = today, Outcome = "Sent"
+- Update "Expiry Tracking" Google Sheet: Status = "Sent", Sent Date = today
+
+ZAP 4 · STEP 5 — Notify rep and post to channel:
+- Slack DM to rep: "Proposal sent to [contact_first_name] at [company_name] for [deal_name] ($[grand_total]). Signing link: [signing_url]. Valid until: [valid_until]. You'll be notified the moment they open or sign. CRM updated automatically."
+- Post to Slack #sales-proposals: "Proposal sent: [deal_name] | [company_name] | $[grand_total] | Rep: [rep_name] | Valid until: [valid_until]"
+
+ZAP 4 · STEP 6 — Create prospect engagement monitoring task in CRM:
+- HubSpot: Create Task — "Monitor proposal engagement — [deal_name]", Due Date = today + 2 days, Priority = Medium, Note = "Check if [contact_first_name] has opened the proposal. Follow up if not opened within 48 hours."
+- Salesforce: Create Task with same content, due date today + 2 days
+
+===============================================================
+ZAP 5 — SIGNATURE TRACKING, COMPLETION & CRM CLOSE
+Trigger: PandaDoc "Document Status Updated" OR DocuSign "Envelope Status Changed"
+===============================================================
+
+PURPOSE: Monitor real-time proposal engagement events (opened, viewed, signed, declined, expired), update both CRMs on each status change, alert the rep immediately when the prospect views or signs, and close the deal automatically on signature.
+
+TRIGGER OPTIONS (build two versions):
+  Version A: PandaDoc "Document Status Updated" — fires on any status change (sent → viewed → completed/declined)
+  Version B: DocuSign "Envelope Status Changed" — fires on any envelope status change
+
+From each trigger extract: document_id OR envelope_id, new_status, recipient_email, timestamp, document_name
+
+ZAP 5 · STEP 1 — Look up deal in CRM by document ID (Zapier Code + HubSpot/Salesforce search):
+- HubSpot "Search Deals" where custom property "PandaDoc Document ID" = pd_document_id OR "DocuSign Envelope ID" = ds_envelope_id
+- Salesforce "Find Records" (Opportunity) where PandaDoc_Document_ID__c or DocuSign_Envelope_ID__c matches
+- Extract: deal_id, deal_name, deal_value, rep_email, company_name, contact_first_name, proposal_id
+- Look up rep_slack_id from Rep Directory using rep_email
+
+ZAP 5 · STEP 2 — Classify the status event and route (Zapier Paths):
+
+Path A — Status = "viewed" / "document_viewed" / "out_for_signature":
+- This is the first open event
+- Slack DM to rep: "[contact_first_name] at [company_name] just opened your proposal for [deal_name] ($[deal_value]). Now is a great time to send a quick check-in message or be ready to take their call."
+- HubSpot: Update deal "Proposal Last Viewed Date" = timestamp; "Proposal Opened" = true; increment "Proposal View Count" by 1
+- Salesforce: Update Proposal_Opened__c = true; Proposal_Last_Viewed__c = timestamp
+- Update "Proposal Log": Date Opened = timestamp, Times Opened += 1
+
+Path B — Status = "completed" / "signed":
+- Slack DM to rep: "PROPOSAL SIGNED! [contact_first_name] at [company_name] has signed the proposal for [deal_name] ($[deal_value]). CRM closing the deal now automatically."
+- Post to #sales-proposals: "SIGNED: [deal_name] | [company_name] | $[deal_value] | Rep: [rep_name]"
+- HubSpot: Update deal:
+  dealstage → "Closed Won"
+  "Proposal Status" = "Signed"
+  "Proposal Signed Date" = timestamp
+  "Amount" = grand_total (confirm final signed value)
+  "Close Date" = today
+- Salesforce: Update Opportunity:
+  StageName = "Closed Won"
+  Proposal_Status__c = "Signed"
+  CloseDate = today
+  Amount = grand_total
+- PandaDoc: "Get Document" to retrieve the completed PDF download URL; store as signed_pdf_url
+- HubSpot: Attach signed_pdf_url as a note on the deal: "Signed proposal: [signed_pdf_url]"
+- Salesforce: Create ContentVersion linking to signed_pdf_url
+- Update "Proposal Log": Date Signed = timestamp, Outcome = "Signed"
+- Update "Expiry Tracking": Status = "Signed"
+- HubSpot: Create Task for rep: "Post-signature: Send onboarding intro to [contact_first_name] at [company_name] within 24 hours", due tomorrow, Priority = HIGH
+
+Path C — Status = "declined" / "voided":
+- Slack DM to rep: "[contact_first_name] at [company_name] declined the proposal for [deal_name]. Consider reaching out to understand their concerns and renegotiate."
+- HubSpot: Update "Proposal Status" = "Declined"; add note; deal stage remains unchanged (do not auto-close as lost — rep should investigate)
+- Salesforce: Update Proposal_Status__c = "Declined"
+- Update "Proposal Log": Outcome = "Declined"
+- HubSpot: Create Task: "Follow up — prospect declined proposal: [deal_name]", due today, Priority = HIGH
+
+Path D — Status = "expired":
+- This fires from the Expiry Tracking Zap (separate scheduled Zap below) OR from PandaDoc/DocuSign expiry webhook
+- Slack DM to rep: "Proposal for [deal_name] expired without being signed. Do you want to regenerate? Re-qualify the deal in [CRM] to trigger a new proposal automatically."
+- HubSpot: Update "Proposal Status" = "Expired"; dealstage → back to "Proposal Requested" (so rep can re-trigger Zap 1 after updating the deal)
+- Salesforce: Update Proposal_Status__c = "Expired"
+- Update "Proposal Log": Outcome = "Expired"
+- Update "Expiry Tracking": Status = "Expired"
+
+ZAP 5 · STEP 3 — Expiry reminder sub-Zap (separate scheduled Zap):
+TRIGGER: Schedule — runs every morning at 7:30 AM
+- Google Sheets "Get Many Rows" from "Expiry Tracking" where Status = "Sent" AND Days Until Expiry <= 5
+- For each row:
+  - Calculate exact days until expiry using today's date vs Expiry Date
+  - If days until expiry = 5: Slack DM to rep: "Proposal reminder: [deal_name] expires in 5 days ([valid_until]). Follow up with [contact_first_name] today."
+  - If days until expiry = 2: Slack DM to rep + manager: "Proposal expiring soon: [deal_name] expires in 2 days. Immediate follow-up needed."
+  - If days until expiry = 0 (expires today): Slack DM to rep: "Final notice: Proposal for [deal_name] expires TODAY. Contact [contact_first_name] immediately."
+  - Update Google Sheets "Reminder Sent" column = "Yes" after each notification to prevent duplicate alerts
+
+===============================================================
+GLOBAL ERROR HANDLING (all five Zaps):
+===============================================================
+- After every PandaDoc or DocuSign API call, use a Zapier Filter to confirm a valid document ID or envelope ID was returned; if empty → log to Proposal Log (Outcome = "Generation Failed"), Slack alert to rep and #ops-alerts, stop Zap
+- If HubSpot deal update fails → log error to a "Proposal Errors" Google Sheet tab (Timestamp | Proposal ID | Zap Name | Step Failed | Error Message | CRM | Raw Input); continue to Salesforce update without stopping
+- If Salesforce update fails → log to same error tab; continue without stopping
+- If Gmail send fails → log error; Slack alert to rep with the document URL so they can email manually
+- If Google Sheets lookup returns no matching template rule → use the default fallback template defined as a constant at the top of the Code step and flag as "Default Template Used" in the Proposal Log Notes column
+- If Slack DM fails (invalid Slack user ID) → post to #sales-proposals with @mention fallback
+- All five Zaps must have Zapier's built-in error notification emails enabled and directed to the automation owner
+- Before any document generation action, add a Zapier Filter confirming grand_total is a valid number greater than 0; if zero or empty → stop and alert rep to update the deal value in CRM before re-triggering
+
+n8n Prompt
+< to be filled later >
+-------------------------------------

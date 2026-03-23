@@ -1,0 +1,82 @@
+PASTE THIS INTO n8n's AI WORKFLOW BUILDER
+==========================================
+Use this prompt in n8n's "Generate workflow with AI" feature, or in the AI assistant panel.
+
+
+PROMPT:
+-------
+
+Build me a recruitment lead sourcing and outreach automation workflow in n8n.
+
+The workflow should do the following, end to end:
+
+TRIGGER
+- Webhook trigger that receives a JSON payload containing: company_name, contact_name, job_title, linkedin_url (optional), email (optional), source
+
+STEP 1 — VALIDATE
+- Code node that checks all required fields are present (company_name, contact_name, job_title)
+- If any are missing, throw an error with a clear message listing the missing fields
+- Normalise all string fields (trim whitespace)
+- Add a record_id (timestamp-based) and ingested_at timestamp
+
+STEP 2 — ENRICH
+- HTTP Request node to Clay API (POST to https://api.clay.com/v1/enrich)
+- Pass: company_name, linkedin_url, contact_name
+- Auth via HTTP header: X-Clay-API-Key
+- Timeout: 15 seconds
+
+STEP 3 — MERGE
+- Code node that merges the enrichment response back into the original record
+- Pull these fields from enrichment: company_size, industry, website, linkedin_company_url, technologies
+- Use 'Unknown' as fallback for empty enrichment fields
+
+STEP 4 — AI OUTREACH DRAFT
+- HTTP Request node to Anthropic Claude API (POST to https://api.anthropic.com/v1/messages)
+- Use model: claude-haiku-4-5-20251001
+- Auth via header: x-api-key, plus anthropic-version: 2023-06-01
+- Prompt: Write a 3-sentence cold outreach message for a legal/professional services recruitment agency. Use the prospect's name, job title, company, and industry. Open with a specific observation, make one value statement, close with a soft question. No subject line, no sign-off, just the message body.
+- Parse the response content[0].text for the message
+
+STEP 5 — SCORE & ROUTE
+- Code node that scores the prospect 0–100 based on:
+  - +20 if industry is Legal, Professional Services, or Financial Services
+  - +15 if job title contains Director, Head of, Manager, Partner, or VP
+  - +10 if company size is 50–200 or 200–500
+  - +5 if email is present
+  - Base score: 50
+- Set priority: HIGH if score >= 75, MEDIUM if >= 50, LOW otherwise
+- IF node that routes HIGH priority down one path, MEDIUM/LOW down another
+
+STEP 6 — CRM (both branches)
+- HTTP Request node (POST) to HubSpot contacts API: https://api.hubspot.com/crm/v3/objects/contacts
+- Auth: Bearer token header
+- Map fields: firstname, lastname, jobtitle, company, email, hs_lead_status = "NEW", prospect_score, outreach_draft
+
+STEP 7 — SLACK ALERT (HIGH priority branch only)
+- HTTP Request node to a Slack webhook URL
+- Send a Slack block message with: contact name, title, company, score, industry, and the outreach draft in italics
+
+STEP 8 — RESPOND
+- Respond to Webhook node
+- Return JSON: success: true, record_id, priority, score, message
+
+Add clear node names and notes explaining what each step does.
+Add error handling comments in code nodes.
+Use n8n expressions (={{ }}) for all dynamic values.
+
+
+AFTER GENERATING:
+-----------------
+1. Replace "YOUR_HUBSPOT_TOKEN" with your actual HubSpot private app token
+2. Replace the Slack webhook URL with your real Slack incoming webhook
+3. Add your Clay API key as an n8n credential (HTTP Header Auth)
+4. Add your Anthropic API key as an n8n credential (HTTP Header Auth, header name: x-api-key)
+5. Test with a sample POST payload:
+   {
+     "company_name": "Thornton & Partners",
+     "contact_name": "Sarah Mitchell",
+     "job_title": "Head of Talent",
+     "linkedin_url": "https://linkedin.com/in/sarahmitchell",
+     "email": "s.mitchell@thorntonpartners.com",
+     "source": "linkedin_scrape"
+   }
